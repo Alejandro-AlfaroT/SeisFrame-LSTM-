@@ -58,6 +58,13 @@ to the column above does (transition_blocks, with column_above_group checked aga
 installed-cage lane evidence (constraints.beam_lane_evidence: this state's identity, the group's final cage) adds the
 look-ahead targets of that joint, without a flexural shortfall. A lane-limited shortfall carries the selection's
 threading fields when they authenticate. The router then grows a core only where its own cage blocks.
+
+v9 (2026-11-08): a failed reinforcement.selected_for_every_group row whose record names exhausted column lines
+(constraints.exhausted_column_lines) gives one column_line_exhausted diagnostic per line, bound to the first group of
+the band where the line's chain breaks, with the row's own predicate (categorical weight, its own failure key);
+dependencies: the band's groups are column groups of one band listed in constraints.exhausted_groups, and the
+longitudinal selection settled. H2 offers the band's next size and its line's next grade. The line is read from
+the record's constraints because the compact row keeps no details. A row without column lines stays unsupported.
 """
 from __future__ import annotations
 
@@ -73,7 +80,7 @@ from Design.SMRF_Common import action_inventory_problems
 from Design.SMRF_Joints import SLAB_BASES
 from Model import Member_Groups as mg
 
-VERSION = "seisframe_ga_diagnostic_adapter_v8"
+VERSION = "seisframe_ga_diagnostic_adapter_v9"
 # reason: (operator, required dependencies) -- the research operator contract (six_operator_contract_reference_v1).
 RULES = {
     "scwb": ("H1", ("nominal_column_strength", "nominal_beam_slab_strength", "axial_case_coverage")),
@@ -92,6 +99,8 @@ RULES = {
     "hook_embedment": ("H4", ("bar_geometry", "joint_incidence")),
     "story_drift": ("H5", ("drift_analysis", "story_location", "limit_basis")),
     "story_stability": ("H5", ("stability_analysis", "story_location", "limit_basis")),
+    # A column line without a feasible cage chain (v9, 2026-11-08): the band's size and its line's grade.
+    "column_line_exhausted": ("H2", ("exhausted_line_record", "longitudinal_selection")),
 }
 # (family, check id): (reason, comparison, raw units, declared units). The comparison and units are authenticated
 # against the row; a row that differs is invalid evidence for routing. member.strength is split by component below.
@@ -115,6 +124,7 @@ SOURCES = {
     ("drift", "demands.stability"): ("story_stability", "<=", "dimensionless", "dimensionless"),
 }
 STRENGTH_SOURCE = ("strength", "member.strength")
+EXHAUSTION_SOURCE = ("reinforcement", "reinforcement.selected_for_every_group")
 # Reasons of the operator contract without a production source in this evaluator, with the reason.
 UNMAPPED = {
     "beam_row_depth": ("bar rows that do not fit beside the crossing beams stop the evaluation at stage 'bar_rows' "
@@ -594,6 +604,35 @@ def _strength_diagnostics(ctx, row, evidence, constraints, state=None):
     return out
 
 
+def _exhaustion_diagnostics(ctx, row, constraints):
+    """The exhausted column lines of a failed reinforcement.selected_for_every_group row (v9): one
+    column_line_exhausted diagnostic per line the selection recorded (constraints.exhausted_column_lines), bound to the
+    first group of the band where the chain breaks. It keeps the row's own predicate and numbers."""
+    lines = constraints.get("exhausted_column_lines")
+    exhausted = set(constraints.get("exhausted_groups") or [])
+    groups, out = ctx["groups"], []
+    for line, entry in sorted(lines.items()):
+        entry = entry if isinstance(entry, dict) else {}
+        blocked = [g for g in str(entry.get("blocked_at") or "").split("+") if g]
+        item = _base(ctx, *EXHAUSTION_SOURCE, row.get("location", ""), "column_line_exhausted", row,
+                     component=line, units="exhausted groups")
+        problems = []
+        if not blocked:
+            problems.append("the exhausted line names no blocked band")
+        elif any(g not in groups or groups[g]["member_type"] != "column" for g in blocked):
+            problems.append("the blocked band names a group that is not a column group of this parent")
+        elif len({tuple(groups[g].get("stories_or_floors") or ()) for g in blocked}) != 1:
+            problems.append("the blocked groups are not one band")
+        item.update(group_id=blocked[0] if blocked else None, band_groups=blocked, line=line,
+                    blocked_by=entry.get("blocked_by"))
+        item["dependencies"] = {"exhausted_line_record": bool(blocked) and not problems and set(blocked) <= exhausted,
+                                "longitudinal_selection": constraints.get("longitudinal_selection_settled") is True}
+        if problems:
+            item.update(evidence_valid=False, evidence_problems=problems)
+        out.append(item)
+    return out
+
+
 def _source_diagnostic(ctx, row, rows, evidence, constraints, state=None, cfg=None):
     family, check_id, location = row.get("family"), row.get("id"), row.get("location", "")
     reason, comparison, raw_units, units = SOURCES[(family, check_id)]
@@ -789,6 +828,9 @@ def diagnose(evaluation, assessed, ctx, cfg=None):
             continue
         if key == STRENGTH_SOURCE:
             out["diagnostics"].extend(_strength_diagnostics(ctx, row, evidence, constraints, final))
+        elif (key == EXHAUSTION_SOURCE and isinstance(constraints.get("exhausted_column_lines"), dict)
+              and constraints["exhausted_column_lines"]):
+            out["diagnostics"].extend(_exhaustion_diagnostics(ctx, row, constraints))
         elif key in SOURCES:
             out["diagnostics"].append(_source_diagnostic(ctx, row, rows, evidence, constraints, final, cfg))
         else:

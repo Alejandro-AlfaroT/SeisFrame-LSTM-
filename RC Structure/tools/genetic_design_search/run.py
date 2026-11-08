@@ -10,7 +10,9 @@ it (design_config_overrides) and it enters the evaluation identity, so the basis
 generation_v3 declares its proposal policies (--guided-selection, --beam-jumps and their parameters) in the request's
 generation_config and its basis (proposal_policy); the defaults are the earlier rules. --guided-selection
 severity_preferred_jumps_v1 (with --beam-jumps demand_sized_v1) gives --preferred-share of the guided draws to the
-severe screened demand-sized proposals (failures at --preferred-severe-utilization and above).
+severe screened demand-sized proposals (failures at --preferred-severe-utilization and above);
+severity_preferred_jumps_v2 scales that share by the failure weight the pool addresses. --drift-jumps
+stiffness_sized_v1 lets H5 add a larger catalog step for a severe drift or stability failure.
 
 ``--design-evidence PROFILE.json`` loads the run's design-evidence profile (Design.Design_Evidence_Profile, schema
 design_evidence_profile_v1; tools/genetic_design_search/evidence_profiles/README.md): a slab refinement plan and the
@@ -50,7 +52,7 @@ V3_ONLY = {"offspring_per_generation": None, "proposal_budget": 400, "max_wall_s
            "evaluation_error_limit": 2, "guided_selection": "uniform_operator_v1", "severity_floor": .2,
            "severity_cap": 1.0, "categorical_weight": .5, "beam_jumps": "local_frontier_v1", "jump_target_dcr": .85,
            "jump_max_sections": 8, "jump_max_seconds": 15.0, "jump_partial_tolerance": .02, "jump_min_gain": .02,
-           "preferred_severe_utilization": 1.25, "preferred_share": .80}
+           "preferred_severe_utilization": 1.25, "preferred_share": .80, "drift_jumps": "none"}
 EXIT_ERROR_BOUND = 3                      # generation_v3 stopped at its evaluation-error bound (see the first error)
 
 
@@ -58,7 +60,7 @@ def parser():
     from Design.Grouped_Runner import GROUPINGS, DEFAULT_GROUPING
     from Design.Genetic_Generation import INITIALIZATION_POLICIES
     from Design.Genetic_Jumps import POLICIES as JUMP_POLICIES
-    from Design.Genetic_Operators import SELECTION_POLICIES
+    from Design.Genetic_Operators import DRIFT_POLICIES, SELECTION_POLICIES
     result = argparse.ArgumentParser(description=__doc__)
     result.add_argument("--engine", choices=ENGINES, default="heuristic_v2")
     source = result.add_mutually_exclusive_group(required=True)
@@ -103,7 +105,8 @@ def parser():
                         help="the run's practical beam face steel ratio ceiling (RebarConfig.rho_beam_practical_max, "
                              "default 0.015; at most the authorized 0.0175; the 18.6.3.1 limit governs when lower)")
     result.add_argument("--guided-selection", choices=SELECTION_POLICIES, default=None,
-                        help="generation_v3: uniform_operator_v1 (the earlier rule, default) or severity_weighted_v1")
+                        help="generation_v3: uniform_operator_v1 (the earlier rule, default), severity_weighted_v1, "
+                             "severity_preferred_jumps_v1 or severity_preferred_jumps_v2 (v1 with a branch guard)")
     result.add_argument("--severity-floor", type=float, default=None,
                         help="generation_v3, severity_weighted_v1: the least weight of an eligible failure (0.2)")
     result.add_argument("--severity-cap", type=float, default=None,
@@ -112,6 +115,9 @@ def parser():
                         help="generation_v3, severity_weighted_v1: the weight of a failure without a defensible ratio (0.5)")
     result.add_argument("--beam-jumps", choices=JUMP_POLICIES, default=None,
                         help="generation_v3: local_frontier_v1 (the earlier rule, default) or demand_sized_v1")
+    result.add_argument("--drift-jumps", choices=DRIFT_POLICIES, default=None,
+                        help="generation_v3: none (the one-step H5, default) or stiffness_sized_v1 (a bounded larger "
+                             "catalog step for a severe drift failure, sized on member stiffness; full evaluation decides)")
     result.add_argument("--jump-target-dcr", type=float, default=None,
                         help="generation_v3, demand_sized_v1: the DCR a jump is sized to on frozen demand (0.85)")
     result.add_argument("--jump-max-sections", type=int, default=None,
@@ -181,7 +187,8 @@ def generation_config(args):
         beam_jump_policy=option("beam_jumps"), beam_jump_target_dcr=option("jump_target_dcr"),
         beam_jump_max_sections=option("jump_max_sections"), beam_jump_max_seconds=option("jump_max_seconds"),
         beam_jump_partial_tolerance=option("jump_partial_tolerance"), beam_jump_min_gain=option("jump_min_gain"),
-        preferred_severe_utilization=option("preferred_severe_utilization"), preferred_share=option("preferred_share"))
+        preferred_severe_utilization=option("preferred_severe_utilization"), preferred_share=option("preferred_share"),
+        drift_jump_policy=option("drift_jumps"))
     config.validate()
     return config
 

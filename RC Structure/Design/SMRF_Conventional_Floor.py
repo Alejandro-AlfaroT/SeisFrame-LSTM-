@@ -429,6 +429,70 @@ def _reserve(layout, axis, gravity_ratio):
     return max(0.0, min(shares))
 
 
+DIAPHRAGM_REQUIREMENT_VERSION = "conventional_diaphragm_mat_requirement_v1"
+
+
+def diaphragm_requirement(state, thickness_in, slab_fc_ksi, elf, cfg):
+    """What the diaphragm in-plane flexure and interface-transfer rows (floor_rows) read besides the slab mats, as
+    JSON-safe data (2026-11-08): the governing diaphragm force, the plan, the slab, the seismic gravity share and the
+    edge-beam flange each axis already credits in its T-beams. The slab selector sizes its mats for those rows with
+    it (SMRF_Slab_Reinforcement, policy "diaphragm"), so a saved record replays the same selection."""
+    from Model import Member_Groups as mg
+    from Model import Member_Properties as mp
+    table = diaphragm_force_table(elf, cfg.demands.risk_category)
+    dead, live = sp.floor_dead_load_ksf(), sp.FLOOR_LIVE_LOAD_KSF
+    flange = {}
+    with mg.installed(state):
+        for axis in ("x", "y"):
+            members = [m for m in mg.all_members(f"beam_{axis}") if m.location_class == "edge"]
+            flange[axis] = max(float(mp.effective_flange(m)["flange_width_in"]) for m in members)
+    return {"version": DIAPHRAGM_REQUIREMENT_VERSION, "fpx_kip": float(table["fpx_governing_kip"]),
+            "plan_in": {"x": sp.NUM_BAY_X * sp.BAY_X, "y": sp.NUM_BAY_Y * sp.BAY_Y},
+            "thickness_in": thickness_in, "slab_fc_ksi": float(slab_fc_ksi), "fy_ksi": float(sp.SLAB_FY_KSI),
+            "gravity_ratio": ((1.2 + 0.2 * float(sp.ASCE_SDS)) * dead + 0.5 * live) / (1.2 * dead + 1.6 * live),
+            "edge_flange_in": flange}
+
+
+def diaphragm_mat_capacity(layout, axis, requirement):
+    """The diaphragm in-plane flexure for a force along the other axis (the diaphragm spans along ``axis`` between the
+    frames at its ends, its depth is the plan dimension along the other axis, the mats along ``axis`` take the
+    tension) and the transfer into the frame lines parallel to the other axis (the same mats cross that interface),
+    for a slab ``layout`` under ``requirement`` (diaphragm_requirement): the numbers of floor_rows' two rows."""
+    other = "y" if axis == "x" else "x"
+    plan, fpx = requirement["plan_in"], requirement["fpx_kip"]
+    thickness, slab_fc, fy = requirement["thickness_in"], requirement["slab_fc_ksi"], requirement["fy_ksi"]
+    flange = requirement["edge_flange_in"][axis]
+    mats = [layout["layers"][f"{axis}_{face}"] for face in ("top", "bottom")]
+    per_ft = sum(float(m["area_in2_per_ft"]) for m in mats)
+    reserve_along = _reserve(layout, axis, requirement["gravity_ratio"])
+    moment = fpx * plan[axis] / 8.0
+    depth = plan[other]
+    width = max(0.0, depth / 4.0 - flange)                                   # 12.5.2.3: within h/4 of the tension edge
+    steel_area = (per_ft / 12.0) * width * reserve_along
+    centroid = flange + width / 2.0
+    available_force = PHI_TENSION * fy * steel_area
+    block = available_force / (0.85 * slab_fc * thickness)
+    lever = max(1e-9, depth - centroid - block / 2.0)
+    flow = (fpx / 2.0) / plan[other]
+    avf = (per_ft / 12.0) * reserve_along
+    concrete = min(0.2 * slab_fc, 0.48 + 0.08 * slab_fc, 1.6) * thickness                 # 22.9.4.4
+    transfer = PHI_DIAPHRAGM_SHEAR * min(SHEAR_FRICTION_MU * avf * fy, concrete)
+    return {"flexure": {"demand_kip": moment / lever, "capacity_kip": available_force, "mu_kip_in": moment,
+                        "lever_arm_in": lever, "mat_width_in": width, "mat_reserve": reserve_along,
+                        "edge_flange_excluded_in": flange},
+            "transfer": {"demand_kip_per_in": flow, "capacity_kip_per_in": transfer, "avf_in2_per_in": avf,
+                         "force_along": other, "concrete_limited": SHEAR_FRICTION_MU * avf * fy >= concrete}}
+
+
+def _mark_selection_stop(row, stop, selection):
+    """A failed diaphragm row of an axis the slab selection could not meet carries that axis's stop (2026-11-08):
+    reason_code and reason survive the compact row; mat_selection holds the cause."""
+    if stop is None or row.get("status") != "fail":
+        return
+    row["details"].update(mat_selection={"met": False, "bar_size": selection.get("bar_size"), "cause": stop},
+                          reason_code="diaphragm_mats_not_met", reason=selection.get("reason"))
+
+
 def floor_rows(state, slab, elf, cfg, transfers):
     """Floor load balance and the diaphragm rows of the installed candidate."""
     from Loads.Perimeter_Strip import plate_loads_kip
@@ -480,8 +544,13 @@ def floor_rows(state, slab, elf, cfg, transfers):
             edge_flange[f"{axis}_steel"] = min(state.designs[m.group_id].longitudinal_area_in2 for m in members)
             edge_flange[f"{axis}_area"] = min(state.designs[m.group_id].b_in * state.designs[m.group_id].h_in for m in members)
             edge_flange[f"{axis}_fc"] = min(state.designs[m.group_id].fc_ksi for m in members)
+    requirement = diaphragm_requirement(state, thickness, slab_fc, elf, cfg)
+    selection = (slab.get("reinforcement") or {}).get("diaphragm_selection")
     for axis in ("x", "y"):
         other = "y" if axis == "x" else "x"
+        # The selection's stop on this axis, on its own failed rows only (2026-11-08 review).
+        stop = ((selection.get("causes") or {}).get(axis) if isinstance(selection, dict)
+                and selection.get("met") is False else None)
         mats = [layout["layers"][f"{axis}_{face}"] for face in ("top", "bottom")]
         per_ft = sum(float(m["area_in2_per_ft"]) for m in mats)
         rows.append(make_check("diaphragm.minimum_reinforcement", "ACI 318-19 18.12.7.1; 24.4.3.2", 0.0018, per_ft / (12.0 * thickness),
@@ -500,30 +569,24 @@ def floor_rows(state, slab, elf, cfg, transfers):
         rows.append(make_check("diaphragm.in_plane_shear", "ACI 318-19 18.12.9.1; 18.12.9.2; 21.2.4.2", vu, phi_vn, "<=", "kip", axis,
                                details={"fpx_kip": fpx, "acv_in2": acv, "vn_concrete_kip": vn_concrete, "steel_counted_kip": steel,
                                         "basis": "concrete term alone unless it falls short; then only the mat share left after slab flexure"}))
-        # In-plane flexure for a force along ``other``: the diaphragm spans along ``axis`` between the frames at its ends,
-        # its depth is the plan dimension along ``other`` and the mats along ``axis`` take the tension.
-        moment = fpx * plan[axis] / 8.0
-        depth = plan[other]
-        width = max(0.0, depth / 4.0 - edge_flange[axis])                        # 12.5.2.3: within h/4 of the tension edge
-        steel_area = (per_ft / 12.0) * width * reserve_along
-        centroid = edge_flange[axis] + width / 2.0
-        available_force = PHI_TENSION * fy * steel_area
-        block = available_force / (0.85 * slab_fc * thickness)
-        lever = max(1e-9, depth - centroid - block / 2.0)
-        tension = moment / lever
-        rows.append(make_check("diaphragm.in_plane_flexure", "ACI 318-19 12.5.1.3(a); 12.5.2.3; 18.12.8; 12.6.3", tension,
-                               available_force, "<=", "kip", axis,
-                               details={"mu_kip_in": moment, "lever_arm_in": lever, "mat_width_in": width, "mat_reserve": reserve_along,
-                                        "edge_flange_excluded_in": edge_flange[axis],
+        # In-plane flexure for a force along ``other`` and the transfer into the frame lines parallel to ``other``: the
+        # mats along ``axis`` (diaphragm_mat_capacity, the numbers the slab selector sizes those mats for).
+        mat = diaphragm_mat_capacity(layout, axis, requirement)
+        flexure, transfer = mat["flexure"], mat["transfer"]
+        rows.append(make_check("diaphragm.in_plane_flexure", "ACI 318-19 12.5.1.3(a); 12.5.2.3; 18.12.8; 12.6.3",
+                               flexure["demand_kip"], flexure["capacity_kip"], "<=", "kip", axis,
+                               details={"mu_kip_in": flexure["mu_kip_in"], "lever_arm_in": flexure["lever_arm_in"],
+                                        "mat_width_in": flexure["mat_width_in"], "mat_reserve": flexure["mat_reserve"],
+                                        "edge_flange_excluded_in": flexure["edge_flange_excluded_in"],
                                         "basis": "beam idealization: tension on the mats within h/4 of the tension edge and outside the "
                                                  "edge-beam flange, which the T-beam section already uses; only the share left after "
                                                  "slab flexure at the seismic gravity load counts (12.6.3)"}))
-        # Transfer into the frame lines parallel to ``other``: mats along ``axis`` cross that interface.
-        flow = (fpx / 2.0) / plan[other]
-        avf = (per_ft / 12.0) * _reserve(layout, axis, gravity_ratio)
-        capacity = PHI_DIAPHRAGM_SHEAR * min(SHEAR_FRICTION_MU * avf * fy, min(0.2 * slab_fc, 0.48 + 0.08 * slab_fc, 1.6) * thickness)
-        rows.append(make_check("diaphragm.interface_shear_transfer", "ACI 318-19 22.9.4.2; 22.9.4.4; 12.5.3", flow, capacity, "<=", "kip/in", axis,
-                               details={"force_along": other, "avf_in2_per_in": avf, "mu": SHEAR_FRICTION_MU}))
+        _mark_selection_stop(rows[-1], stop, selection)
+        rows.append(make_check("diaphragm.interface_shear_transfer", "ACI 318-19 22.9.4.2; 22.9.4.4; 12.5.3",
+                               transfer["demand_kip_per_in"], transfer["capacity_kip_per_in"], "<=", "kip/in", axis,
+                               details={"force_along": other, "avf_in2_per_in": transfer["avf_in2_per_in"],
+                                        "mu": SHEAR_FRICTION_MU}))
+        _mark_selection_stop(rows[-1], stop, selection)
         # The frame-line beams along ``axis`` collect a force along ``axis``.
         bays = sp.NUM_BAY_X if axis == "x" else sp.NUM_BAY_Y
         level = max(table["levels"], key=lambda lv: lv["fpx_kip"])

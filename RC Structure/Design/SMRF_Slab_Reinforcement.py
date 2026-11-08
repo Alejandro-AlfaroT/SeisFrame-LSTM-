@@ -6,6 +6,10 @@ one bar size and four uniform building-wide spacings (x/y, top/bottom), using
 the worst per-unit-width demand in every supplied panel and floor. The strip
 screen is not a complete slab design: punching, development, corner torsion,
 integrity, fire resistance, and serviceability remain explicit open checks.
+An optional diaphragm requirement (policy "diaphragm", 2026-11-08) also tightens
+the mats along an axis whose diaphragm in-plane flexure or interface-transfer
+rows fail (SMRF_Conventional_Floor.diaphragm_mat_capacity), within the same
+catalog and selection checks; the record keeps it and diaphragm_selection.
 
 Basis: ACI 318-19 8.3.3.1, 8.6.1.1, 8.7.2.2, Table 20.5.1.3.1,
 21.2.2, 22.2, Table 22.5.5.1(c), 22.5.5.1.1/.3, and 25.2.
@@ -30,6 +34,11 @@ ELIGIBILITY_VERSION = "slab_strength_credit_eligibility_v2_scope_exclusions"
 _BARS = {4: (0.5, 0.20), 5: (0.625, 0.31), 6: (0.75, 0.44)}
 _DEFAULT_POLICY = {"bar_sizes": [4, 5, 6], "spacing_options_in": list(range(3, 13)),
                    "clear_cover_in": 0.75, "outer_axis": "x"}
+# The diaphragm rows' requirement (SMRF_Conventional_Floor.diaphragm_requirement, 2026-11-08): an optional policy
+# field, present only where a requirement applies, so a policy without it resolves exactly as before.
+_OPTIONAL_POLICY = {"diaphragm"}
+_DIAPHRAGM_KEYS = {"version", "fpx_kip", "plan_in", "thickness_in", "slab_fc_ksi", "fy_ksi", "gravity_ratio",
+                   "edge_flange_in"}
 _INPUT_KEYS = {"thickness_in", "fc_ksi", "fy_ksi", "max_aggregate_size_in",
                "exposure", "steel_specification", "concrete_type", "panel_ids", "num_floor"}
 _VERIFIED_FLAGS = ("verified", "analysis_applicability_verified", "all_floors_enveloped",
@@ -83,7 +92,7 @@ def slab_input_signature(inputs):
 def _policy(policy):
     if policy is None:
         policy = {}
-    if not isinstance(policy, dict) or set(policy) - set(_DEFAULT_POLICY):
+    if not isinstance(policy, dict) or set(policy) - set(_DEFAULT_POLICY) - _OPTIONAL_POLICY:
         raise ValueError("Unsupported slab reinforcement policy fields.")
     result = {**_DEFAULT_POLICY, **policy}
     bars, spacings = result["bar_sizes"], result["spacing_options_in"]
@@ -100,7 +109,126 @@ def _policy(policy):
         raise ValueError("Slab cover must be at least 0.75 in for this exposure/bar scope.")
     if result["outer_axis"] not in ("x", "y"):
         raise ValueError("outer_axis must be x or y.")
+    if result.get("diaphragm") is None:
+        result.pop("diaphragm", None)
+    else:
+        result["diaphragm"] = _diaphragm_requirement(result["diaphragm"])
     return result
+
+
+def _diaphragm_requirement(value):
+    """The validated, JSON-safe diaphragm requirement of a policy (2026-11-08)."""
+    if not isinstance(value, dict) or set(value) != _DIAPHRAGM_KEYS:
+        raise ValueError("The diaphragm requirement needs exactly its declared fields.")
+    result = {"version": str(value["version"])}
+    for name in ("fpx_kip", "thickness_in", "slab_fc_ksi", "fy_ksi", "gravity_ratio"):
+        result[name] = _number(value[name], f"diaphragm.{name}")
+    for name, zero in (("plan_in", False), ("edge_flange_in", True)):
+        item = value[name]
+        if not isinstance(item, dict) or set(item) != {"x", "y"}:
+            raise ValueError(f"The diaphragm requirement's {name} needs x and y.")
+        result[name] = {axis: _number(item[axis], f"diaphragm.{name}.{axis}", zero) for axis in ("x", "y")}
+    return result
+
+
+def _mat_share(layer, gravity_ratio):
+    """The share of one mat left after slab flexure under the seismic gravity load (SMRF_Conventional_Floor._reserve)."""
+    return 1.0 - gravity_ratio * float(layer["demand_envelope"]["mu_kip_in_per_ft"]) / float(layer["flexure"]["phi_mn_kip_in_per_ft"])
+
+
+def _size_for_diaphragm(layers, bar, inputs, policy, hook_rejected, envelopes, corner_demand):
+    """Tighten the mats along an axis whose diaphragm rows fail (SMRF_Conventional_Floor.diaphragm_mat_capacity), one
+    spacing option at a time, on the face whose share after slab flexure governs, then on the other face; every
+    selection check applies to a tightened layer and the hook-rejected spacings stay out. Bounded by the spacing
+    options. A failing row slab steel cannot raise stops its axis at once (_steel_independent_limit). Returns
+    (layers, {axis: {met, steps, failing_rows, steel_independent_limit, stops (per face: the next spacing and what
+    blocks it: catalog_end, perimeter_hook with its ldh, or the strip selection checks that fail), the rows'
+    numbers}})."""
+    from Design.SMRF_Conventional_Floor import diaphragm_mat_capacity
+    requirement, layers, trace = policy["diaphragm"], dict(layers), {}
+    for axis in ("x", "y"):
+        steps, stops, limit = [], {}, None
+        while True:
+            mat = diaphragm_mat_capacity({"layers": layers}, axis, requirement)
+            failing = [name for name, ok in (
+                ("in_plane_flexure", mat["flexure"]["demand_kip"] <= mat["flexure"]["capacity_kip"]),
+                ("interface_shear_transfer", mat["transfer"]["demand_kip_per_in"] <= mat["transfer"]["capacity_kip_per_in"]))
+                if not ok]
+            met = not failing
+            if met:
+                break
+            # A failing row slab steel cannot raise stops the axis at once with its cause (2026-11-08 review).
+            limit = _steel_independent_limit(mat, failing)
+            if limit:
+                break
+            moved, stops = False, {}
+            for face in sorted(("top", "bottom"),
+                               key=lambda f: (_mat_share(layers[f"{axis}_{f}"], requirement["gravity_ratio"]), f)):
+                key = f"{axis}_{face}"
+                smaller = [s for s in policy["spacing_options_in"] if s < layers[key]["spacing_in"]]
+                usable = [s for s in smaller if s not in hook_rejected]
+                if not usable:
+                    stops[face] = ({"next_spacing_in": smaller[0], "blocked_by": "perimeter_hook",
+                                    "hook_ldh_in": hook_rejected[smaller[0]]} if smaller
+                                   else {"next_spacing_in": None, "blocked_by": "catalog_end"})
+                    continue
+                layer = _layout(inputs, policy, bar, axis, usable[0])      # the next smaller option
+                failed = (["layer_geometry"] if not layer else
+                          sorted({c["id"] for c in _selection_checks(layer, envelopes[key], inputs, "trial", corner_demand)
+                                  if c["status"] != "pass"}))
+                if failed:
+                    stops[face] = {"next_spacing_in": usable[0], "blocked_by": failed}
+                    continue
+                steps.append({"face": face, "from_spacing_in": layers[key]["spacing_in"], "to_spacing_in": usable[0]})
+                layers[key] = {**layer, "face": face, "demand_envelope": envelopes[key],
+                               "corner_moment_demand_kip_in_per_ft": corner_demand,
+                               "selection_flexural_demand_kip_in_per_ft": max(envelopes[key]["mu_kip_in_per_ft"],
+                                                                               corner_demand or 0.0)}
+                moved = True
+                break
+            if not moved:
+                break
+        trace[axis] = {"met": met, "steps": steps, "failing_rows": [] if met else failing,
+                       "steel_independent_limit": limit, "stops": {} if met else stops,
+                       "flexure_demand_kip": mat["flexure"]["demand_kip"], "flexure_capacity_kip": mat["flexure"]["capacity_kip"],
+                       "transfer_demand_kip_per_in": mat["transfer"]["demand_kip_per_in"],
+                       "transfer_capacity_kip_per_in": mat["transfer"]["capacity_kip_per_in"]}
+    return layers, trace
+
+
+def _steel_independent_limit(mat, failing):
+    """The cause when a failing diaphragm row is one slab steel cannot raise, else None: in-plane flexure with no mat
+    within h/4 of the tension edge outside the edge-beam flange; interface transfer at the 22.9.4.4 concrete term."""
+    if "in_plane_flexure" in failing and mat["flexure"]["mat_width_in"] <= 0.0:
+        return ("in_plane_flexure: no slab mat lies within h/4 of the tension edge outside the edge-beam flange (the "
+                "plan depth and the edge flange set it, not the slab steel)")
+    if "interface_shear_transfer" in failing and mat["transfer"].get("concrete_limited"):
+        return ("interface_shear_transfer: the 22.9.4.4 concrete term governs (the slab thickness and f'c set it, not "
+                "the slab steel)")
+    return None
+
+
+def _diaphragm_causes(trace):
+    """{axis: why the tightening stopped short} for the axes a diaphragm selection did not meet (2026-11-08)."""
+    return {axis: {k: item.get(k) for k in ("failing_rows", "steel_independent_limit", "stops")}
+            for axis, item in sorted((trace or {}).items()) if not item.get("met")}
+
+
+def _diaphragm_reason(causes):
+    """One sentence per unmet axis from its causes."""
+    parts = []
+    for axis, cause in sorted(causes.items()):
+        if cause.get("steel_independent_limit"):
+            parts.append(f"{axis}: {cause['steel_independent_limit']}")
+            continue
+        faces = []
+        for face, stop in sorted((cause.get("stops") or {}).items()):
+            blocked = stop.get("blocked_by")
+            blocked = blocked if isinstance(blocked, str) else ", ".join(blocked or [])
+            at = stop.get("next_spacing_in")
+            faces.append(f"{face} mat {'at its smallest spacing' if at is None else f'at {at:g} in'}: {blocked}")
+        parts.append(f"{axis} ({', '.join(cause.get('failing_rows') or [])}): " + "; ".join(faces))
+    return " | ".join(parts)
 
 
 def _demands(evidence, inputs):
@@ -626,7 +754,10 @@ def design_slab_reinforcement(slab_inputs, demand_evidence, policy=None, context
     invalidate its section location. Membrane axial force is outside scope.
 
     Optional policy: bar_sizes subset [4,5,6], spacing_options_in, clear_cover_in
-    >=0.75, outer_axis x/y. Optional ``context`` (clear_span_x_in,
+    >=0.75, outer_axis x/y, and diaphragm (SMRF_Conventional_Floor
+    .diaphragm_requirement): the mats along an axis whose diaphragm rows fail are
+    tightened within the catalog, the least steel meeting them is selected and
+    diaphragm_selection says why when none does. Optional ``context`` (clear_span_x_in,
     clear_span_y_in, beam_width_in, alpha_f_min, alpha_f_l2_l1_min,
     thickness_screen_passed, column_core_width_in, two_way_shear_path_assessed,
     columns_at_beam_intersections) enables the development, crack-control, shear-path,
@@ -711,21 +842,40 @@ def design_slab_reinforcement(slab_inputs, demand_evidence, policy=None, context
                                 envelope["mu_kip_in_per_ft"], corner_demand or 0.0)}
                         break
         success = len(layers) == 4
+        trace, met = None, True
+        if success and resolved_policy.get("diaphragm") is not None:
+            # The diaphragm rows read these mats (2026-11-08): tighten them within the catalog where the rows fail. A
+            # tightening that does not meet them is not installed; the strip-sized layout stays, with the reason.
+            tightened, trace = _size_for_diaphragm(layers, bar, inputs, resolved_policy, hook_rejected, envelopes,
+                                                   corner_demand)
+            met = all(item["met"] for item in trace.values())
+            if met:
+                layers = tightened
         record["trial_history"].append({"bar_size": bar, "passed": success,
                                         "layers_sized": sorted(layers),
-                                        "spacings_rejected_by_hook_in": sorted(hook_rejected)})
+                                        "spacings_rejected_by_hook_in": sorted(hook_rejected),
+                                        **({"diaphragm": trace} if trace is not None else {})})
         if success:
             score = sum(layer["area_in2_per_ft"] for layer in layers.values())
             candidates.append((score, bar, {"bar_size": bar, "outer_axis": resolved_policy["outer_axis"],
                                            "mat_clear_gap_in": gap, "minimum_mat_clear_gap_in": minimum_gap,
-                                           "uniform_all_panels_and_floors": True, "layers": layers}))
+                                           "uniform_all_panels_and_floors": True, "layers": layers},
+                               met, trace))
     if not candidates:
         checks = [make_check("slab_strip_reinforcement_ladder", "ACI 318-19 Chapters 8, 20, 21, 22, 25",
                              1, 0, details={"reason": "No allowed four-layer layout passes; increase slab thickness or revisit demands/policy."}),
                   *_open_checks(resolved_context)]
     else:
-        _, _, selected = min(candidates, key=lambda item: (item[0], item[1]))
+        # The least steel among the layouts that meet the diaphragm rows, else the strip-sized least steel (2026-11-08).
+        _, _, selected, met, trace = min(candidates, key=lambda item: (not item[3], item[0], item[1]))
         record["layout"] = selected
+        if resolved_policy.get("diaphragm") is not None:
+            record["diaphragm_selection"] = {
+                "version": resolved_policy["diaphragm"]["version"], "met": met, "bar_size": selected["bar_size"],
+                "axes": trace, "causes": None if met else _diaphragm_causes(trace),
+                "reason": None if met else ("the diaphragm rows are not met with the permitted mats; the strip-sized "
+                                             "least-steel layout is kept and those rows fail: "
+                                             + _diaphragm_reason(_diaphragm_causes(trace)))}
         checks = [make_check("slab_strip_cover", "ACI 318-19 Table 20.5.1.3.1, sheltered slab #11 and smaller",
                              resolved_policy["clear_cover_in"], .75, ">=", "in"),
                   make_check("slab_strip_face_mat_clearance", "ACI 318-19 25.2; conservative mat placement constraint",

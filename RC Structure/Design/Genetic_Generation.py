@@ -58,6 +58,12 @@ below 1. A pool candidate drawn for a parent, in either branch, is kept in the c
 drawn from the preferred branch again. The counters (preferred_selection) keep apart what was proposed (eligible pool
 candidates when a parent is first routed), drawn (by branch), completely evaluated, evaluated incompletely or with an
 error, and accepted.
+
+v3_8 (2026-11-08): the drift step policy drift_jump_policy (none, the default, or stiffness_sized_v1: Genetic_Operators
+v11) is part of the configuration and, when declared, of the proposal policy; severity_preferred_jumps_v2 is accepted
+wherever v1 is. A stiffness-sized step is not a local step in the jump draw counts, drift_sized_proposals_drawn and
+drift_sized_only_drawn count its draws, and the child-versus-parent record keeps the step's estimate beside the
+evaluated drift.
 """
 from __future__ import annotations
 
@@ -87,7 +93,7 @@ from Design.Config import BEAM_PRACTICAL_RATIO_AUTHORIZED_MAX, validate_beam_pra
 from Design.Verification_Integrity import exclusive_lease
 from Model import Member_Groups as mg
 
-VERSION = "seisframe_ga_generation_v3_7"
+VERSION = "seisframe_ga_generation_v3_8"
 INITIALIZATION_POLICIES = ("seed_only_v1", "seed_r1_neighbors_v1", "uniform_then_repair_v1", "constructive_profiles_v1")
 ENVIRONMENT_KEYS = ("SLAB_THICKNESS_IN", "FLOOR_SUPERIMPOSED_DEAD_LOAD_KSF", "SEISMIC_LIVE_LOAD_FRACTION",
                     "FLOOR_TRANSFER", "SLAB_ACTIONS", "SLAB_REINFORCEMENT")
@@ -148,11 +154,14 @@ class GenerationConfig:
     beam_jump_max_seconds: float = 15.0
     beam_jump_partial_tolerance: float = 0.02
     beam_jump_min_gain: float = 0.02
-    # severity_preferred_jumps_v1 (Genetic_Operators v10; experimental search parameters, not code thresholds): the share
-    # of guided draws given to the severe preferred pool when it is not empty, and the failure utilization from which a
-    # failure's screened demand-sized proposals enter it.
+    # severity_preferred_jumps_v1 and v2 (Genetic_Operators v10, v11; experimental search parameters, not code
+    # thresholds): the share of guided draws given to the severe preferred pool when it is not empty (v2 guards it by
+    # the failure weight the pool addresses), and the failure utilization from which a failure's screened
+    # demand-sized proposals enter it.
     preferred_severe_utilization: float = 1.25
     preferred_share: float = 0.80
+    # H5 drift steps (Genetic_Operators v11): none (the one-step H5) or stiffness_sized_v1 (2026-11-08).
+    drift_jump_policy: str = operators.DRIFT_NONE
 
     def validate(self):
         for name in ("population_size", "offspring_per_generation", "max_generations", "max_evaluations",
@@ -184,6 +193,8 @@ class GenerationConfig:
             raise ValueError(f"guided_selection must be one of {operators.SELECTION_POLICIES}")
         if self.beam_jump_policy not in jumps.POLICIES:
             raise ValueError(f"beam_jump_policy must be one of {jumps.POLICIES}")
+        if self.drift_jump_policy not in operators.DRIFT_POLICIES:
+            raise ValueError(f"drift_jump_policy must be one of {operators.DRIFT_POLICIES}")
         # (name, lower bound, whether it may equal the bound, upper bound inclusive)
         for name, low, closed, high in (("severity_floor", 0.0, False, 1.0), ("severity_cap", 0.0, False, None),
                                         ("categorical_weight", 0.0, False, 1.0), ("beam_jump_target_dcr", 0.0, False, 1.0),
@@ -205,9 +216,9 @@ class GenerationConfig:
                     or value < low or (high is not None and value > high)):
                 raise ValueError(f"{name} must be a finite number of at least {low:g}"
                                  + (f" and at most {high:g}" if high is not None else ""))
-        if self.guided_selection == operators.PREFERRED:
+        if self.guided_selection in operators.PREFERRED_POLICIES:
             if self.beam_jump_policy != jumps.DEMAND_SIZED:
-                raise ValueError(f"guided_selection {operators.PREFERRED} needs beam_jump_policy {jumps.DEMAND_SIZED}: "
+                raise ValueError(f"guided_selection {self.guided_selection} needs beam_jump_policy {jumps.DEMAND_SIZED}: "
                                  "its preferred pool is the screened demand-sized proposals")
             if not self.beam_jump_min_gain > 0:
                 raise ValueError("beam_jump_min_gain must be above zero under the preference (a candidate must reduce "
@@ -216,14 +227,36 @@ class GenerationConfig:
                 raise ValueError("preferred_share must be below 1: the normal branch keeps every eligible route")
 
 
+DRIFT_ROW = "drift|demands.story_drift|"
+
+
+def _largest_drift(checks):
+    """(utilization, row key) of the largest known story-drift utilization in a record's checks, or (None, None)."""
+    rows = [(e.get("u"), k) for k, e in (checks or {}).items() if k.startswith(DRIFT_ROW)
+            and e.get("s") in population.KNOWN and diagnostics.finite(e.get("u"))]
+    return max(rows) if rows else (None, None)
+
+
+def _governing_drift(parent, child):
+    """The governing story drift before and after a mutation (2026-11-08): the parent's and the child's largest
+    known drift utilization with its row, whatever story the requesting diagnostic named."""
+    before, after = _largest_drift(parent.get("checks")), _largest_drift(child.get("checks"))
+    return {"parent_utilization": before[0], "parent_row": before[1], "child_utilization": after[0],
+            "child_row": after[1],
+            "lower": None if before[0] is None or after[0] is None else after[0] < before[0]}
+
+
 def jump_draw_kind(origins):
-    """How a drawn guided proposal relates to the demand-sized screen: "jump" (only a shortlisted jump proposes it),
+    """How a drawn guided proposal relates to the demand-sized screen: "jump" (only a shortlisted jump proposes it,
+    a stiffness-sized drift step aside),
     "annotated_local_step" (a local step the gene's screen also shortlisted), "unit_target_step" (a local step annotated
     only as a unit's own target option) or None."""
     def scope(origin):
         return ((origin.get("jump") or {}).get("matched") or {}).get("scope")
     sized = [o for o in origins if o.get("step") == "demand_sized"]
-    if sized and len(sized) == len(origins) and any(scope(o) != "unit_target" for o in sized):
+    # A stiffness-sized drift step is not a local step either (2026-11-08), as in Genetic_Operators.preferred_pool.
+    local = [o for o in origins if o.get("step") not in ("demand_sized", "drift_sized")]
+    if sized and not local and any(scope(o) != "unit_target" for o in sized):
         return "jump"
     if any(scope(o) != "unit_target" for o in sized):
         return "annotated_local_step"
@@ -235,11 +268,12 @@ def proposal_policy(config, cfg=None):
     rule with the parameters each uses, and the beam face steel ratio ceiling the jump screen prices with
     (Genetic_Jumps.ratio_ceiling; None without a design configuration)."""
     selection = {"policy": config.guided_selection}
-    if config.guided_selection in (operators.SEVERITY_WEIGHTED, operators.PREFERRED):
+    if config.guided_selection in (operators.SEVERITY_WEIGHTED, *operators.PREFERRED_POLICIES):
         selection.update(version=operators.SELECTION_VERSION, severity_floor=config.severity_floor,
                          severity_cap=config.severity_cap, categorical_weight=config.categorical_weight)
-    if config.guided_selection == operators.PREFERRED:
-        selection.update(preference_version=operators.PREFERENCE_VERSION,
+    if config.guided_selection in operators.PREFERRED_POLICIES:
+        selection.update(preference_version=(operators.PREFERENCE_VERSION_V2 if config.guided_selection
+                                             == operators.PREFERRED_V2 else operators.PREFERENCE_VERSION),
                          severe_utilization=config.preferred_severe_utilization, preferred_share=config.preferred_share,
                          target_dcr=config.beam_jump_target_dcr, min_gain=config.beam_jump_min_gain)
     jump = {"policy": config.beam_jump_policy}
@@ -248,7 +282,12 @@ def proposal_policy(config, cfg=None):
                     max_sections=config.beam_jump_max_sections, max_seconds=config.beam_jump_max_seconds,
                     partial_tolerance=config.beam_jump_partial_tolerance, min_gain=config.beam_jump_min_gain,
                     steel_scan_fraction=jumps.STEEL_SCAN_FRACTION, baseline_tolerance=jumps.BASELINE_TOLERANCE)
-    return {"guided_selection": selection, "beam_jump": jump,
+    # The drift step rule only when it is declared (2026-11-08): an earlier configuration keeps its evaluation basis.
+    drift = ({} if config.drift_jump_policy == operators.DRIFT_NONE else
+             {"drift_jump": {"policy": config.drift_jump_policy, "version": operators.VERSION,
+                            "trigger_utilization": operators.DRIFT_SIZED_TRIGGER,
+                            "reach": operators.DRIFT_SIZED_REACH, "target_utilization": operators.DRIFT_TARGET}})
+    return {"guided_selection": selection, "beam_jump": jump, **drift,
             "beam_steel_ratio": None if cfg is None else jumps.ratio_ceiling(cfg),
             "authorized_beam_practical_max": BEAM_PRACTICAL_RATIO_AUTHORIZED_MAX}
 
@@ -452,8 +491,8 @@ class GenerationRun:
         # The proposal policy is part of the evaluation basis; a basis that names another one is refused.
         policy = proposal_policy(config, cfg)
         if "proposal_policy" in basis and basis["proposal_policy"] != policy:
-            raise ValueError("the basis names another proposal policy (guided selection, beam jumps or beam steel ratio "
-                             "ceiling) than this configuration's")
+            raise ValueError("the basis names another proposal policy (guided selection, beam jumps, drift steps or beam "
+                             "steel ratio ceiling) than this configuration's")
         basis = {**basis, "proposal_policy": policy}
         self.case_id, self.basis = case_id, basis
         self.basis_id = diagnostics.digest(basis)
@@ -1019,7 +1058,8 @@ class GenerationRun:
         return {"parent_identity": record["realized_identity"], "basis_identity": self.basis_id, "genes": self.genes,
                 "genome": list(record["genome"]), "groups": self.groups, "joints": topology["joints"],
                 "joint_types": topology["joint_types"], "num_floor": int(self.seed_state.counts["num_floor"]),
-                "guided_policy": {"beam_jump": self.config.beam_jump_policy}}
+                "guided_policy": {"beam_jump": self.config.beam_jump_policy,
+                                  "drift_jump": self.config.drift_jump_policy}}
 
     def _load_topology(self, sha):
         value = json.loads(self._path(f"topology/{sha}.json").read_text(encoding="utf-8"))
@@ -1117,16 +1157,21 @@ class GenerationRun:
                         routes[key] = routes.get(key, 0) + alternatives["jumps"].get(key, 0)
                     for reason, n in alternatives["jumps"]["fallbacks"].items():
                         routes["fallbacks"][reason] = routes["fallbacks"].get(reason, 0) + n
-                    if self.config.guided_selection == operators.PREFERRED:
+                    if alternatives.get("drift_sized"):
+                        # The stiffness-sized drift steps' outcomes per routed parent (2026-11-08).
+                        drift_routes = c.setdefault("drift_sized_routes", {})
+                        for outcome, n in alternatives["drift_sized"].items():
+                            drift_routes[outcome] = drift_routes.get(outcome, 0) + n
+                    if self.config.guided_selection in operators.PREFERRED_POLICIES:
                         c["preferred_selection"]["proposed"] += len(
                             operators.preferred_pool(alternatives, self.selection)["eligible"])
             selection = self.selection
-            if self.config.guided_selection == operators.PREFERRED:
+            if self.config.guided_selection in operators.PREFERRED_POLICIES:
                 # The pool candidates already drawn for this parent (either branch) are not drawn from it again.
                 selection = {**self.selection, "exhausted": self.state["preferred_drawn"].get(parent["id"], [])}
             proposal = operators.choose_guided(alternatives, self.rng, selection)
             chosen = (proposal or {}).get("selection") or {}
-            if chosen.get("policy") == operators.PREFERRED:
+            if chosen.get("policy") in operators.PREFERRED_POLICIES:
                 preferred = c["preferred_selection"]
                 preferred["guided_draws"] += 1
                 preferred["draws_with_pool"] += bool(chosen["pool_existed"])
@@ -1148,6 +1193,11 @@ class GenerationRun:
                 elif drawn_kind == "unit_target_step":
                     # a local step annotated only as a unit's own target option (counted apart)
                     c["jump_unit_target_steps_drawn"] = c.get("jump_unit_target_steps_drawn", 0) + 1
+                if any(o.get("step") == "drift_sized" for o in proposal["origins"]):
+                    # a genome a stiffness-sized drift step proposes, and whether no other origin does (2026-11-08)
+                    c["drift_sized_proposals_drawn"] = c.get("drift_sized_proposals_drawn", 0) + 1
+                    if all(o.get("step") == "drift_sized" for o in proposal["origins"]):
+                        c["drift_sized_only_drawn"] = c.get("drift_sized_only_drawn", 0) + 1
         if proposal is None:
             proposal = operators.random_proposal(ctx, self.rng)
         if proposal is None:
@@ -1401,7 +1451,16 @@ class GenerationRun:
             entry = {"diagnostic_id": did, "reason": origin.get("reason"), "operator": origin.get("operator"),
                      "parent": {"status": old.get("status"), "demand": old.get("demand"), "capacity": old.get("capacity"),
                                 "comparison": old.get("comparison"), "units": old.get("units")}}
-            if component:
+            if component and (family, check_id) == diagnostics.EXHAUSTION_SOURCE:
+                # An exhausted column line is resolved when the child's own diagnosis no longer names that line,
+                # whatever else keeps the row failing (its beams, another line) (2026-11-08 review).
+                child_diag = child.get("diagnostics") or {}
+                known = child_diag.get("status") == "diagnosed"
+                still = next((d for d in child_diag.get("diagnostics") or [] if d.get("id") == did), None)
+                entry["child"] = {"status": ("fail" if still else "pass") if known else "unknown",
+                                  "blocked_at": (still or {}).get("band_groups")}
+                entry["improved"] = (still is None) if known else None
+            elif component and (family, check_id) == diagnostics.STRENGTH_SOURCE:
                 part = ((strengths or {}).get(location) or {}).get(component) or {}
                 dcr = part.get("dcr")
                 entry["child"] = {"status": ("fail" if dcr > 1.0 else "pass") if diagnostics.finite(dcr) else "unknown",
@@ -1427,11 +1486,20 @@ class GenerationRun:
                 entry["estimated"] = {k: estimate.get(k) for k in ("estimated_dcr", "matched", "meets_target_estimated",
                                                                    "smallest_confirmed", "pool", "target_dcr", "outcome",
                                                                    "basis")}
+            drift = next((o["drift"] for o in child["origins"]
+                          if o.get("diagnostic_id") == did and isinstance(o.get("drift"), dict)), None)
+            if drift is not None:
+                # The stiffness-sized step's estimate (2026-11-08), beside the drift the evaluation found.
+                entry["estimated_drift"] = {k: drift.get(k) for k in ("utilization", "stiffness_ratio",
+                                                                      "estimated_utilization", "target_utilization",
+                                                                      "from", "to", "rank_in_direction",
+                                                                      "options_in_direction", "outcome", "basis")}
             entry["resolved"] = entry["child"]["status"] == "pass"
             targets.append(entry)
         gained = sorted(k for k, e in child["checks"].items() if e["s"] in population.KNOWN
                         and ((parent.get("checks") or {}).get(k) or {}).get("s") not in population.KNOWN)
-        return {"parent": parent["id"], "targets": targets, "collateral": population.regressions(parent, child),
+        return {"parent": parent["id"], "targets": targets, "drift": _governing_drift(parent, child),
+                "collateral": population.regressions(parent, child),
                 "evidence_gained": {"count": len(gained), "ids": gained[:20]},
                 "quantities": {"parent": parent.get("quantities"), "child": child.get("quantities")}}
 
@@ -1494,7 +1562,7 @@ class GenerationRun:
         c["evaluation_seconds"] += record["elapsed_seconds"]
         branch = ((record.get("proposal") or {}).get("selection") or {}).get("branch")
         if branch in ("preferred", "normal") and (record.get("proposal") or {}).get("selection", {}).get("policy") \
-                == operators.PREFERRED:
+                in operators.PREFERRED_POLICIES:
             # Completely evaluated, evaluated incompletely, or an evaluator or processing error: kept apart.
             tier = ("errors" if record["outcome"] == "error" else
                     "evaluated" if record.get("numerical_complete") is True else "incomplete")

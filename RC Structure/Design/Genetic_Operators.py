@@ -110,6 +110,29 @@ v10 (2026-11-01, severity plus demand-sized preference; a third declared selecti
       other checks keep their routes and their severity weighting in the normal branch, and so do the column clearance
       and coordination proposals of a threading-constrained beam (a beam-only change whose target stays unmet says so).
       The preferred_share and severe_utilization defaults are experimental search parameters, not code thresholds.
+
+v11 (2026-11-08, stiffness-sized drift steps; declared run policies, the earlier rules remain):
+
+  Stiffness-sized H5 steps (ctx["guided_policy"]["drift_jump"] == stiffness_sized_v1; "none" keeps H5 as in v10).
+      A story drift or stability failure at utilization u >= DRIFT_SIZED_TRIGGER keeps its local steps and adds, for
+      each target gene H5 names (the SFRS columns of the story, the beams of the floors that bound it), one larger
+      option of the lever's own direction: among the larger options of that direction in the gene's catalog, the
+      smallest whose flexural stiffness ratio to the parent's reaches u, else the stiffest of them (a square column
+      I ~ h^4; a deeper beam keeps at least its width, I ~ b h^3). The catalog and u bound the step: it never asks
+      more than the estimate needs. One requested gene; its origin (step drift_sized)
+      carries the ratio and the estimate u / ratio. A member's stiffness ratio is not the building's drift ratio: the
+      estimate chooses the option and is recorded with it, the full evaluation decides, and the profile repair still
+      applies.
+  severity_preferred_jumps_v2 (choose_guided). v1 with a branch guard: the preferred branch is drawn with probability
+      a = preferred_share * W_pool / W_all, W_pool the weight of the failure keys the pool addresses (every key whose
+      proposals include an eligible pool genome: the jump's own key, and a drift or other key proposing the same
+      genome) and W_all the weight of every failure key that proposed (failure_table), a key of the beam-flexure
+      family the demand-sized jumps serve (Genetic_Jumps.LEVERS) that the pool does not address left out of both.
+      A failure the pool does not address (drift, strong column, joint shear, an exhausted column line) moves its
+      share of the preferred branch into the normal branch, where the drift proposals (local and stiffness-sized)
+      are: with beam flexure the only failure family, a is v1's. A key counts as addressed when any of its
+      proposals is an eligible pool genome, so a drift key whose sized step equals a beam jump leaves a at v1's
+      until that genome is drawn. The pool and its scores are v1's.
 """
 from __future__ import annotations
 
@@ -118,14 +141,24 @@ import copy
 from Design import Genetic_Jumps as jumps
 from Design.Genetic_Diagnostics import RULES, digest, finite
 
-VERSION = "seisframe_ga_operators_v10"
+VERSION = "seisframe_ga_operators_v11"
 OPERATORS = ("H1", "H2", "H3", "H4", "H5", "R1")
 UNIFORM = "uniform_operator_v1"
 SEVERITY_WEIGHTED = "severity_weighted_v1"
 PREFERRED = "severity_preferred_jumps_v1"
-SELECTION_POLICIES = (UNIFORM, SEVERITY_WEIGHTED, PREFERRED)
+PREFERRED_V2 = "severity_preferred_jumps_v2"
+SELECTION_POLICIES = (UNIFORM, SEVERITY_WEIGHTED, PREFERRED, PREFERRED_V2)
+PREFERRED_POLICIES = (PREFERRED, PREFERRED_V2)
 SELECTION_VERSION = "severity_weighted_failure_selection_v1"
 PREFERENCE_VERSION = "severe_demand_sized_preference_v1"
+PREFERENCE_VERSION_V2 = "severe_demand_sized_preference_guarded_v1"
+# Drift steps of H5 (v11): "none" keeps the one-step H5; stiffness_sized_v1 adds the bounded larger option.
+DRIFT_NONE = "none"
+DRIFT_SIZED = "stiffness_sized_v1"
+DRIFT_POLICIES = (DRIFT_NONE, DRIFT_SIZED)
+DRIFT_SIZED_TRIGGER = 1.25       # the drift or stability utilization from which H5 adds a stiffness-sized option
+DRIFT_SIZED_REACH = "lever_direction_catalog"   # a sized step reaches any larger option of its lever's direction
+DRIFT_TARGET = 1.0               # drift estimates aim at the limit itself
 # The levers that move columns (clearance and coordination of a threading-constrained or lane-limited beam).
 COLUMN_LEVERS = ("column_up", "column_lanes", "transition_lanes")
 # Reasons whose failures share one key per actionable unit: the design tie (size gene) of the member group, whose
@@ -133,7 +166,9 @@ COLUMN_LEVERS = ("column_up", "column_lanes", "transition_lanes")
 MEMBER_KEYS = {"beam_flexure": "member_strength", "beam_lane_limited_strength": "member_strength",
                "beam_threading_constrained_strength": "member_strength", "column_pm": "member_strength",
                "beam_capacity_shear": "capacity_shear", "column_capacity_shear": "capacity_shear",
-               "beam_width_room": "beam_width_room", "beam_row_depth": "beam_row_depth"}
+               "beam_width_room": "beam_width_room", "beam_row_depth": "beam_row_depth",
+               # its own key (2026-11-08 review): a predicate keeps its categorical weight beside P-M ratio failures
+               "column_line_exhausted": "column_line"}
 
 
 def frontier(options, old, lever):
@@ -215,9 +250,10 @@ def route(ctx, diagnostic):
     if demand_sized:
         base["jumps"] = []
 
-    def steps(gid, lever, target=None, jump=False):
+    def steps(gid, lever, target=None, jump=False, drift=False):
         """(gene index, gene, its options, the parent's value, the legal targets) of one lever on one group; with
-        ``jump``, ``target`` only (a screened demand-sized option), when it is a move of this lever."""
+        ``jump``, ``target`` only (a screened demand-sized option), when it is a move of this lever; with ``drift``,
+        ``target`` only (a stiffness-sized option), when it is a larger option of this lever's direction."""
         kind = "grade" if lever == "grade_up" else "size"
         matches = [(i, g) for i, g in enumerate(ctx["genes"]) if g["kind"] == kind and gid in g["groups"]]
         if len(matches) != 1:
@@ -228,6 +264,9 @@ def route(ctx, diagnostic):
         if jump:
             wanted = None if target is None else (tuple(target) if kind == "size" else target)
             choices = [x for x in options if x == wanted and jumps.in_direction(lever, old, x)]
+        elif drift:
+            wanted = None if target is None else tuple(target)
+            choices = [x for x in options if x == wanted and drift_direction(lever, old, x)]
         elif lever == "grade_up":
             higher = [x for x in options if x > old]
             choices = [min(higher)] if higher else []
@@ -246,8 +285,8 @@ def route(ctx, diagnostic):
         if steps(gid, lever, target)[4]:              # only a step that exists is withheld
             base["withheld"].append({"lever": lever, "group": gid, "reason": rule})
 
-    def add(gid, lever, target=None, transition=None, jump=None):
-        index, gene, options, old, choices = steps(gid, lever, target, jump is not None)
+    def add(gid, lever, target=None, transition=None, jump=None, drift=None):
+        index, gene, options, old, choices = steps(gid, lever, target, jump is not None, drift is not None)
         for target in choices:
             raw = list(ctx["genome"])
             raw[index] = options.index(target)
@@ -257,6 +296,9 @@ def route(ctx, diagnostic):
             if jump is not None:
                 origin["step"] = "demand_sized"
                 origin["jump"] = dict(jump)
+            if drift is not None:
+                origin["step"] = "drift_sized"
+                origin["drift"] = dict(drift)
             candidates.append({"operator": operator, "parent_identity": ctx["parent_identity"],
                                "basis_identity": ctx["basis_identity"], "requested_genome": raw,
                                "origins": [origin],
@@ -546,6 +588,19 @@ def route(ctx, diagnostic):
             return stop("no_eligible_sfrs_band")
         for gid in targets:
             add(gid, "column_up" if groups[gid]["member_type"] == "column" else "depth")
+        severity_u = utilization(d)
+        if ((ctx.get("guided_policy") or {}).get("drift_jump", DRIFT_NONE) == DRIFT_SIZED and severity_u is not None
+                and severity_u >= DRIFT_SIZED_TRIGGER):
+            # A bounded stiffness-sized option per target gene (v11): the estimate chooses the option only.
+            base["drift_sized"] = []
+            for gid in targets:
+                lever = "column_up" if groups[gid]["member_type"] == "column" else "depth"
+                sized = stiffness_sized_option(ctx, gid, lever, severity_u)
+                base["drift_sized"].append({"group": gid, "lever": lever,
+                                            "outcome": None if sized is None else sized["outcome"],
+                                            "to": None if sized is None else sized["option"]})
+                if sized is not None and sized["option"] is not None:
+                    add(gid, lever, target=sized["option"], drift=sized["estimate"])
     unique = {}
     for p in candidates:
         key = tuple(p["requested_genome"])
@@ -556,6 +611,49 @@ def route(ctx, diagnostic):
     proposals = sorted(unique.values(), key=lambda p: (p["requested_gene"], p["requested_genome"]))
     return {**base, "status": "proposed" if proposals else "abstain",
             "reason": "eligible_alternatives" if proposals else "no_legal_move", "proposals": proposals}
+
+
+def drift_direction(lever, old, new):
+    """Whether ``new`` is a larger option of a drift step's lever: a larger square column, or a deeper beam that
+    keeps at least its width."""
+    if lever == "column_up":
+        return new[0] == new[1] and new[0] > old[0] and new[1] > old[1]
+    if lever == "depth":
+        return new[1] > old[1] and new[0] >= old[0]
+    return False
+
+
+def stiffness_sized_option(ctx, gid, lever, utilization_value):
+    """The option a stiffness-sized H5 step requests for ``gid`` (v11): among the larger options of the lever's
+    direction (drift_direction) in its gene's catalog, ordered by flexural stiffness, the smallest whose stiffness
+    ratio to the parent's reaches ``utilization_value``, else the stiffest of them. A square column's I ~ h^4, a
+    beam's ~ b h^3. Returns None without exactly one size gene, else {"option" (None when no larger option exists),
+    "outcome", "estimate"}; the estimate chooses the option, is recorded with the proposal and never certifies
+    it."""
+    matches = [(i, g) for i, g in enumerate(ctx["genes"]) if g["kind"] == "size" and gid in g["groups"]]
+    if len(matches) != 1 or lever not in ("column_up", "depth"):
+        return None
+    index, gene = matches[0]
+    options = [tuple(o) for o in gene["options"]]
+    old = options[ctx["genome"][index]]
+
+    def stiffness(x):
+        return float(x[0]) ** 4 if lever == "column_up" else float(x[0]) * float(x[1]) ** 3
+    larger = sorted((x for x in options if drift_direction(lever, old, x)), key=lambda x: (stiffness(x), x))
+    if not larger:
+        return {"option": None, "outcome": "no_larger_option", "estimate": None}
+    # The estimate aims at DRIFT_TARGET: the smallest option whose estimated utilization u / ratio reaches it.
+    reaching = [x for x in larger if stiffness(x) / stiffness(old) >= utilization_value / DRIFT_TARGET]
+    chosen = reaching[0] if reaching else larger[-1]
+    ratio = stiffness(chosen) / stiffness(old)
+    return {"option": list(chosen), "outcome": "reaches_utilization_estimated" if reaching else "stiffest_within_bound",
+            "estimate": {"basis": ("member flexural stiffness ratio (square column h^4, beam b h^3); the building's "
+                                   "drift is what the full evaluation finds"),
+                         "utilization": utilization_value, "stiffness_ratio": ratio,
+                         "estimated_utilization": utilization_value / ratio, "target_utilization": DRIFT_TARGET,
+                         "rank_in_direction": larger.index(chosen) + 1, "options_in_direction": len(larger),
+                         "from": list(old), "to": list(chosen),
+                         "outcome": "reaches_utilization_estimated" if reaching else "stiffest_within_bound"}}
 
 
 def utilization(d):
@@ -633,8 +731,12 @@ def guided_alternatives(ctx, diagnostics):
     the route, and fallbacks by reason)."""
     by_operator, abstentions, withheld, failures = {}, {}, {}, {}
     jump_counts = {"proposed": 0, "local_step": 0, "other_lever": 0, "unit_target": 0, "fallbacks": {}}
+    drift_counts = {}
     for d in diagnostics:
         result = route(ctx, d)
+        for item in result.get("drift_sized") or []:
+            outcome = item.get("outcome") or "no_size_gene"
+            drift_counts[outcome] = drift_counts.get(outcome, 0) + 1
         for item in result.get("withheld") or []:
             key = f"{item['lever']}:{item['reason'].split(':', 1)[0]}"
             withheld[key] = withheld.get(key, 0) + 1
@@ -680,7 +782,9 @@ def guided_alternatives(ctx, diagnostics):
     return {"by_operator": {op: sorted(b.values(), key=lambda p: (p["requested_gene"], p["requested_genome"]))
                             for op, b in sorted(by_operator.items())},
             "abstentions": dict(sorted(abstentions.items())), "withheld": dict(sorted(withheld.items())),
-            "routes": len(diagnostics), "failures": dict(sorted(failures.items())), "jumps": jump_counts}
+            "routes": len(diagnostics), "failures": dict(sorted(failures.items())), "jumps": jump_counts,
+            # the stiffness-sized drift steps' outcomes, only where a route took one (2026-11-08)
+            **({"drift_sized": dict(sorted(drift_counts.items()))} if drift_counts else {})}
 
 
 def merge_origins(alternatives, requested_genome):
@@ -754,7 +858,7 @@ def preferred_pool(alternatives, selection, exhausted=()):
     done = {tuple(g) for g in exhausted}
     per_key, excluded, screened = {}, [], 0
     for genome, (p, origins) in sorted(_origins_by_genome(alternatives).items()):
-        local = any(o.get("step") != "demand_sized" for o in origins)
+        local = any(o.get("step") not in ("demand_sized", "drift_sized") for o in origins)
         best, reasons, support = {}, {}, {}
 
         def exclude(base, reason, **numbers):
@@ -910,12 +1014,12 @@ def choose_guided(alternatives, rng, selection=None):
                     sum(tuple(p["requested_genome"]) == key for p in alternatives["by_operator"][op])
                     / (len(operators) * len(alternatives["by_operator"][op])) for op in operators)}
         return proposal
-    if policy not in (SEVERITY_WEIGHTED, PREFERRED):
+    if policy not in (SEVERITY_WEIGHTED, *PREFERRED_POLICIES):
         raise ValueError(f"unknown guided selection policy {policy!r}")
     table, shares = failure_table(alternatives, selection)
     if not table:
         return None
-    if policy == PREFERRED:
+    if policy in PREFERRED_POLICIES:
         return _preferred_choice(alternatives, rng, selection, table, shares)
     genome, total = _share_draw(shares, rng)
     share, governing = shares[genome]
@@ -955,19 +1059,43 @@ def guided_distribution(alternatives, selection=None):
     _table, shares = failure_table(alternatives, selection)
     total = sum(s for s, _r in shares.values())
     normal = {g: shares[g][0] / total for g in shares}
-    if policy != PREFERRED:
+    if policy not in PREFERRED_POLICIES:
         return {g: {"probability": normal[g], "preferred": None, "normal": normal[g]} for g in sorted(normal)}
     pool = preferred_pool(alternatives, selection, selection.get("exhausted") or ())
-    alpha = selection["preferred_share"] if pool["eligible"] else 0.0
+    alpha, _guard = _preferred_alpha(selection, pool, _table)
     preferred = {g: (pool["shares"][g][0] / pool["total"] if g in pool["shares"] else 0.0) for g in normal}
     return {g: {"probability": alpha * preferred[g] + (1.0 - alpha) * normal[g], "preferred": preferred[g],
                 "normal": normal[g]} for g in sorted(normal)}
 
 
+def _preferred_alpha(selection, pool, table):
+    """(probability of the preferred branch, guard record). preferred_share when the pool is not empty; under
+    severity_preferred_jumps_v2 times the share of the failure weight that the keys the pool addresses carry (every
+    key whose proposals include an eligible pool genome) among the keys that proposed, a beam-flexure-family key
+    the pool does not address left out of both (module docstring, v11), else None as the guard record."""
+    if not pool["eligible"]:
+        return 0.0, None
+    alpha = selection["preferred_share"]
+    if selection.get("policy") != PREFERRED_V2:
+        return alpha, None
+    genomes = {tuple(entry["genome"]) for entry in pool["eligible"]}
+    keys = {row["key"] for row in table if any(tuple(g) in genomes for g in row["genomes"])}
+    # A beam-flexure-family key the pool does not address is neutral (2026-11-08 review): it neither raises nor
+    # lowers the share, so with that family alone the probability is v1's.
+    considered = [row for row in table if row["key"] in keys or row.get("reason") not in jumps.LEVERS]
+    total = sum(row["weight"] for row in considered)
+    share = sum(row["weight"] for row in considered if row["key"] in keys) / total if total > 0 else 0.0
+    return alpha * share, {"pool_keys": sorted({entry["key"] for entry in pool["eligible"]}, key=str),
+                           "addressed_keys": sorted(keys, key=str), "addressed_weight_share": share,
+                           "neutral_keys": sorted({row["key"] for row in table} - {row["key"] for row in considered},
+                                                   key=str),
+                           "preferred_share": alpha}
+
+
 def _preferred_choice(alternatives, rng, selection, table, shares):
-    """The severity_preferred_jumps_v1 draw (module docstring, v10)."""
+    """The severity_preferred_jumps_v1 / v2 draw (module docstring, v10 and v11)."""
     pool = preferred_pool(alternatives, selection, selection.get("exhausted") or ())
-    alpha = selection["preferred_share"] if pool["eligible"] else 0.0
+    alpha, guard = _preferred_alpha(selection, pool, table)
     branch_ticket = rng.random()
     preferred = bool(pool["eligible"]) and branch_ticket < alpha
     if preferred:
@@ -995,12 +1123,14 @@ def _preferred_choice(alternatives, rng, selection, table, shares):
     proposal = copy.deepcopy(found)
     proposal["origins"] = merge_origins(alternatives, list(genome))
     proposal["selected_operator"] = operator
+    policy = selection.get("policy", PREFERRED)
     proposal["selection"] = {
-        "policy": PREFERRED, "version": SELECTION_VERSION, "preference_version": PREFERENCE_VERSION,
+        "policy": policy, "version": SELECTION_VERSION,
+        "preference_version": PREFERENCE_VERSION_V2 if policy == PREFERRED_V2 else PREFERENCE_VERSION,
         "parameters": {k: selection[k] for k in ("severity_floor", "severity_cap", "categorical_weight",
                                                  "severe_utilization", "preferred_share", "target_dcr", "min_gain")},
         "branch": "preferred" if preferred else "normal",
-        "branch_probabilities": {"preferred": alpha, "normal": 1.0 - alpha},
+        "branch_probabilities": {"preferred": alpha, "normal": 1.0 - alpha}, "branch_guard": guard,
         "fallback": pool["fallback"], "pool_existed": bool(pool["eligible"]),
         "preferred_candidate": genome in pool["shares"],
         "proposal_probability": alpha * p_preferred + (1.0 - alpha) * p_normal,

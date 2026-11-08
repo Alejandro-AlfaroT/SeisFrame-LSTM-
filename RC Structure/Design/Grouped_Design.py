@@ -82,7 +82,8 @@ EVALUATION_VERSION = "grouped_candidate_evaluation_v7_computed_common_actions"
 CYCLE_RESOLUTION_ID = "reinforcement_cycle_verified_resolution_v1"
 CYCLE_RESOLUTION_MAX_CANDIDATES = 4   # distinct states of a cycle tried, in _cycle_candidates order
 STEEL_UNIT_WEIGHT_LB_PER_IN3 = 490.0 / 1728.0
-SLAB_CAGE_PASSES = 2          # re-pricings of the slab layout on the selected cages before it is reported as not settled
+SLAB_CAGE_PASSES = 3          # re-pricings of the slab layout on the selected cages before it is reported as not settled
+                              # (3 since 2026-11-08: the diaphragm requirement can change the first re-pricing)
 INFEASIBLE_STAGES = ("slab_thickness", "floor_transfer", "slab_reinforcement", "gravity_analysis", "member_actions",
                      "reinforcement_selection", "capacity_design")
 
@@ -360,6 +361,15 @@ def slab_review_bundle(evidence):
             "load_combination_basis": evidence.get("load_combination_basis"),
             "cases": [case.get("id") for case in evidence.get("cases", [])], "pattern_rule": evidence.get("pattern_rule"),
             "computed": computed, "engineering_review": review, "blocking": blocking}
+
+
+def diaphragm_slab_policy(cfg, slab, inputs, elf, state):
+    """The slab selector's diaphragm requirement (SMRF_Conventional_Floor.diaphragm_requirement) once the ELF forces
+    exist on the frame-plus-transfer route; None elsewhere, which keeps the strip-only selection (2026-11-08)."""
+    if elf is None or not cfg.floor_analysis.transfer_to_frame or getattr(cfg.floor_analysis, "common_action_procedure", None):
+        return None
+    from Design.SMRF_Conventional_Floor import diaphragm_requirement
+    return {"diaphragm": diaphragm_requirement(state, slab["slab"]["thickness_in"], inputs["fc_ksi"], elf, cfg)}
 
 
 def slab_stage(cfg, context):
@@ -1519,7 +1529,9 @@ def evaluate_candidate(state, cfg, context=None, label="candidate", keep_actions
                     break
                 from Design.SMRF_Slab_Reinforcement import design_slab_reinforcement
                 inputs = driver._slab_strength_inputs_from_state(slab["slab"], cfg)
-                repriced = design_slab_reinforcement(inputs, slab["evidence"], None,
+                # The mats are also sized for the diaphragm rows that read them (2026-11-08).
+                repriced = design_slab_reinforcement(inputs, slab["evidence"],
+                                                     diaphragm_slab_policy(cfg, slab, inputs, elf_used, settled["state"]),
                                                      slab_completion_context(slab["slab"], cfg, settled["state"]))
                 changed = repriced.get("layout") != slab["reinforcement"].get("layout")
                 slab["reinforcement"] = repriced
@@ -1527,12 +1539,22 @@ def evaluate_candidate(state, cfg, context=None, label="candidate", keep_actions
                 if not changed:
                     layout_settled = True
                     break
+                # The floor actions read the mats (the edge-release torsion branch, the flange moments): rebuilt on the
+                # new layout before the cages are selected on them again (2026-11-08 review).
+                from Design.SMRF_Conventional_Floor import attach_floor_actions
+                attach_floor_actions(actions, settled["state"], transfers, elf_used, cfg)
+                record["stages"]["slab"]["floor_actions_rebuilt"] = record["stages"]["slab"].get("floor_actions_rebuilt", 0) + 1
                 settled = reinforcement_pass(settled["state"], actions, expected_ids, cfg, transfers, compatibility=compatibility)
         except SectionAxialDomainError as exc:
             raise CandidateInfeasible("capacity_design", f"a factored axial load is outside a section's strength domain: {exc}",
                                       {"exception": "SectionAxialDomainError", "group_id": getattr(exc, "group_id", None)}) from exc
         state = settled["state"]
         mg.install(state)
+        # The diaphragm selection's outcome reaches the saved evaluation (2026-11-08 review).
+        diaphragm = (slab["reinforcement"] or {}).get("diaphragm_selection")
+        if diaphragm is not None:
+            record["stages"]["slab"]["diaphragm_selection"] = {k: diaphragm.get(k) for k in ("met", "bar_size", "reason",
+                                                                                       "causes")}
         # A layout that was selected before the cages and is lost on the final cages leaves the slab without one.
         layout_kept = not record["stages"]["slab"]["layout_selected"] or bool((slab["reinforcement"] or {}).get("layout"))
         # The slab evidence on the final cages (2026-10-30): the record in force must have been priced on the final

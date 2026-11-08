@@ -405,7 +405,10 @@ def gravity_frame_evidence(compatibility, cfg, state, beams, columns, actions, e
             detailing = {"stirrup_spacing_in": hoops.get("spacing_in", design.stirrup_spacing_in), "smallest_bar_db_in": db,
                          "hoops": bool(hoops)}
             strengths = {"ve_kip": max((m["governing_ve_kip"] for m in data["members"]), default=None),
-                         "phi_vn_capacity_kip": hoops.get("phi_vn_kip"),
+                         # The group's members' strength (Group_Capacity.beam_shear_fields, 2026-11-08): the
+                         # hoops' own on an adequate section, else the assessed shortfall's, as the end rows read.
+                         "phi_vn_capacity_kip": (data["members"][0]["phi_vn_left_kip"] if data.get("members")
+                                                 else hoops.get("phi_vn_kip")),
                          "vs_required_kip": data.get("vs_required_kip"), "vs_four_root_fc_kip": data.get("vs_four_root_fc_kip")}
             detailing["transverse_rule"] = data.get("transverse_rule")
             checks_of = gravity_rules.evaluate_gravity_beam(gid, branch_input, strengths, section, detailing)

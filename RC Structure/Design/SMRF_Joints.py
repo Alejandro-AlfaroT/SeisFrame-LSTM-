@@ -242,14 +242,52 @@ def beam_capacity_shear_envelope(data):
             "clear_span_in": length}
 
 
+# An assessed beam shear shortfall (2026-11-08): the hoop selection finished and the section exceeds the 22.5.1.2
+# strength limit, or no hoop arrangement of the ladder is admissible. Both are completed calculations.
+BEAM_SHEAR_SECTION_INADEQUATE = "section_inadequate_22_5_1_2"
+BEAM_SHEAR_NO_HOOP = "no_admissible_hoop_arrangement"
+BEAM_SHEAR_SHORTFALLS = (BEAM_SHEAR_SECTION_INADEQUATE, BEAM_SHEAR_NO_HOOP)
+BEAM_SHEAR_PHI = 0.75                    # shear, Table 21.2.1(b); the producer's SMRF_Capacity_Design.PHI_SHEAR
+
+
+def _shear_shortfall(data):
+    """The assessed shortfall a beam shear record carries (``shear_capacity_outcome``), or None without one.
+
+    A shortfall states its status (BEAM_SHEAR_SHORTFALLS), phi (BEAM_SHEAR_PHI), vc_kip, vs_provided_kip,
+    vs_limit_kip and phi_vn_kip = phi (Vc + min(Vs provided, Vs limit)), the strength with Vs capped at the
+    22.5.1.2 limit, and the requirements flag is then not True. An outcome in any other form raises ValueError
+    (unevaluated).
+    """
+    outcome = data.get("shear_capacity_outcome")
+    if outcome is None:
+        return None
+    if not isinstance(outcome, Mapping) or outcome.get("status") not in BEAM_SHEAR_SHORTFALLS:
+        raise ValueError("The shear capacity outcome is not an assessed shortfall.")
+    if data.get("shear_capacity_requirements_checked") is True:
+        raise ValueError("The shear evidence states satisfied requirements and a shortfall.")
+    phi = _number(outcome.get("phi"), "shortfall phi", positive=True)
+    if not math.isclose(phi, BEAM_SHEAR_PHI, rel_tol=1e-12, abs_tol=1e-12):
+        raise ValueError("The shortfall phi is not the shear strength reduction factor.")
+    vc, vs, limit, strength = (_number(outcome.get(key), f"shortfall {key}", minimum=0)
+                               for key in ("vc_kip", "vs_provided_kip", "vs_limit_kip", "phi_vn_kip"))
+    if not math.isclose(strength, phi * (vc + min(vs, limit)), rel_tol=1e-12, abs_tol=1e-9):
+        raise ValueError("The shortfall strength is not phi (Vc + min(Vs provided, Vs limit)).")
+    return dict(outcome)
+
+
 def beam_capacity_shear_checks(data, *, location=""):
     """Compare Mpr equilibrium demands to explicitly supplied design shears.
 
     Besides equilibrium inputs, require mpr_basis=MPR_BASIS and
-    gravity_basis='factored_zero_end_moment_reactions'. Passing comparisons
-    require phi_vn_left_kip and phi_vn_right_kip, plus
+    gravity_basis='factored_zero_end_moment_reactions'. A comparison needs
+    phi_vn_left_kip and phi_vn_right_kip with either
     shear_capacity_requirements_checked=True, affirming applicable Vc=0,
-    transverse reinforcement and maximum shear-strength limits were assessed.
+    transverse reinforcement and maximum shear-strength limits were assessed,
+    or (2026-11-08) a validated assessed shortfall of a finished hoop
+    selection (shear_capacity_outcome, see _shear_shortfall), compared with
+    the strength the member has as detailed and recorded as the cause. A
+    lower-demand member of a shortfall group can pass; the group's own
+    section or hoop row fails, so a pass does not imply the flag.
     No design strength is inferred merely from stirrup area and spacing.
     """
     try:
@@ -261,15 +299,27 @@ def beam_capacity_shear_checks(data, *, location=""):
     except ValueError as exc:
         return [not_evaluated("beam_capacity_shear", BEAM_SHEAR_CLAUSE, str(exc), location)]
     checks = []
+    try:
+        shortfall, problem = _shear_shortfall(data), None
+    except ValueError as exc:
+        shortfall, problem = None, str(exc)
     for end in ("left", "right"):
         demand = envelope[f"{end}_required_kip"]
         try:
-            if data.get("shear_capacity_requirements_checked") is not True:
+            if problem is not None:
+                raise ValueError(problem)
+            if data.get("shear_capacity_requirements_checked") is not True and shortfall is None:
                 raise ValueError("Shear capacity needs transverse-detailing, Vc applicability and strength-limit checks.")
             capacity = _number(data.get(f"phi_vn_{end}_kip"), f"phi_vn_{end}_kip", minimum=0)
+            if shortfall is not None and not math.isclose(capacity, shortfall["phi_vn_kip"], rel_tol=1e-12, abs_tol=1e-9):
+                raise ValueError("The supplied design shear is not the strength of the assessed shortfall.")
             check = make_check(f"beam_capacity_shear_{end}", BEAM_SHEAR_CLAUSE,
                                demand, capacity, units="kip", location=location,
-                               details=envelope)
+                               details=(envelope if shortfall is None
+                                        else {**envelope, "capacity_outcome": shortfall,
+                                              # kept by the compact row the search saves (2026-11-08)
+                                              "reason_code": shortfall["status"],
+                                              "reason": shortfall.get("basis")}))
         except ValueError as exc:
             check = not_evaluated(f"beam_capacity_shear_{end}", BEAM_SHEAR_CLAUSE,
                                   str(exc), location)

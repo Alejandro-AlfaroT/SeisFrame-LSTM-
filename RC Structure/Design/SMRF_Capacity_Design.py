@@ -552,7 +552,8 @@ def select_beam_hoops(bw, d, fc, fy, bar_size, clear_cover_in, top_bars, bot_bar
 
     Returns the entries design_beam_shear reports beside its families: ve_kip, mechanism_shear_kip,
     vc_zero_hinge_zone, vc_kip, vs_required_kip, vs_limit_kip, section_adequate, cage, spacing_bounds_in,
-    hoops and basis. Shared by the uniform design (one beam) and the grouped design (each beam group).
+    hoops, hoop_search (only when no hoop is selected: why) and basis. Shared by the uniform design (one beam) and
+    the grouped design (each beam group).
     """
     if transverse_rule not in (BEAM_TRANSVERSE_SFRS, BEAM_TRANSVERSE_GRAVITY):
         raise ValueError(f"unknown beam transverse rule {transverse_rule!r}")
@@ -574,12 +575,16 @@ def select_beam_hoops(bw, d, fc, fy, bar_size, clear_cover_in, top_bars, bot_bar
     import Structure_Parameters as sp
     grid = sp.MODULE_GRID if grid_in is _GRID_OMITTED else grid_in
     cover = clear_cover_in
-    selected, cage = None, None
+    selected, cage, constructible, strongest = None, None, 0, None
     for bar, legs in STIRRUP_LADDER:
         trial = beam_cage(bw, cover, _BAR[bar][0], db, top_bars, bot_bars, legs=legs, grid_in=grid)
         if not cage_passes(trial):
             continue
         av = legs * _BAR[bar][1]
+        constructible += 1
+        if strongest is None or av > strongest["av_in2"]:
+            strongest = {"bar_size": bar, "legs": legs, "av_in2": av, "spacing_in": SPACING_MIN_IN,
+                         "vs_kip": av * fy * d / SPACING_MIN_IN}
         s_shear = av * fy * d / vs_required if vs_required > 0 else float("inf")
         s_cap = min(s_shear, *bounds.values())
         if torsion_at_per_in > 0.0:
@@ -597,10 +602,18 @@ def select_beam_hoops(bw, d, fc, fy, bar_size, clear_cover_in, top_bars, bot_bar
             break
     if cage is None:
         first = beam_cage(bw, cover, _BAR[STIRRUP_LADDER[0][0]][0], db, top_bars, bot_bars, grid_in=grid)
+        detail = (f"no hoop in the ladder is constructible: bars allow {first['legs_max']} legs, "
+                  f"support rules need {first['legs_min']}" if not constructible else
+                  f"{constructible} constructible hoop arrangement(s) of the ladder, none at a spacing of at least "
+                  f"{SPACING_MIN_IN:g} in under the shear" + (", torsion" if torsion_at_per_in > 0.0 else "")
+                  + " and spacing limits")
         cage = {**first, "legs": None, "constructible": False, "arrangement": None, "hx_in": None,
-                "checks": [{"rule": "18.6.4.4 / 25.7.2.3", "passes": False,
-                            "detail": f"no hoop in the ladder is constructible: bars allow {first['legs_max']} legs, "
-                                      f"support rules need {first['legs_min']}"}]}
+                "checks": [{"rule": "18.6.4.4 / 25.7.2.3", "passes": False, "detail": detail}]}
+    # Why no hoop was selected (2026-11-08): constructible arrangements, none at the minimum spacing, or none
+    # constructible; with the ladder's strongest arrangement at that spacing. Absent when hoops are selected.
+    hoop_search = None if selected else {
+        "status": "required_spacing_below_minimum" if constructible else "no_constructible_cage",
+        "constructible_arrangements": constructible, "strongest_at_minimum_spacing": strongest}
     basis = ("Vc = 0 in the hinge zone when the Mpr mechanism shear is at least half of Ve (18.6.5.2); "
              + ("hoops at <= min(d/4, 6db Grade 60 or 5db Grade 80, 6 in) and Av fyt d / Vs; uniform along the member"
                 if transverse_rule == BEAM_TRANSVERSE_SFRS else
@@ -610,7 +623,8 @@ def select_beam_hoops(bw, d, fc, fy, bar_size, clear_cover_in, top_bars, bot_bar
     return {"ve_kip": worst_ve, "mechanism_shear_kip": worst_mechanism,
             "vc_zero_hinge_zone": vc_zero, "vc_kip": vc, "vs_required_kip": vs_required,
             "vs_limit_kip": vs_limit, "vs_four_root_fc_kip": 0.5 * vs_limit, "section_adequate": vs_required <= vs_limit,
-            "cage": cage, "spacing_bounds_in": bounds, "hoops": selected, "transverse_rule": transverse_rule,
+            "cage": cage, "spacing_bounds_in": bounds, "hoops": selected,
+            **({"hoop_search": hoop_search} if hoop_search else {}), "transverse_rule": transverse_rule,
             "transverse_kind": ("hoops in the hinge zones (18.6.4), uniform along the member" if transverse_rule == BEAM_TRANSVERSE_SFRS
                                 else "closed stirrups throughout the length (18.14.3.2(a), 25.7.1)"),
             "basis": basis}

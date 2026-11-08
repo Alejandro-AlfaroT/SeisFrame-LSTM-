@@ -534,7 +534,8 @@ class DiagnosticAdapter(unittest.TestCase):
     def test_every_declared_source_and_reason_is_routable(self):
         strength = {"beam_flexure", "beam_lane_limited_strength", "beam_threading_constrained_strength",
                     "column_pm"}                                                      # member.strength components
-        reasons = {spec[0] for spec in dg.SOURCES.values()} | strength
+        exhaustion = {"column_line_exhausted"}                     # reinforcement.selected_for_every_group, column lines
+        reasons = {spec[0] for spec in dg.SOURCES.values()} | strength | exhaustion
         self.assertEqual(reasons | set(dg.UNMAPPED), set(dg.RULES))
 
 

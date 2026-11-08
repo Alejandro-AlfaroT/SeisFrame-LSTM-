@@ -41,8 +41,8 @@ from Design import SMRF_Capacity_Design as cd
 from Design.SMRF_Beam_Slab_Strength import CageArrangementError
 from Design.SMRF_Common import SectionAxialDomainError, action_inventory_problems, make_check, not_evaluated
 from Design.SMRF_Joint_Adapter import nominal_rectangular_capacity
-from Design.SMRF_Joints import (MPR_BASIS, JOINT_SHEAR_BASES, JOINT_SHEAR_PHI,
-                                beam_capacity_shear_envelope, rectangular_joint_area)
+from Design.SMRF_Joints import (MPR_BASIS, JOINT_SHEAR_BASES, JOINT_SHEAR_PHI, BEAM_SHEAR_NO_HOOP,
+                                BEAM_SHEAR_SECTION_INADEQUATE, beam_capacity_shear_envelope, rectangular_joint_area)
 from Design.SMRF_Slab_Reinforcement import slab_strength_eligibility
 from Design.SMRF_Transitions import column_transition
 from Loads import Perimeter_Strip as perimeter_strip
@@ -215,16 +215,52 @@ def beam_group_capacity(gid, state, transfers, sds, strips=None):
         from Design.SMRF_Actual_Hoop_Selection import beam_selection
         from Design.SMRF_Splice_Physical import group_beam_lanes
         result=beam_selection(design,group_beam_lanes(state)[gid]["coordinates"],sp.BEAM_CLEAR_COVER_IN,result)
-    selected = result["hoops"]
+        if result.get("hoops") is not None:
+            result.pop("hoop_search", None)            # the physical reselection installed hoops (2026-11-08)
+        else:
+            result["hoop_search"] = {"status": "no_physical_arrangement", "ladder_search": result.get("hoop_search")}
+    # The selection's fields, with an assessed shortfall where it has one (2026-11-08, beam_shear_fields).
+    fields = beam_shear_fields(result)
     for data in members:
-        data["phi_vn_left_kip"] = selected["phi_vn_kip"] if selected else 0.0
-        data["phi_vn_right_kip"] = selected["phi_vn_kip"] if selected else 0.0
-        data["shear_capacity_requirements_checked"] = bool(selected) and result["section_adequate"]
-        data["hoops"] = selected
+        data.update(fields)
     # The evidence rows the joint checks read: the governing member of each gravity family.
     result["governing_members"] = [max((m for m in members if m["gravity_family"] == name), key=lambda m: m["governing_ve_kip"])
                                    for name, _dead, _live in GRAVITY_FAMILIES]
     return result
+
+
+def beam_shear_fields(result):
+    """The shear fields every member of a beam group carries after its hoop selection (select_beam_hoops
+    ``result``), 2026-11-08. Hoops on an adequate section: their strength and shear_capacity_requirements_checked
+    True, exactly as before. A completed selection with a shortfall, the section above the 22.5.1.2 limit
+    (BEAM_SHEAR_SECTION_INADEQUATE) or no admissible hoop arrangement (BEAM_SHEAR_NO_HOOP): the flag keeps its value
+    (False) and shear_capacity_outcome states the cause and the strength the member has as detailed,
+    phi (Vc + min(Vs provided, 8 sqrt(f'c) bw d)) (22.5.1.1, 22.5.1.2); without a selected hoop neither Vc nor Vs
+    is credited (Av = 0 < Av,min: Table 22.5.5.1(a) does not apply, 22.5.5.1, 9.6.3.1; 18.6.4.1 hoops), so the
+    strength is 0. The joint check compares the demand with it (SMRF_Joints._shear_shortfall). A selected
+    arrangement that does not state its Vs gives no outcome (no strength is inferred)."""
+    selected = result["hoops"]
+    adequate = bool(selected) and result["section_adequate"]
+    fields = {"phi_vn_left_kip": selected["phi_vn_kip"] if selected else 0.0,
+              "phi_vn_right_kip": selected["phi_vn_kip"] if selected else 0.0,
+              "shear_capacity_requirements_checked": adequate, "hoops": selected}
+    if adequate or (selected and not isinstance(selected.get("phi_vs_kip"), (int, float))):
+        return fields
+    # Without a selected hoop the member has no transverse steel (2026-11-08 review): Av = 0 < Av,min, so the Vc of
+    # Table 22.5.5.1(a) does not apply and the hinge zones lack the hoops 18.6.4.1 requires; nothing is credited.
+    vc = result["vc_kip"] if selected else 0.0
+    vs_provided = selected["phi_vs_kip"] / cd.PHI_SHEAR if selected else 0.0
+    strength = cd.PHI_SHEAR * (vc + min(vs_provided, result["vs_limit_kip"]))
+    fields["phi_vn_left_kip"] = fields["phi_vn_right_kip"] = strength
+    fields["shear_capacity_outcome"] = {
+        "status": BEAM_SHEAR_SECTION_INADEQUATE if not result["section_adequate"] else BEAM_SHEAR_NO_HOOP,
+        "phi": cd.PHI_SHEAR, "phi_vn_kip": strength, "vc_kip": vc, "vs_provided_kip": vs_provided,
+        "vs_required_kip": result["vs_required_kip"], "vs_limit_kip": result["vs_limit_kip"],
+        "hoop_search": result.get("hoop_search"),
+        "basis": ("the strength the member has as detailed: phi (Vc + min(Vs provided, 8 sqrt(f'c) bw d)); "
+                  "without a selected hoop Av = 0 < Av,min, so neither Vc nor Vs is credited (ACI 318-19 "
+                  "22.5.1.1, 22.5.1.2, 22.5.5.1, 9.6.3.1, 18.6.4.1)")}
+    return fields
 
 
 def beam_axial_envelope(gid, state, cases, expected_ids=None):
