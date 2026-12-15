@@ -22,6 +22,10 @@ RA's agreement): half-member conversion of the member intervals to native dp/dpc
 the canonical orientation, the retained native du. ``v2_nonlinear_flexure_screening_v1_legacy_imk_replay`` is the
 same model with the pre-freeze member spring rule, for explicit historical replay of designs made for V2.
 
+``v2_nonlinear_flexure_screening_risk_ii_v1`` (owner decision 2026-11-12: the generated population moves from Risk
+Category III to II) is the same model declared under Risk Category II. The risk category is part of every profile
+identity, so the two profiles never stand for each other.
+
 What the profile does NOT do: it does not create clear spans or rigid end offsets (``rigid_centerline``
 is a centerline idealisation: beams and columns meet at one node), it does not defer joint DESIGN (joint
 shear, confinement, anchorage, bar fit and strong-column/weak-beam checks stay in the design loop), it
@@ -39,6 +43,8 @@ import Structure_Parameters as sp
 
 UNPROFILED = "unprofiled_repository_defaults"
 V2_FLEXURE = "v2_nonlinear_flexure_screening_v1"
+# The same model declared under Risk Category II (owner decision 2026-11-12).
+V2_FLEXURE_RISK_II = "v2_nonlinear_flexure_screening_risk_ii_v1"
 V2_FLEXURE_ANCHORED = "v2_nonlinear_flexure_anchored_energy_research_v1"
 # Explicit historical replay of the V2 model with the pre-freeze member spring rule (commit 66f964c1).
 V2_FLEXURE_LEGACY_IMK_REPLAY = "v2_nonlinear_flexure_screening_v1_legacy_imk_replay"
@@ -157,6 +163,57 @@ PROFILES[V2_FLEXURE_LEGACY_IMK_REPLAY] = {
                           "times the yield moment of one declared physical direction (hogging for a beam's vertical "
                           "bending); the magnitudes are the pre-freeze provisional cyclic baseline"),
         "member_spring_calibration": _LEGACY_SPRING_DECLARATION,
+    },
+}
+
+
+# The V2 model for the Risk Category II population (owner decision 2026-11-12). Settings, required model state and
+# declarations are those of V2_FLEXURE; only the risk basis the profile is declared under differs, and with it the
+# profile identity, so a design or an output made under one category is never read as the other's.
+PROFILES[V2_FLEXURE_RISK_II] = {
+    "settings": dict(PROFILES[V2_FLEXURE]["settings"]),
+    "required_state": {**PROFILES[V2_FLEXURE]["required_state"], "ASCE_RISK_CATEGORY": "II"},
+    "explicit_face_slip_interfaces": False,
+    "joint_springs": False,
+    "declarations": {
+        **PROFILES[V2_FLEXURE]["declarations"],
+        "risk_basis": ("Risk Category II (Ie = 1.0, ASCE 7-22 Table 1.5-2; story drift limit 0.020 hsx, Table 12.12-1), "
+                       "owner decision 2026-11-12; the model is that of v2_nonlinear_flexure_screening_v1"),
+    },
+}
+
+
+# The Risk Category II model with the beam candidate member spring calibration (owner authorization 2026-11-26: a new
+# identity beside the frozen one). A candidate for research comparison: it reinstalls designs made for
+# V2_FLEXURE_RISK_II (design_profile) and its own identity says what it is, so its outputs are never read as V2 outputs.
+BEAM_CANDIDATE_IMK = "seisframe_imk_v3_beam_candidate_20261126"   # Model/IMK_Spring_Mapping.BEAM_CANDIDATE
+V2_FLEXURE_BEAM_CANDIDATE = "v2_nonlinear_flexure_risk_ii_beam_candidate_20261126"
+PROFILES[V2_FLEXURE_BEAM_CANDIDATE] = {
+    "settings": {**PROFILES[V2_FLEXURE]["settings"], "IMK_MEMBER_SPRING_CALIBRATION": BEAM_CANDIDATE_IMK},
+    "required_state": {"IMK_ENERGY_MAPPING_MODE": "canonical_physical_orientation_baseline_v1",
+                       "ASCE_RISK_CATEGORY": "II"},
+    "design_profile": V2_FLEXURE_RISK_II,
+    "explicit_face_slip_interfaces": False,
+    "joint_springs": False,
+    "declarations": {
+        **PROFILES[V2_FLEXURE_RISK_II]["declarations"],
+        "scope": ("research comparison of the beam candidate member spring calibration on designs made for the Risk "
+                  "Category II V2 model; a candidate, not the V2 calibration and not production acceptance"),
+        "member_energy": ("seisframe_imk_v3_beam_candidate_20261126: a beam's vertical-bending springs carry S and C "
+                          "energies of 4 lambda_H * My_canonical^2 / K_E with Haselton's Eq. 3.1 yield stiffness; every "
+                          "other spring keeps the frozen V2 rule; a lower bound from five beam tests, not a calibration "
+                          "of the energy magnitude"),
+        "member_spring_calibration": (
+            "seisframe_imk_v3_beam_candidate_20261126 (authorized 2026-11-26 by the principal researcher as a new "
+            "identity beside the frozen one): the half-member conversion of the frozen calibration, with four beam "
+            "rules for vertical bending: effective Iy = 0.30 Ig of the rectangular web in the hinge member model; "
+            "Mc/My from Haselton Eq. 3.17; sagging yield at the steel couple where a slab flange is in compression, not "
+            "below 0.74 of the section-function sagging strength (a provisional bound of the tested range); the "
+            "energy rule above. Columns and a beam's lateral axis keep the frozen rules. Component tested on five "
+            "half-scale beams of one laboratory; not validated for columns or at frame level; not a dataset-release "
+            "certification"),
+        "member_stiffness": ("beams in the hinge member model are softer than in the design's elastic model (0.30 Ig of "
+                             "the web against 0.35 Ig of the T/L section); periods and drifts of the two models differ"),
     },
 }
 

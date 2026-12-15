@@ -397,7 +397,7 @@ def model_audit(inventory, hinges):
             families.setdefault(entry.get("group_id") if mg.is_grouped() else entry.get("beam_family"), entry)
     sections, cage = _installed_sections_and_cage()
     calibration = spring_mapping.active_calibration()
-    frozen = spring_mapping.is_frozen(calibration)
+    frozen = spring_mapping.uses_half_member(calibration)
     column_springs = [s for h in hinges if h["member_type"] == "column" for s in h["springs"].values()]
     # Each column end's own member interval (backbone_by_end), not the flat registry key, which is end i's.
     column_theta_p = [h["theta_p"] for h in hinges if h["member_type"] == "column"]

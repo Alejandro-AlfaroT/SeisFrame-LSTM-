@@ -644,16 +644,31 @@ BEAM_Y_TRANSF_TAG = 3
 #   "imk"   = elastic interior members with IMKPeakOriented rotational hinges
 # Lateral design model of the perimeter-frame basis (user decision 2026-10-16). "all_frames": every member
 # with its hinges (the response-history model and the legacy design model, every grid line a frame).
-# "perimeter_sfrs": both ends of every interior (gravity) beam are released in bending, so the lateral load
-# of the design analyses flows to the perimeter special moment frames and the interior columns act as
-# leaning columns between the diaphragms (ASCE 7-22 12.12.5 deformation compatibility; ACI 318-19 18.14).
-# The design route sets it around its lateral solves and the compatibility run; the nonlinear analyses keep
-# "all_frames" (the structure resists with every member it has; the design credits the perimeter only).
+# "perimeter_sfrs": both ends of every interior (gravity) beam are released in bending; the interior columns stay
+# continuous with fixed bases, so they keep their bending stiffness and take part of the lateral load of the design
+# analyses (6.5 to 28 percent of the base shear in the 2026-11-14 measurements). The earlier basis.
+# "perimeter_leaning" (2026-11-14 design-basis correction): the interior beams and the interior columns released in
+# bending at both ends, the torsion of every released member negligible (LEANING_TORSION_RATIO), the rotations of the
+# joints whose every member is released fixed, and the transfer point loads of a released beam put on its joints as
+# simple-span reactions; the interior carries its gravity load and its P-delta to the diaphragms with no positive
+# lateral stiffness, and the perimeter special moment frames take the whole lateral load (ASCE 7-22 12.12.5
+# deformation compatibility; ACI 318-19 18.14). The design route sets the model around its lateral solves and the
+# compatibility run; the nonlinear analyses keep "all_frames" (the structure resists with every member it has; the
+# design credits the perimeter only) and the nonlinear builder refuses "perimeter_leaning".
 LATERAL_DESIGN_MODEL = "all_frames"
-LATERAL_DESIGN_MODELS = ("all_frames", "perimeter_sfrs")
+LATERAL_DESIGN_MODELS = ("all_frames", "perimeter_sfrs", "perimeter_leaning")
+# The lateral design model of a two-system grouped design (Design.Perimeter_Systems.design_model_for): the model of
+# the run's DemandPolicy.lateral_design_basis, set per evaluation by Perimeter_Systems.apply_lateral_design_basis.
+SYSTEM_LATERAL_DESIGN_MODEL = "perimeter_sfrs"
+# The torsional constant of a member released under "perimeter_leaning", as a fraction of its own: nonzero for
+# conditioning only, so no released member restrains a frame joint.
+LEANING_TORSION_RATIO = 1.0e-6
 # A released beam end keeps a rotational spring of this fraction of the member hinge stiffness (numerical
 # conditioning only; it carries no design moment).
 GRAVITY_BEAM_RELEASE_STIFFNESS_RATIO = 1.0e-6
+# The concrete grade policy of a run (2026-11-14). None is the default policy of Design.Concrete_Grades; a run that
+# declares another known policy sets it through Design.Concrete_Grades.apply_policy before its seed is built.
+CONCRETE_GRADE_POLICY = None
 
 ELEMENT_FORMULATION = "imk"
 
@@ -704,6 +719,17 @@ IMK_MATERIAL_TYPE = "IMKPeakOriented"
 #           (member intervals installed as native values, Lamda = lambda times
 #           the nominal IMK_*_THETA_Y below), for explicit historical replay
 #           only (profile v2_nonlinear_flexure_screening_v1_legacy_imk_replay).
+#   "seisframe_imk_v3_beam_candidate_20261126": a candidate successor (owner
+#           authorization 2026-11-26, from the beam component study of that
+#           day). The same half-member conversion, with four rules for the
+#           vertical bending of BEAMS: effective Iy = 0.30 Ig of the
+#           rectangular web in the hinge member model; Mc/My from Haselton
+#           Eq. 3.17; sagging yield at the steel couple where a slab flange is
+#           in compression, not below 0.74 of the section-function sagging
+#           strength; S/C energy 4 * lambda * My^2 / K_E with Haselton's
+#           Eq. 3.1 yield stiffness. Columns and a beam's lateral axis keep
+#           the frozen rules. NOT the default and not approved for generation
+#           (profile v2_nonlinear_flexure_risk_ii_beam_candidate_20261126).
 # The frozen calibration refuses settings that would mix it with another policy
 # (IMK_Spring_Mapping.configuration_problems): another material, stiffness rule,
 # energy mapping, deterioration mode, Mc/My, Mr/My, c or D.
@@ -1121,6 +1147,34 @@ def steel_yield_strain(fy_ksi=None):
 def beam_rho_max_code(fy_ksi=None):
     """ACI 318-19 18.6.3.1: the beam reinforcement ratio on each face, 0.025 for Grade 60 and 0.02 for Grade 80."""
     return 0.02 if float(FY_KSI if fy_ksi is None else fy_ksi) >= 80.0 - 1e-9 else 0.025
+
+
+# The margin added to the 9.6.1.2 minimum beam face steel ratio (owner decision 2026-11-11: the code minimum plus
+# 0.001 for new generation runs). 0.0 is the code minimum. A declared value, not a code clause: the largest a run
+# may set is BEAM_MIN_RHO_MARGIN_MAX. Set only through apply_beam_min_rho_margin.
+BEAM_MIN_RHO_MARGIN = 0.0
+BEAM_MIN_RHO_MARGIN_MAX = 0.005
+
+
+def beam_rho_min_code(fc_ksi, fy_ksi):
+    """ACI 318-19 9.6.1.2: the minimum flexural steel ratio of a beam face, max(3 sqrt(f'c) / fy, 200 / fy) in psi."""
+    fy_psi = 1000.0 * fy_ksi
+    return max(3.0 * math.sqrt(1000.0 * fc_ksi) / fy_psi, 200.0 / fy_psi)
+
+
+def beam_rho_min(fc_ksi, fy_ksi):
+    """The required minimum beam face steel ratio: the 9.6.1.2 value plus the declared margin."""
+    return beam_rho_min_code(fc_ksi, fy_ksi) + BEAM_MIN_RHO_MARGIN
+
+
+def apply_beam_min_rho_margin(value):
+    """Set the margin above the code minimum; a value outside 0 to BEAM_MIN_RHO_MARGIN_MAX is refused, never clamped."""
+    global BEAM_MIN_RHO_MARGIN
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) \
+            or not 0.0 <= value <= BEAM_MIN_RHO_MARGIN_MAX:
+        raise ValueError(f"the beam minimum steel margin must be a number from 0 to {BEAM_MIN_RHO_MARGIN_MAX:g}, not {value!r}")
+    BEAM_MIN_RHO_MARGIN = float(value)
+    return BEAM_MIN_RHO_MARGIN
 
 
 def through_joint_bar_depth_factor(fy_ksi=None):

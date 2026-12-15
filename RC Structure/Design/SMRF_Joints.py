@@ -406,6 +406,12 @@ JOINT_SHEAR_BASES = {
     "chapter_15": "ACI318-19_Table15.4.2.3 (Table 18.8.4.3 row, conservative)",
 }
 JOINT_SHEAR_PHI = {"18.8": 0.85, "chapter_15": 0.75}
+# A Chapter 15 joint direction has two recognized strength bases (2026-11-14): the Table 18.8.4.3 row of the same joint
+# (above) and the Chapter 15 table's own coefficient (Design.SMRF_Capacity_Design.JOINT_SHEAR_GAMMA_CHAPTER_15, a
+# declared run policy). The 18.8 rule has one.
+CHAPTER_15_TABLE_BASIS = "ACI318-19_Table15.4.2.3 (values of ACI CODE-318-25 Table 15.5.2.1)"
+JOINT_SHEAR_RECOGNIZED_BASES = {"18.8": (JOINT_SHEAR_BASES["18.8"],),
+                                "chapter_15": (JOINT_SHEAR_BASES["chapter_15"], CHAPTER_15_TABLE_BASIS)}
 GRAVITY_JOINT_SHEAR_CLAUSE = "ACI 318-19 15.4.1.1(b); 15.4.2; Table 21.2.1(b)"
 
 
@@ -443,7 +449,7 @@ def joint_shear_check(data, *, location=""):
     try:
         if not isinstance(rule, str) or rule not in JOINT_SHEAR_BASES:
             raise ValueError("Joint shear rule is not recognized; declare 18.8 or chapter_15.")
-        if data.get("capacity_basis") != JOINT_SHEAR_BASES[rule]:
+        if data.get("capacity_basis") not in JOINT_SHEAR_RECOGNIZED_BASES[rule]:
             raise ValueError("Joint capacity basis is missing or does not match its declared rule.")
         if rule == "chapter_15" and (data.get("steel_stress_factor") != 1.0
                                     or data.get("beam_moment_basis") != "nominal (fy)"):

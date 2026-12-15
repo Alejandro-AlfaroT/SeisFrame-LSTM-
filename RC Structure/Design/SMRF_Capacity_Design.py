@@ -105,6 +105,37 @@ JOINT_SHEAR_GAMMA = {("continuous", "continuous", True): 20.0, ("continuous", "c
                      ("continuous", "other", True): 15.0, ("continuous", "other", False): 12.0,
                      ("other", "continuous", True): 15.0, ("other", "continuous", False): 12.0,
                      ("other", "other", True): 12.0, ("other", "other", False): 8.0}
+# The strength coefficient of a joint direction outside the seismic force-resisting system (owner decision 2026-11-14,
+# a declared run policy: Design.Config.CapacityPolicy.gravity_joint_strength_basis). Such a direction is checked under
+# Chapter 15 (beam steel at fy, phi 0.75; Design.Group_Capacity.joint_shear). Under GRAVITY_JOINT_ROW_18_8_4_3, the
+# rule of every design saved before that date, its coefficient is the Table 18.8.4.3 row of the same joint, which is at
+# or below the Chapter 15 value in every row. Under GRAVITY_JOINT_CHAPTER_15_TABLE it is the Chapter 15 table's own
+# value for the same three inputs. Read on 2026-11-14 from ACI CODE-318-25 Table 15.5.2.1 (printed p. 231): 24 / 20 for
+# a continuous column with a continuous beam (confined / not confined), 20 / 15 with an Other beam, 20 / 15 for an
+# Other column with a continuous beam, 15 / 12 for Other / Other. The table is 15.4.2.3 in the 2019 edition this module
+# cites; the 2019 printing was not at hand, so these are the values of the 2025 edition. 318-25 18.14.3.2(d): "Joints
+# shall satisfy Chapter 15"; 18.14.3.3(d) sends the joints to the detailing rules of 18.4.4.1. lambda = 1.0.
+GRAVITY_JOINT_ROW_18_8_4_3 = "table_18_8_4_3_row_v1"
+GRAVITY_JOINT_CHAPTER_15_TABLE = "chapter_15_table_v1"
+GRAVITY_JOINT_STRENGTH_BASES = (GRAVITY_JOINT_ROW_18_8_4_3, GRAVITY_JOINT_CHAPTER_15_TABLE)
+CHAPTER_15_JOINT_TABLE = "ACI CODE-318-25 Table 15.5.2.1 (ACI 318-19 Table 15.4.2.3)"
+# The same table cited under the declared edition first (2026-11-14 reconciliation; the corrected design basis).
+CHAPTER_15_JOINT_TABLE_ACI_318_19 = "ACI 318-19 Table 15.4.2.3 (coefficients read from ACI CODE-318-25 Table 15.5.2.1)"
+JOINT_SHEAR_GAMMA_CHAPTER_15 = {("continuous", "continuous", True): 24.0, ("continuous", "continuous", False): 20.0,
+                                ("continuous", "other", True): 20.0, ("continuous", "other", False): 15.0,
+                                ("other", "continuous", True): 20.0, ("other", "continuous", False): 15.0,
+                                ("other", "other", True): 15.0, ("other", "other", False): 12.0}
+
+
+def gravity_joint_strength_basis_id(value):
+    """The declared basis, validated. None (a policy or a saved record without the key) is the earlier rule."""
+    if value is None:
+        return GRAVITY_JOINT_ROW_18_8_4_3
+    if value not in GRAVITY_JOINT_STRENGTH_BASES:
+        raise ValueError(f"gravity_joint_strength_basis {value!r} is not exactly one of {GRAVITY_JOINT_STRENGTH_BASES}.")
+    return value
+
+
 CONFINING_BEAM_WIDTH_RATIO = 0.75   # 15.2.8(a) and 18.8.3.2: beam width >= 3/4 of the column face it frames into
 CONFINING_BEAM_MIN_BARS = 2         # 15.2.8(c): at least two continuous top and bottom bars
 CONFINING_BEAM_MIN_STIRRUP = 3      # 15.2.8(c): No. 3 or larger stirrups

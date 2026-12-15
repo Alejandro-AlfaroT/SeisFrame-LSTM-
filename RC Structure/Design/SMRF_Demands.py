@@ -45,6 +45,54 @@ SUPPORTED_EDITIONS = ("ASCE 7-22", "ASCE 7-16")
 # 12.3.4.2 (conditions 1 and 2, with (a) to (c) inside condition 1 in the 2022
 # text); drift forces use rho = 1.0 (12.3.4.1).
 REDUNDANCY_FACTOR_STRENGTH = 1.3
+# The declared redundancy bases (DemandPolicy.redundancy_basis, 2026-11-10). The first is the conservative rule
+# above; the second applies 12.3.4.1 and 12.3.4.2 condition 2 as written and is demonstrated design by design
+# (redundancy_demonstration_check).
+REDUNDANCY_BASIS_CONSERVATIVE = "rho_1_3_every_sdc_v1"
+REDUNDANCY_BASIS_DEMONSTRATED = "asce7_22_12_3_4_demonstrated_v1"
+REDUNDANCY_BASES = (REDUNDANCY_BASIS_CONSERVATIVE, REDUNDANCY_BASIS_DEMONSTRATED)
+REDUNDANCY_MIN_PERIMETER_BAYS = 2     # 12.3.4.2 condition 2: bays of perimeter framing on each side
+# The declared stability bases (DemandPolicy.stability_beta_basis, 2026-11-12). ASCE 7-22 12.8.7: theta_max =
+# 0.5 / (beta Cd) <= 0.25; beta is the ratio of shear demand to shear capacity of the story, may be taken as 1.0,
+# is not taken less than 1.25 / Omega0, and theta_max need not be taken less than 0.10 (p. 127 of the standard).
+STABILITY_BETA_UNITY = "beta_1_0_v1"
+STABILITY_BETA_STORY_STRENGTH = "asce7_22_12_8_7_story_strength_v1"
+STABILITY_BETA_BASES = (STABILITY_BETA_UNITY, STABILITY_BETA_STORY_STRENGTH)
+STABILITY_OVERSTRENGTH_FACTOR = 3.0   # Omega0, special reinforced concrete moment frame (ASCE 7-22 Table 12.2-1)
+STABILITY_THETA_MAX_FLOOR = 0.10
+STABILITY_THETA_MAX_CEILING = 0.25
+# beta is taken against the DESIGN shear capacity of the story (12.8.7), so the strength reduction factors of ACI
+# 318-19 Table 21.2.2 apply to the story mechanism. A beam of a special moment frame is tension controlled
+# (9.3.3.1): 0.90. A column's own strength is credited at the least value of the table for a member with ties,
+# 0.65, whatever its strain: a lower bound of its design strength, so beta is never understated.
+STABILITY_PHI_BEAM_FLEXURE = 0.90
+STABILITY_PHI_COLUMN_LOWER_BOUND = 0.65
+# What a drift screen made under the story-strength basis declares about it (its assumptions, and with them the
+# record's demand_basis.drift).
+STABILITY_BASIS_KEYS = ("stability_beta_basis", "stability_overstrength_factor", "stability_beta_lower_bound",
+                        "stability_strength_redundancy_factor", "stability_phi_beam_flexure",
+                        "stability_phi_column_lower_bound")
+# The declared drift force bases (DemandPolicy.drift_force_basis, 2026-11-13). ASCE 7-22 12.8.6.2 permits the drift
+# forces to be based on the computed period without the Cu Ta limit, and the exception of 12.8.6.1 leaves out the
+# 0.044 SDS Ie lower bound of Cs (p. 126 of the standard). Under the second basis the period is that of the lateral
+# design model the drift is computed on, times DemandPolicy.drift_period_factor, not below the strength period.
+DRIFT_FORCES_STRENGTH_LEVEL = "strength_level_elf_v1"
+DRIFT_FORCES_DESIGN_MODEL_PERIOD = "asce7_22_12_8_6_design_model_period_v1"
+DRIFT_FORCE_POLICY_BASES = (DRIFT_FORCES_STRENGTH_LEVEL, DRIFT_FORCES_DESIGN_MODEL_PERIOD)
+# The declared lateral design bases of a two-system design (DemandPolicy.lateral_design_basis, 2026-11-14) and the
+# design models they select (Design.Perimeter_Systems.model_for_basis).
+LATERAL_BASIS_RELEASED_BEAMS = "released_gravity_beams_v1"
+LATERAL_BASIS_PERIMETER_LEANING = "perimeter_leaning_gravity_v1"
+LATERAL_DESIGN_BASES = (LATERAL_BASIS_RELEASED_BEAMS, LATERAL_BASIS_PERIMETER_LEANING)
+# What the forces themselves are called (Loads.Seismic_ELF.DRIFT_FORCES_COMPUTED_PERIOD), and what a drift screen
+# made on them declares (its assumptions, and with them the record's demand_basis.drift).
+DRIFT_FORCES_COMPUTED_PERIOD = "asce7_22_12_8_6_computed_period_v1"
+DRIFT_FORCE_BASIS_KEYS = ("drift_force_basis", "drift_force_period_sec", "drift_force_computed_period_sec",
+                          "drift_force_period_model", "drift_force_period_factor", "drift_force_strength_period_sec",
+                          "drift_force_long_period_tl_sec", "drift_force_cs", "drift_force_seismic_weight_kip",
+                          "drift_force_base_shear_kip", "drift_force_story_forces_kip",
+                          "drift_force_minimum_0_044_sds_ie_applied", "drift_force_minimum_0_5_s1_applied",
+                          "drift_force_declared_by")
 TIR_TYPE_1 = 1.2                  # Table 12.3-1 Type 1 threshold (story-drift ratio, 12.3.2.1.1)
 TIR_FORMER_TYPE_1B = 1.4          # 7-16 extreme (1b) threshold; in 7-22 only the 12.3.4.2.1 trigger, no prohibition
 TIR_PROJECT_POLICY_LIMIT = 1.4    # research population ceiling in every SDC; not a code rule under ASCE 7-22
@@ -710,6 +758,107 @@ def _story_strength_fraction(block, geometry, fraction):
     return float(fraction), None
 
 
+def redundancy_basis_id(policy):
+    """The redundancy basis a DemandPolicy declares (the object or its saved mapping). A policy saved before the
+    basis existed, or no policy at all, is the conservative one; an unknown id raises."""
+    if policy is None:
+        return REDUNDANCY_BASIS_CONSERVATIVE
+    value = policy.get("redundancy_basis") if isinstance(policy, Mapping) else getattr(policy, "redundancy_basis", None)
+    if value is None:
+        return REDUNDANCY_BASIS_CONSERVATIVE
+    if value not in REDUNDANCY_BASES:
+        raise ValueError(f"redundancy_basis {value!r} is not exactly one of {REDUNDANCY_BASES}.")
+    return value
+
+
+def redundancy_strength_factor(basis_id):
+    """rho carried by the seismic strength combinations under a declared basis."""
+    if basis_id not in REDUNDANCY_BASES:
+        raise ValueError(f"redundancy_basis {basis_id!r} is not exactly one of {REDUNDANCY_BASES}.")
+    return REDUNDANCY_FACTOR_STRENGTH if basis_id == REDUNDANCY_BASIS_CONSERVATIVE else 1.0
+
+
+def redundancy_factors(basis_id, sdc):
+    """{"basis", "strength", "drift_limit", "limit_sdc"}: rho of the strength combinations, rho of the 12.12.1.1
+    drift limit and the Seismic Design Category that limit is taken for.
+
+    Conservative basis: 1.3 and 1.3, and a design below SDC D is limited as SDC D. Demonstrated basis: 1.0 and
+    1.0 with the design's own category, so the limit is the Table 12.12-1 row itself (12.12.1.1 divides by rho
+    in SDC D-F only, and rho is 1.0 there once 12.3.4.2 condition 2 is demonstrated)."""
+    strength = redundancy_strength_factor(basis_id)
+    category = None if sdc is None else str(sdc).upper()
+    if basis_id == REDUNDANCY_BASIS_CONSERVATIVE:
+        return {"basis": basis_id, "strength": strength, "drift_limit": DRIFT_LIMIT_RHO,
+                "limit_sdc": category if category in ("D", "E", "F") else "D"}
+    if category not in ("A", "B", "C", "D", "E", "F"):
+        raise ValueError(f"the {basis_id} redundancy basis needs the Seismic Design Category, not {sdc!r}.")
+    return {"basis": basis_id, "strength": strength, "drift_limit": 1.0, "limit_sdc": category}
+
+
+def redundancy_condition_2(num_bay_x, num_bay_y, lateral_design_model, type_1_label):
+    """ASCE 7-22 12.3.4.2 condition 2 for the rectangular frame archetype, from the design's own evidence.
+
+    'The structure does not have any horizontal irregularities as defined in Section 12.3.2.1 in the direction of
+    interest at all levels, and the seismic force-resisting systems shall consist of at least two bays of seismic
+    force-resisting perimeter framing on each side of the structure at each story resisting more than 35% of the
+    base shear.' Type 1 comes from the torsion classification (``type_1_label``: 'none' excludes it, 'type_1'
+    establishes it, anything else leaves it open). Types 2 to 5 do not arise in the archetype: a rectangular plan
+    without reentrant corners, a diaphragm without openings, no out-of-plane offset and frames parallel to the
+    two axes, the same at every level. Both lateral design models have moment frames on all four perimeter lines
+    in every bay at every story (the perimeter-SFRS model releases interior beams only), so the bay count of the
+    plan is the bay count of perimeter framing on each side."""
+    bays = {}
+    for axis, value in (("x", num_bay_x), ("y", num_bay_y)):
+        bays[axis] = value if isinstance(value, int) and not isinstance(value, bool) else None
+    framing = lateral_design_model in ("perimeter_sfrs", "perimeter_leaning", "all_frames")
+    enough = all(value is not None and value >= REDUNDANCY_MIN_PERIMETER_BAYS for value in bays.values())
+    return {"verified": bool(framing and enough and type_1_label == "none"),
+            "type_1_classification": type_1_label, "type_1_excluded": type_1_label == "none",
+            "types_2_to_5": "absent by construction of the rectangular frame archetype",
+            "lateral_design_model": lateral_design_model, "perimeter_framing_on_every_side": bool(framing),
+            "perimeter_bays": bays, "minimum_perimeter_bays": REDUNDANCY_MIN_PERIMETER_BAYS,
+            "clause": "ASCE 7-22 12.3.4.2 condition 2"}
+
+
+def redundancy_demonstration_check(sdc, basis_id, rho_strength, drift, num_bay_x, num_bay_y, type_1_label):
+    """demands.redundancy under the demonstrated basis: the rho the design used (strength combinations, and the
+    drift limit in SDC D-F) against the rho 12.3.4 requires of it, with condition 2 evaluated on its own evidence.
+
+    SDC B or C: 1.0 is required (12.3.4.1). SDC D-F: 1.0 where condition 2 is demonstrated, 1.3 where Type 1 is
+    established or the framing does not qualify (the row then fails), and not evaluated where the classification
+    is open. The drift limit must be that of the design's own category."""
+    name, clause = "demands.redundancy", "ASCE 7-22 12.3.4.1; 12.3.4.2 condition 2; 12.12.1.1"
+    drift = drift if isinstance(drift, Mapping) else {}
+    if basis_id != REDUNDANCY_BASIS_DEMONSTRATED:
+        return not_evaluated(name, clause, f"The redundancy basis {basis_id!r} is not a declared basis.")
+    rho_limit, limit_sdc = drift.get("rho_for_limit"), drift.get("limit_seismic_design_category")
+    numbers = [value for value in (rho_strength, rho_limit)
+               if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)]
+    if sdc is None or len(numbers) != 2:
+        return not_evaluated(name, clause, "The SDC, the rho of the strength combinations or the rho of the drift "
+                                           "limit is unknown.")
+    condition = redundancy_condition_2(num_bay_x, num_bay_y, drift.get("lateral_design_model"), type_1_label)
+    high = sdc in ("D", "E", "F")
+    details = {"redundancy_basis": basis_id, "sdc": sdc, "rho_strength_combinations": float(rho_strength),
+               "rho_drift_limit": float(rho_limit), "rho_drift_forces": 1.0, "limit_seismic_design_category": limit_sdc,
+               "condition_2": condition,
+               "note_12_3_4_2_1": "12.3.4.2.1 (Type 1 with TIR > 1.4 in both directions) cannot govern a design whose "
+                                  "Type 1 irregularity is excluded"}
+    if limit_sdc != sdc:
+        return make_check(name, clause, 0, 1, "==",
+                          details={**details, "problem": f"the drift limit was taken for SDC {limit_sdc!r}, the design is "
+                                                           f"SDC {sdc!r}"})
+    if high and condition["perimeter_framing_on_every_side"] and type_1_label not in ("none", "type_1") \
+            and all(value is not None and value >= REDUNDANCY_MIN_PERIMETER_BAYS for value in condition["perimeter_bays"].values()):
+        check = not_evaluated(name, clause, "12.3.4.2 condition 2 is neither demonstrated nor refuted: the Type 1 "
+                                           "torsional irregularity is not resolved for this design.")
+        check["details"].update(details)
+        return check
+    requirement = redundancy_requirement(sdc, condition["verified"])
+    used = min(float(rho_strength), float(rho_limit)) if high else float(rho_strength)
+    return make_check(name, clause, used, requirement["required"], ">=", "rho", details={**details, **requirement})
+
+
 def redundancy_requirement(sdc, conditions_12_3_4_2_verified=False):
     """rho required by ASCE 7-22 12.3.4 for the strength combinations.
 
@@ -797,6 +946,28 @@ def demand_policy_problems(policy):
     for key in ("wind_governs", "rain_ponding_excluded", "live_load_patterning"):
         if not isinstance(policy.get(key), bool):
             problems.append(f"{key} is not Boolean")
+    # A policy saved before the basis was declared carries no key and is the conservative one.
+    if policy.get("redundancy_basis") is not None and policy["redundancy_basis"] not in REDUNDANCY_BASES:
+        problems.append(f"redundancy_basis {policy['redundancy_basis']!r} is not exactly one of {REDUNDANCY_BASES}")
+    # Likewise the stability basis (2026-11-12): no key is beta = 1.0.
+    if policy.get("stability_beta_basis") is not None and policy["stability_beta_basis"] not in STABILITY_BETA_BASES:
+        problems.append(f"stability_beta_basis {policy['stability_beta_basis']!r} is not exactly one of "
+                        f"{STABILITY_BETA_BASES}")
+    # Likewise the drift force basis (2026-11-13): no key is the strength-level forces, with a period factor of 1.0.
+    force_basis = policy.get("drift_force_basis")
+    if force_basis is not None and force_basis not in DRIFT_FORCE_POLICY_BASES:
+        problems.append(f"drift_force_basis {force_basis!r} is not exactly one of {DRIFT_FORCE_POLICY_BASES}")
+    factor = policy.get("drift_period_factor")
+    if factor is not None:
+        if isinstance(factor, bool) or not isinstance(factor, (int, float)) or not math.isfinite(factor) \
+                or not 0.0 < factor <= 1.0:
+            problems.append(f"drift_period_factor {factor!r} is not a number in (0, 1]")
+        elif factor != 1.0 and force_basis in (None, DRIFT_FORCES_STRENGTH_LEVEL):
+            problems.append("drift_period_factor other than 1.0 has no meaning under the strength-level drift forces")
+    # Likewise the lateral design basis (2026-11-14): no key is the released-beam basis.
+    lateral = policy.get("lateral_design_basis")
+    if lateral is not None and lateral not in LATERAL_DESIGN_BASES:
+        problems.append(f"lateral_design_basis {lateral!r} is not exactly one of {LATERAL_DESIGN_BASES}")
     return problems
 
 
@@ -1074,6 +1245,11 @@ def evaluate_demand_basis(record, strength_families=None):
     if sdc is None or rho_used is None:
         checks.append(not_evaluated("demands.redundancy", "ASCE 7-22 12.3.4",
                                     "The SDC or the rho carried by the strength combinations is unknown."))
+    elif policy.get("redundancy_basis") not in (None, REDUNDANCY_BASIS_CONSERVATIVE):
+        # The demonstrated basis (2026-11-10): rho = 1.0 is checked against 12.3.4 on this record's own evidence.
+        checks.append(redundancy_demonstration_check(sdc, policy.get("redundancy_basis"), rho_used, basis.get("drift") or {},
+                                                     geometry.get("num_bay_x"), geometry.get("num_bay_y"),
+                                                     classification["label"] if classification else None))
     else:
         requirement = redundancy_requirement(sdc)
         checks.append(make_check("demands.redundancy", "ASCE 7-22 12.3.4.1 / 12.3.4.2", rho_used, requirement["required"],
@@ -1169,6 +1345,231 @@ def story_drift_basis(risk_category, importance_factor, drift_limit_ratio=None):
     return {"risk_category": risk_category, "importance_factor": table_ie, "table_limit": base, "limit": limit}
 
 
+def stability_beta_basis_id(policy):
+    """The stability basis a DemandPolicy declares (the object or its saved mapping). A policy saved before the
+    basis existed, or no policy at all, takes beta as 1.0; an unknown id raises."""
+    if policy is None:
+        return STABILITY_BETA_UNITY
+    value = (policy.get("stability_beta_basis") if isinstance(policy, Mapping)
+             else getattr(policy, "stability_beta_basis", None))
+    if value is None:
+        return STABILITY_BETA_UNITY
+    if value not in STABILITY_BETA_BASES:
+        raise ValueError(f"stability_beta_basis {value!r} is not exactly one of {STABILITY_BETA_BASES}.")
+    return value
+
+
+def drift_force_basis_id(policy):
+    """The drift force basis a DemandPolicy declares (the object or its saved mapping). A policy saved before the
+    basis existed, or no policy at all, applies the strength-level forces; an unknown id raises."""
+    if policy is None:
+        return DRIFT_FORCES_STRENGTH_LEVEL
+    value = (policy.get("drift_force_basis") if isinstance(policy, Mapping)
+             else getattr(policy, "drift_force_basis", None))
+    if value is None:
+        return DRIFT_FORCES_STRENGTH_LEVEL
+    if value not in DRIFT_FORCE_POLICY_BASES:
+        raise ValueError(f"drift_force_basis {value!r} is not exactly one of {DRIFT_FORCE_POLICY_BASES}.")
+    return value
+
+
+def lateral_design_basis_id(policy):
+    """The lateral design basis a DemandPolicy declares (the object or its saved mapping). A policy saved before the
+    basis existed, or no policy at all, is the released-beam basis; an unknown id raises."""
+    if policy is None:
+        return LATERAL_BASIS_RELEASED_BEAMS
+    value = (policy.get("lateral_design_basis") if isinstance(policy, Mapping)
+             else getattr(policy, "lateral_design_basis", None))
+    if value is None:
+        return LATERAL_BASIS_RELEASED_BEAMS
+    if value not in LATERAL_DESIGN_BASES:
+        raise ValueError(f"lateral_design_basis {value!r} is not exactly one of {LATERAL_DESIGN_BASES}.")
+    return value
+
+
+def drift_period_factor(policy):
+    """The factor on the computed period of the drift forces a DemandPolicy declares: a number in (0, 1], 1.0
+    when absent, and 1.0 only under the strength-level basis; anything else raises."""
+    value = None if policy is None else (policy.get("drift_period_factor") if isinstance(policy, Mapping)
+                                         else getattr(policy, "drift_period_factor", None))
+    if value is None:
+        return 1.0
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0.0 < value <= 1.0:
+        raise ValueError(f"drift_period_factor {value!r} is not a number in (0, 1].")
+    if value != 1.0 and drift_force_basis_id(policy) == DRIFT_FORCES_STRENGTH_LEVEL:
+        raise ValueError("drift_period_factor other than 1.0 has no meaning under the strength-level drift forces.")
+    return float(value)
+
+
+def declared_drift_forces(assumptions, declared, num_floor, importance_factor, policy=None, seismic=None):
+    """The story forces a saved drift screen says its runs applied, validated; None for a screen on the
+    strength-level ELF forces. Raises ValueError on a contradiction.
+
+    ``declared`` is the record's demand_basis.drift (the screen's copy must agree with it); ``policy`` the record's
+    demand policy, which must name the basis the screen declares, with its period factor, and the period must be
+    that of the model the drift was computed on; ``seismic`` the record's site values, from which Cs is formed
+    again. The declared forces must sum to the declared base shear, which must be Cs W."""
+    source = assumptions if declared is None else declared
+    if declared is not None:
+        unlike = [key for key in DRIFT_FORCE_BASIS_KEYS if assumptions.get(key) != declared.get(key)]
+        if unlike:
+            raise ValueError(f"the drift screen's force basis disagrees with the record's declared basis on {unlike}")
+    basis = source.get("drift_force_basis")
+    policy_basis = None if policy is None else drift_force_basis_id(policy)
+    if basis is None:
+        if policy_basis not in (None, DRIFT_FORCES_STRENGTH_LEVEL):
+            raise ValueError(f"the policy declares the {policy_basis} drift force basis; the screen declares none")
+        return None
+    if basis != DRIFT_FORCES_COMPUTED_PERIOD:
+        raise ValueError(f"the saved drift force basis {basis!r} is not {DRIFT_FORCES_COMPUTED_PERIOD}")
+    forces = source.get("drift_force_story_forces_kip")
+    if (not isinstance(forces, (list, tuple)) or len(forces) != num_floor
+            or any(isinstance(f, bool) or not isinstance(f, (int, float)) or not math.isfinite(f) or f < 0.0 for f in forces)):
+        raise ValueError(f"the declared drift forces are not {num_floor} finite non-negative values")
+    base = _number(source.get("drift_force_base_shear_kip"), "drift_force_base_shear_kip", positive=True)
+    cs = _number(source.get("drift_force_cs"), "drift_force_cs", positive=True)
+    weight = _number(source.get("drift_force_seismic_weight_kip"), "drift_force_seismic_weight_kip", positive=True)
+    period = _number(source.get("drift_force_period_sec"), "drift_force_period_sec", positive=True)
+    computed = _number(source.get("drift_force_computed_period_sec"), "drift_force_computed_period_sec", positive=True)
+    factor = _number(source.get("drift_force_period_factor"), "drift_force_period_factor", positive=True)
+    if factor > 1.0:
+        raise ValueError(f"the declared drift period factor {factor!r} is above 1")
+    if policy is not None:
+        if policy_basis != DRIFT_FORCES_DESIGN_MODEL_PERIOD:
+            raise ValueError("the screen declares drift forces of 12.8.6; the policy declares the strength-level forces")
+        if not _close(factor, drift_period_factor(policy)):
+            raise ValueError("the screen's drift period factor is not the policy's")
+        if source.get("drift_force_period_model") != source.get("lateral_design_model"):
+            raise ValueError("the drift period was not computed on the model the drift was computed on")
+        if source.get("drift_force_declared_by") != "design policy":
+            raise ValueError("the drift forces of a saved design are not declared by its design policy")
+    if not _close(sum(forces), base):
+        raise ValueError("the declared drift forces do not sum to the declared base shear")
+    if not _close(cs * weight, base):
+        raise ValueError("the declared drift base shear is not Cs W")
+    if source.get("drift_force_minimum_0_044_sds_ie_applied") is not False:
+        raise ValueError("the declared drift forces do not state that the 0.044 SDS Ie lower bound is left out")
+    expected = factor * computed
+    strength_period = source.get("drift_force_strength_period_sec")
+    if strength_period is not None:
+        expected = max(expected, _number(strength_period, "drift_force_strength_period_sec", positive=True))
+    if not _close(period, expected):
+        raise ValueError("the declared drift period is not the factored computed period, raised to the strength period")
+    if seismic is not None:
+        sds, sd1, r = (_number(seismic.get(key), key, positive=True) for key in ("sds", "sd1", "r"))
+        s1 = _number(seismic.get("s1"), "s1", minimum=0)
+        tl = _number(source.get("drift_force_long_period_tl_sec"), "drift_force_long_period_tl_sec", positive=True)
+        r_over_i = r / _number(importance_factor, "importance_factor", positive=True)
+        by_period = sd1 / (period * r_over_i) if period <= tl else sd1 * tl / (period ** 2 * r_over_i)
+        near_fault = s1 >= 0.6
+        rebuilt = max(min(sds / r_over_i, by_period), 0.5 * s1 / r_over_i if near_fault else 0.0)
+        if not _close(cs, rebuilt):
+            raise ValueError(f"the declared drift Cs {cs!r} is not the {rebuilt!r} of the record's site and period")
+        if source.get("drift_force_minimum_0_5_s1_applied") is not near_fault:
+            raise ValueError("the declared use of the 0.5 S1 lower bound is not that of the record's S1")
+    return list(forces)
+
+
+def stability_theta_max(beta, cd):
+    """theta_max of ASCE 7-22 Eq. 12.8-19, 0.5 / (beta Cd) <= 0.25, with the 0.10 the standard allows as a least value."""
+    return max(STABILITY_THETA_MAX_FLOOR, min(0.5 / (beta * cd), STABILITY_THETA_MAX_CEILING))
+
+
+def _positive_finite(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0.0
+
+
+def stability_beta(story_shear_demand_kip, story_shear_capacity_kip, overstrength_factor=STABILITY_OVERSTRENGTH_FACTOR):
+    """(beta, source) of one story and direction under the story-strength basis.
+
+    beta = demand / capacity, not less than 1.25 / Omega0 (source "story_strength"). Without a finite positive
+    capacity or demand beta is the 1.0 the standard permits (source "taken_as_1_0"): nothing is assumed about a
+    strength that was not calculated. A demand above the capacity gives a beta above 1.0, which only returns
+    theta_max to its 0.10 lower bound."""
+    if not _positive_finite(overstrength_factor):
+        raise ValueError("overstrength_factor must be a finite positive number.")
+    if not (_positive_finite(story_shear_demand_kip) and _positive_finite(story_shear_capacity_kip)):
+        return 1.0, "taken_as_1_0"
+    return max(1.25 / overstrength_factor, story_shear_demand_kip / story_shear_capacity_kip), "story_strength"
+
+
+def _nonnegative_finite(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0.0
+
+
+def design_story_shear_capacity(direction_row):
+    """Design shear capacity, kip, of one story and direction of a story strength result (None when it gives none).
+
+    Where the result lists the columns of the story mechanism (``by_sign``: for each sway sign the columns with
+    their clear height and, at each end, the column's own nominal strength and its share of the nominal strength
+    of the beams at that joint), each end takes the lesser of STABILITY_PHI_COLUMN_LOWER_BOUND times its own
+    strength and STABILITY_PHI_BEAM_FLEXURE times its share; an end without a joint split (a fixed base) is the
+    column's own strength. The column shears add and the lesser sway sign governs. A result without the columns
+    gives STABILITY_PHI_COLUMN_LOWER_BOUND times its lower strength bound. Either is at most the design strength
+    of the mechanism the nominal result describes."""
+    if not isinstance(direction_row, Mapping):
+        return None
+    by_sign = direction_row.get("by_sign")
+    if isinstance(by_sign, Mapping) and by_sign:
+        totals = []
+        for sign in by_sign.values():
+            columns = sign.get("columns") if isinstance(sign, Mapping) else None
+            if not isinstance(columns, (list, tuple)) or not columns:
+                return None
+            total = 0.0
+            for column in columns:
+                if not isinstance(column, Mapping) or not _positive_finite(column.get("clear_height_in")):
+                    return None
+                moment = 0.0
+                for end in ("top", "bottom"):
+                    detail = column.get(end) if isinstance(column.get(end), Mapping) else {}
+                    own, share = detail.get("own_kip_in"), detail.get("share_kip_in")
+                    if _nonnegative_finite(own) and _nonnegative_finite(share):
+                        moment += min(STABILITY_PHI_COLUMN_LOWER_BOUND * own, STABILITY_PHI_BEAM_FLEXURE * share)
+                    elif _nonnegative_finite(column.get(f"{end}_kip_in")):
+                        moment += STABILITY_PHI_COLUMN_LOWER_BOUND * column[f"{end}_kip_in"]
+                    else:
+                        return None
+                total += moment / column["clear_height_in"]
+            totals.append(total)
+        capacity = min(totals)
+        return float(capacity) if _positive_finite(capacity) else None
+    value = direction_row.get("story_strength_lower_kip", direction_row.get("story_strength_kip"))
+    return STABILITY_PHI_COLUMN_LOWER_BOUND * float(value) if _positive_finite(value) else None
+
+
+def story_shear_capacities(strength):
+    """({story: {axis: kip}}, problem) from a story strength result, for beta of ASCE 7-22 12.8.7.
+
+    The capacity of a story and direction is its DESIGN shear capacity (design_story_shear_capacity), since 12.8.7
+    takes beta against the design capacity. It is taken only from a result whose applicability is verified and
+    that carries no premise refusal; a story or direction that gives no capacity is left out, and beta is then 1.0
+    there. ``problem`` says why nothing, or not everything, was taken (None when every listed story and direction
+    was)."""
+    if not isinstance(strength, Mapping):
+        return {}, "no story strength result"
+    if strength.get("premise_refusal"):
+        refusal = strength["premise_refusal"]
+        return {}, "story strength not calculated: " + str(refusal.get("reason") if isinstance(refusal, Mapping) else refusal)
+    applicability = strength.get("applicability") if isinstance(strength.get("applicability"), Mapping) else {}
+    if applicability.get("verified") is not True:
+        return {}, f"the story strength model is not verified (status {applicability.get('status')!r})"
+    capacities, missing = {}, []
+    for entry in strength.get("stories") or []:
+        if not isinstance(entry, Mapping) or isinstance(entry.get("story"), bool) or not isinstance(entry.get("story"), int):
+            continue
+        by_direction = entry.get("by_direction") if isinstance(entry.get("by_direction"), Mapping) else {}
+        for axis in ("x", "y"):
+            value = design_story_shear_capacity(by_direction.get(axis))
+            if _positive_finite(value):
+                capacities.setdefault(entry["story"], {})[axis] = float(value)
+            else:
+                missing.append(f"{entry['story']}/{axis}")
+    if not capacities:
+        return {}, "the story strength result has no usable story"
+    return capacities, (f"no usable strength for story/direction {', '.join(missing[:8])}" if missing else None)
+
+
 DRIFT_RECONSTRUCTION_VERSION = "saved_drift_reconstruction_v1"
 
 
@@ -1183,7 +1584,9 @@ DRIFT_BASIS_KEYS = ("cd", "rho_for_limit", "limit_seismic_design_category", "ris
 
 
 def reconstruct_drift_checks(drift_screen, num_floor, story_height_in, num_bay_x=None, num_bay_y=None, *,
-                             declared=None, risk_category=None, cd=5.5, beta=1.0, second_order_included=True):
+                             declared=None, risk_category=None, cd=5.5, beta=1.0, second_order_included=True,
+                             redundancy_basis=None, story_strength=None, drift_force_policy=None,
+                             strength_story_forces=None, seismic=None):
     """Rebuild the drift, stability and node-coverage checks of a saved drift screen from its numbers.
 
     A matching analysis-input digest binds a saved screen to the model inputs, not to its check rows: a deleted
@@ -1198,6 +1601,17 @@ def reconstruct_drift_checks(drift_screen, num_floor, story_height_in, num_bay_x
     not evaluated; nothing is borrowed from a cached label. The saved checks are then compared with the rebuilt
     ones: a saved pass or fail that has lost its saved row is a difference, not merely unverifiable.
 
+    A screen made under the story-strength stability basis (2026-11-12) declares it in its assumptions. Its rows are
+    then rebuilt with their own beta: recomputed from the row's story shear and capacity, with the capacity required
+    to be that of ``story_strength`` (the record's story strength result) when one is supplied. A screen without the
+    declaration is rebuilt with ``beta`` as before.
+
+    A screen made on the drift forces of ASCE 7-22 12.8.6 (2026-11-13) declares them (declared_drift_forces, with
+    ``drift_force_policy`` the record's demand policy and ``seismic`` its site values). Every row's story shear must
+    then be that of the declared forces, and the row carries the strength-level story shear as the demand of beta,
+    which must be that of ``strength_story_forces`` (the record's strength ELF) when they are supplied. A screen
+    without the declaration must not carry a separate demand shear.
+
     Returns {"version", "checks" (the rebuilt checks, the ones to consume), "integrity" (the
     demands.drift_evidence_reconstructed row: fail on a difference or contradiction, not_evaluated when the saved
     screen predates the risk-basis keys), "problems", "differences", "not_rebuildable"}.
@@ -1208,6 +1622,8 @@ def reconstruct_drift_checks(drift_screen, num_floor, story_height_in, num_bay_x
     drift_screen = drift_screen if isinstance(drift_screen, Mapping) else {}
     assumptions = drift_screen.get("assumptions") if isinstance(drift_screen.get("assumptions"), Mapping) else {}
     limit = theta_max = ie = None
+    computed_beta, omega, rho_strength, recorded_capacities = False, None, None, None
+    drift_forces, strength_shears = None, None
     # A screen saved before the risk basis (2026-10-04) carries none of these keys: unknown, not tampered.
     legacy_schema = not any(key in assumptions for key in DRIFT_BASIS_KEYS[3:])
     try:
@@ -1221,6 +1637,9 @@ def reconstruct_drift_checks(drift_screen, num_floor, story_height_in, num_bay_x
                 else assumptions.get(key) == declared.get(key))]
             if disagree:
                 raise ValueError(f"the drift screen's limit basis disagrees with the record's declared basis on {disagree}")
+            unlike = [key for key in STABILITY_BASIS_KEYS if assumptions.get(key) != declared.get(key)]
+            if unlike:
+                raise ValueError(f"the drift screen's stability basis disagrees with the record's declared basis on {unlike}")
             source = declared
         if risk_category is not None and source.get("risk_category") != risk_category:
             raise ValueError(f"the drift basis names Risk Category {source.get('risk_category')!r}, the record "
@@ -1231,15 +1650,55 @@ def reconstruct_drift_checks(drift_screen, num_floor, story_height_in, num_bay_x
                                   source.get("base_drift_limit_ratio"))
         ie = basis["importance_factor"]
         sdc = str(source.get("limit_seismic_design_category") or "").upper()
-        if sdc not in ("D", "E", "F"):
-            raise ValueError(f"the limit SDC {sdc!r} is not D, E or F (the screen limits every case as SDC D or above)")
-        if not _close(source.get("rho_for_limit"), DRIFT_LIMIT_RHO):
-            raise ValueError(f"rho_for_limit {source.get('rho_for_limit')!r} is not the screen's {DRIFT_LIMIT_RHO:g}")
-        limit = basis["limit"] / DRIFT_LIMIT_RHO
+        if redundancy_basis in (None, REDUNDANCY_BASIS_CONSERVATIVE):
+            if sdc not in ("D", "E", "F"):
+                raise ValueError(f"the limit SDC {sdc!r} is not D, E or F (the screen limits every case as SDC D or above)")
+            if not _close(source.get("rho_for_limit"), DRIFT_LIMIT_RHO):
+                raise ValueError(f"rho_for_limit {source.get('rho_for_limit')!r} is not the screen's {DRIFT_LIMIT_RHO:g}")
+            limit = basis["limit"] / DRIFT_LIMIT_RHO
+        elif redundancy_basis == REDUNDANCY_BASIS_DEMONSTRATED:
+            # The record's own declared basis (2026-11-10): the limit of the design's category with rho = 1.0, so
+            # the Table 12.12-1 row itself in every SDC; whether 1.0 is earned is the demands.redundancy row.
+            if sdc not in ("A", "B", "C", "D", "E", "F"):
+                raise ValueError(f"the limit SDC {sdc!r} is not a Seismic Design Category")
+            if not _close(source.get("rho_for_limit"), 1.0):
+                raise ValueError(f"rho_for_limit {source.get('rho_for_limit')!r} is not the 1.0 of the {redundancy_basis} basis")
+            limit = basis["limit"]
+        else:
+            raise ValueError(f"redundancy_basis {redundancy_basis!r} is not one of {REDUNDANCY_BASES}")
         if not _close(source.get("effective_drift_limit_ratio"), limit):
             raise ValueError(f"the saved effective drift limit {source.get('effective_drift_limit_ratio')!r} is "
                              f"not the rebuilt {limit!r}")
         theta_max = max(0.10, min(0.5 / (beta * cd), 0.25))
+        beta_basis = source.get("stability_beta_basis")
+        if beta_basis not in (None, *STABILITY_BETA_BASES):
+            raise ValueError(f"the saved stability basis {beta_basis!r} is not one of {STABILITY_BETA_BASES}")
+        if beta_basis == STABILITY_BETA_STORY_STRENGTH:
+            omega = _number(source.get("stability_overstrength_factor"), "stability_overstrength_factor", positive=True)
+            if not _close(omega, STABILITY_OVERSTRENGTH_FACTOR):
+                raise ValueError(f"the saved overstrength factor {omega!r} is not the system's {STABILITY_OVERSTRENGTH_FACTOR:g}")
+            if not _close(source.get("stability_beta_lower_bound"), 1.25 / omega):
+                raise ValueError("the saved beta lower bound is not 1.25 / Omega0")
+            if not (_close(source.get("stability_phi_beam_flexure"), STABILITY_PHI_BEAM_FLEXURE)
+                    and _close(source.get("stability_phi_column_lower_bound"), STABILITY_PHI_COLUMN_LOWER_BOUND)):
+                raise ValueError("the saved strength reduction factors of the story shear capacity are not this source's")
+            rho_strength = _number(source.get("stability_strength_redundancy_factor"),
+                                   "stability_strength_redundancy_factor", minimum=1)
+            if redundancy_basis is not None and not _close(rho_strength, redundancy_strength_factor(redundancy_basis)):
+                raise ValueError(f"the saved rho of the stability demand {rho_strength!r} is not that of the "
+                                 f"{redundancy_basis} redundancy basis")
+            if not _close(beta, 1.0):
+                raise ValueError("the story-strength stability basis computes beta; a declared beta other than 1.0 contradicts it")
+            if story_strength is not None:
+                recorded_capacities, _capacity_problem = story_shear_capacities(story_strength)
+            computed_beta = True
+        drift_forces = declared_drift_forces(assumptions, declared, num_floor, ie, drift_force_policy, seismic)
+        if drift_forces is not None and strength_story_forces is not None:
+            if (not isinstance(strength_story_forces, (list, tuple)) or len(strength_story_forces) != num_floor
+                    or any(isinstance(f, bool) or not isinstance(f, (int, float)) or not math.isfinite(f)
+                           for f in strength_story_forces)):
+                raise ValueError(f"the record's strength-level story forces are not {num_floor} finite values")
+            strength_shears = {k: sum(strength_story_forces[k - 1:]) for k in range(1, num_floor + 1)}
         height = _number(story_height_in, "story_height_in", positive=True)
     except (ValueError, TypeError, KeyError) as exc:
         problems.append(f"drift basis: {exc}")
@@ -1304,19 +1763,54 @@ def reconstruct_drift_checks(drift_screen, num_floor, story_height_in, num_bay_x
             checks.append(make_check("demands.story_drift", clause_drift, ratio, limit, location=loc, units="in/in",
                                      details={"cd": cd, "importance_factor": ie, "elastic_drift_in": elastic,
                                               "reconstructed": True}))
+            if drift_forces is not None and not _close(row.get("story_shear_kip"), sum(drift_forces[story - 1:])):
+                differences.append(f"{loc}: the row's story shear is not that of the declared drift forces")
             try:
                 if row.get("second_order_included", second_order_included) is not second_order_included \
-                        or not _close(row.get("beta", beta), beta):
+                        or (not computed_beta and not _close(row.get("beta", beta), beta)):
                     raise ValueError("the row's second-order flag or beta is not the declared basis")
                 p = _number(row.get("gravity_above_kip"), "gravity_above_kip", minimum=0)
                 shear = _number(row.get("story_shear_kip"), "story_shear_kip", positive=True)
+                # The demand of beta: the run's own story shear, or under declared drift forces of 12.8.6 the
+                # strength-level story shear the row carries.
+                demand_shear = shear
+                if drift_forces is not None:
+                    demand_shear = _number(row.get("stability_demand_shear_kip"), "stability_demand_shear_kip",
+                                           positive=True)
+                    if strength_shears is not None and not _close(demand_shear, strength_shears[story]):
+                        raise ValueError("the row's stability demand shear is not the record's strength-level story shear")
+                elif "stability_demand_shear_kip" in row:
+                    raise ValueError("the row carries a separate stability demand shear without declared drift forces")
+                row_beta, row_theta_max, row_details = beta, theta_max, {}
+                if computed_beta:
+                    # The story-strength basis (2026-11-12): beta is rebuilt from the row's own story shear and capacity.
+                    label = row.get("beta_source")
+                    if label not in ("story_strength", "taken_as_1_0"):
+                        raise ValueError("the row does not say where its beta comes from")
+                    capacity_kip = row.get("story_shear_capacity_kip") if label == "story_strength" else None
+                    demand_kip = rho_strength * demand_shear
+                    row_beta, rebuilt_label = stability_beta(demand_kip, capacity_kip, omega)
+                    if rebuilt_label != label:
+                        raise ValueError("the row's story shear capacity does not support the source of its beta")
+                    if not _close(row.get("story_shear_demand_for_beta_kip"), demand_kip):
+                        raise ValueError("the row's story shear demand for beta is not rho times its demand shear")
+                    if label == "story_strength" and recorded_capacities is not None \
+                            and not _close(capacity_kip, (recorded_capacities.get(story) or {}).get(axis)):
+                        raise ValueError("the row's story shear capacity is not the record's story strength")
+                    if not _close(row.get("beta"), row_beta):
+                        raise ValueError("the row's beta is not its story shear demand over its capacity")
+                    row_theta_max = stability_theta_max(row_beta, cd)
+                    if not _close(row.get("theta_limit"), row_theta_max):
+                        raise ValueError("the row's theta limit is not that of its beta")
+                    row_details = {"beta_source": label, "story_shear_capacity_kip": capacity_kip,
+                                   "story_shear_demand_for_beta_kip": demand_kip}
                 theta_raw = p * elastic / (shear * height)
                 theta = theta_raw / (1 + theta_raw) if second_order_included else theta_raw
                 if row.get("theta") is not None and not _close(row.get("theta"), theta):
                     raise ValueError("the row's theta is not the theta of its own P, V, drift and height")
-                checks.append(make_check("demands.stability", clause_stability, theta, theta_max, units="dimensionless",
+                checks.append(make_check("demands.stability", clause_stability, theta, row_theta_max, units="dimensionless",
                                          location=loc, details={"second_order_included": second_order_included,
-                                                                "beta": beta, "reconstructed": True}))
+                                                                "beta": row_beta, **row_details, "reconstructed": True}))
                 if theta > 0.10 and not second_order_included:
                     checks.append(not_evaluated("demands.second_order_effects", "ASCE 7-22 12.8.7",
                                                 "First-order theta exceeds 0.10; displacement AND member-demand "
@@ -1383,7 +1877,8 @@ def evaluate_drift_and_stability(stories, cd=5.5, importance_factor=1.0,
                                  seismic_design_category="D", beta=1.0,
                                  overstrength_factor=3.0,
                                  second_order_included=False,
-                                 analysis_succeeded=True, risk_category="II"):
+                                 analysis_succeeded=True, risk_category="II",
+                                 stability_beta_basis=None, strength_redundancy_factor=1.0):
     """Evaluate node-envelope drift and story stability from elastic results.
 
     Each story has ``id``, ``height_in``, ``node_deltas_in`` mapping grid IDs to
@@ -1408,6 +1903,14 @@ def evaluate_drift_and_stability(stories, cd=5.5, importance_factor=1.0,
     includes P-Delta. A first-order theta>0.10 requires a subsequent design
     amplification/reanalysis, recorded as not_evaluated here, not silently
     applied to an unrelated member-demand envelope.
+
+    ``stability_beta_basis`` (2026-11-12): under the story-strength basis beta is formed for each story and
+    direction from ``story_shear_capacity_kip`` of the story (its design capacity, a mapping by direction;
+    story_shear_capacities) and the story shear times
+    ``strength_redundancy_factor`` (stability_beta); the row then keeps beta, its source, the capacity and the
+    demand, and its own theta limit. Without the basis ``beta`` applies to every story, as before.
+    A story may carry ``stability_demand_shear_kip`` (by direction): the strength-level story shear, used as the
+    demand of beta in place of the run's own story shear when the drift run used the reduced forces of 12.8.6.
     """
     cd = _number(cd, "cd", positive=True)
     drift_basis = story_drift_basis(risk_category, importance_factor, drift_limit_ratio)
@@ -1422,6 +1925,12 @@ def evaluate_drift_and_stability(stories, cd=5.5, importance_factor=1.0,
         raise ValueError("seismic_design_category must be A through F.")
     limit /= rho if sdc in ("D", "E", "F") else 1.0
     theta_max = max(0.10, min(0.5 / (beta * cd), 0.25))
+    if stability_beta_basis not in (None, *STABILITY_BETA_BASES):
+        raise ValueError(f"stability_beta_basis {stability_beta_basis!r} is not exactly one of {STABILITY_BETA_BASES}.")
+    computed_beta = stability_beta_basis == STABILITY_BETA_STORY_STRENGTH
+    rho_strength = _number(strength_redundancy_factor, "strength_redundancy_factor", minimum=1)
+    if computed_beta and not _close(beta, 1.0):
+        raise ValueError("the story-strength stability basis computes beta; a declared beta other than 1.0 contradicts it.")
     checks, rows = [], []
     stories = list(stories)
     if not analysis_succeeded:
@@ -1488,9 +1997,28 @@ def evaluate_drift_and_stability(stories, cd=5.5, importance_factor=1.0,
                 theta_raw = p * elastic_delta / (shear * height)
                 theta = theta_raw / (1 + theta_raw) if second_order_included else theta_raw
                 row.update(theta=theta, theta_raw=theta_raw, story_shear_kip=shear, gravity_above_kip=p)
+                story_beta, story_theta_max, stability_details = beta, theta_max, {}
+                # The demand of beta is the strength-level story shear. A drift run on the reduced forces of 12.8.6
+                # supplies it apart (``stability_demand_shear_kip``) and the row keeps it; otherwise it is the run's own.
+                declared_demand = story.get("stability_demand_shear_kip")
+                demand_shear = shear
+                if isinstance(declared_demand, Mapping):
+                    demand_shear = abs(_number(declared_demand.get(direction), "stability_demand_shear_kip", positive=True))
+                    row["stability_demand_shear_kip"] = demand_shear
+                if computed_beta:
+                    capacities = story.get("story_shear_capacity_kip")
+                    capacity_kip = capacities.get(direction) if isinstance(capacities, Mapping) else None
+                    demand_kip = rho_strength * demand_shear
+                    story_beta, beta_source = stability_beta(demand_kip, capacity_kip, omega)
+                    story_theta_max = stability_theta_max(story_beta, cd)
+                    stability_details = {"beta_source": beta_source,
+                                         "story_shear_capacity_kip": capacity_kip if beta_source == "story_strength" else None,
+                                         "story_shear_demand_for_beta_kip": demand_kip}
+                    row.update(beta=story_beta, theta_limit=story_theta_max, **stability_details)
                 checks.append(make_check("demands.stability", "ASCE 7-22 12.8.7 Eqs. 12.8-18, 12.8-19",
-                                         theta, theta_max, units="dimensionless", location=loc,
-                                         details={"second_order_included": second_order_included, "beta": beta}))
+                                         theta, story_theta_max, units="dimensionless", location=loc,
+                                         details={"second_order_included": second_order_included, "beta": story_beta,
+                                                  **stability_details}))
                 needs_amplification = theta > 0.10 and not second_order_included
                 row["required_second_order_amplification"] = 1 / (1 - theta) if needs_amplification and theta < 1 else 1.0 if not needs_amplification else None
                 if needs_amplification:

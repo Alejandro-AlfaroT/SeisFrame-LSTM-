@@ -194,7 +194,13 @@ def validated_combinations(record):
     geometry = record["geometry"]
     patterns = (live_load_patterns(geometry["num_bay_x"], geometry["num_bay_y"])
                 if (record.get("demand_basis") or {}).get("patterns_in_strength_envelope") else ())
-    canonical = {item["id"]: item for item in strength_load_combinations(record["seismic"]["sds"], live_patterns=patterns)}
+    # rho of the record's declared redundancy basis (2026-11-10); a record without one is the conservative 1.3.
+    from Design.SMRF_Demands import redundancy_basis_id, redundancy_strength_factor
+    declared_policy = (((record.get("request_identity") or {}).get("policy") or {}).get("demands")
+                       or (record.get("demand_basis") or {}).get("policy") or {})
+    rho = redundancy_strength_factor(redundancy_basis_id(declared_policy))
+    canonical = {item["id"]: item for item in strength_load_combinations(record["seismic"]["sds"], redundancy_factor=rho,
+                                                                      live_patterns=patterns)}
     combinations = record.get("design_actions", {}).get("combinations", [])
     if not isinstance(combinations, (list, tuple)):
         raise ValueError("Solved combination actions must be a list.")

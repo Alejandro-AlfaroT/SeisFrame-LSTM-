@@ -86,7 +86,7 @@ _STATE_KEYS = (
     "BEAM_CLEAR_COVER_IN", "COL_CLEAR_COVER_IN", "AGGREGATE_MAX_SIZE_IN",
     "REINFORCEMENT_SPECIFICATION", "MATERIAL_EXPOSURE", "FLOOR_TRANSFER",
     "SLAB_REINFORCEMENT", "SLAB_ACTIONS", "BEAM_BAR_STACKING", "BEAM_BAR_MAX_LAYERS", "BEAM_BAR_LAYER_ORDER",
-    "BAR_POSITION_GRID_IN", "LATERAL_DESIGN_MODEL",
+    "BAR_POSITION_GRID_IN", "LATERAL_DESIGN_MODEL", "SYSTEM_LATERAL_DESIGN_MODEL",
 )
 
 
@@ -569,21 +569,24 @@ def _model_period():
     return None
 
 
-def _analyze_combination(combination, model_period_sec, torsion=None):
+def _analyze_combination(combination, model_period_sec, torsion=None, forces=None):
     """Analyze explicit signed gravity/seismic factors; preserve simultaneous actions.
 
     ``torsion`` = {"ratio", "amplification"} applies ASCE 7-22 12.8.4.2
     accidental torsion with each seismic force, signed with that force; an
     optional ``sign`` (+1/-1) flips the eccentricity side for the
     12.3.2.1.1 assessment cases and is never set for a strength combination.
+    ``forces`` (2026-11-12) replaces the strength-level ELF of ``model_period_sec`` by a declared set of story
+    forces (Loads.Seismic_ELF.elf_drift_forces); the design route never passes it.
     """
-    elf = _apply_combination_loads(combination, model_period_sec, torsion)
+    elf = (_apply_combination_loads(combination, model_period_sec, torsion) if forces is None
+           else _apply_combination_loads(combination, model_period_sec, torsion, forces))
     with _quiet():
         run_gravity_analysis(constraint_handler='Transformation')
     return elf
 
 
-def _apply_combination_loads(combination, model_period_sec, torsion=None):
+def _apply_combination_loads(combination, model_period_sec, torsion=None, forces=None):
     """Build the design model and apply one combination's factored gravity and ELF loads without solving.
 
     The solve of _analyze_combination, separated so the compatibility run of the perimeter-SFRS basis
@@ -607,6 +610,7 @@ def _apply_combination_loads(combination, model_period_sec, torsion=None):
     for direction, factor in (("x", combination["ex"]), ("y", combination["ey"])):
         if factor:
             elf = apply_elf_loads(direction, model_period_sec=model_period_sec, load_factor=factor,
+                                  **({"elf": forces} if forces is not None else {}),
                                   accidental_torsion_ratio=(torsion or {}).get("ratio", 0.0),
                                   torsion_amplification=(torsion or {}).get("amplification", 1.0),
                                   torsion_sign=(torsion or {}).get("sign", 1.0) * (1.0 if factor > 0 else -1.0))
@@ -818,7 +822,7 @@ def _demand_basis(cfg, torsion, elf, drift_screen, strength=None, regularity=Non
     cage shows up as an unmet requirement rather than a silent pass.
     """
     from Design.SMRF_Demands import (live_load_patterns, classify_torsional_irregularity, CODE_EDITION,
-                                     REDUNDANCY_FACTOR_STRENGTH)
+                                     redundancy_basis_id, redundancy_strength_factor)
     ts = sp.ASCE_SD1 / sp.ASCE_SDS if sp.ASCE_SDS > 0 else 0.0
     # ``strength`` and ``regularity`` are supplied by a grouped design, whose stories are not alike.
     strength = _lateral_strength_distribution(cfg) if strength is None else strength
@@ -836,7 +840,7 @@ def _demand_basis(cfg, torsion, elf, drift_screen, strength=None, regularity=Non
         "analysis_procedure": {"procedure": "equivalent lateral force (ASCE 7-22 12.8)",
                                "permitted_by": "ASCE 7-22 12.6(a): permitted for any structure",
                                "model": "three-dimensional elastic frame, rigid diaphragms, cracked section stiffness, P-Delta"},
-        "redundancy_factor": REDUNDANCY_FACTOR_STRENGTH,
+        "redundancy_factor": redundancy_strength_factor(redundancy_basis_id(cfg.demands)),
         "torsion": torsion,
         "regularity": _regularity_by_construction(strength) if regularity is None else regularity,
         "design_period_sec": (elf or {}).get("design_period_sec"),
@@ -1435,11 +1439,12 @@ def _steel_pass(cfg, model_period_sec, max_steel_iter, torsion=None):
     stop changing. Returns worst DCRs, the ELF record, the actions and the
     joint SCWB summary for the cage that is installed on return.
     """
-    from Design.SMRF_Demands import strength_load_combinations, live_load_patterns, REDUNDANCY_FACTOR_STRENGTH
+    from Design.SMRF_Demands import (strength_load_combinations, live_load_patterns, redundancy_basis_id,
+                                     redundancy_strength_factor)
     patterns = (live_load_patterns(sp.NUM_BAY_X, sp.NUM_BAY_Y)
                 if cfg.demands.live_load_patterning and sp.FLOOR_TRANSFER is not None else ())
-    combinations = strength_load_combinations(sp.ASCE_SDS, redundancy_factor=REDUNDANCY_FACTOR_STRENGTH,
-                                              live_patterns=patterns)
+    combinations = strength_load_combinations(
+        sp.ASCE_SDS, redundancy_factor=redundancy_strength_factor(redundancy_basis_id(cfg.demands)), live_patterns=patterns)
     expected_ids = [combination["id"] for combination in combinations]
     if max_steel_iter < 1:
         raise ValueError("max_steel_iter must be positive.")
@@ -1693,12 +1698,35 @@ def _compatible_beam_index(beams, preferred, column=None):
     return min(above) if above else max(feasible)
 
 
-def _drift_screen(model_period_sec, torsion=None, cfg=None):
-    """Separate rho=1 QEx/QEy runs; envelope all structural floor nodes."""
+def _drift_screen(model_period_sec, torsion=None, cfg=None, stability=None, drift_forces=None):
+    """Separate rho=1 QEx/QEy runs; envelope all structural floor nodes.
+
+    ``stability`` (2026-11-12) carries the story shear strengths of the final design, {"capacity_kip": {story:
+    {axis: kip}}, "source", "problem"}; it is read only under the story-strength stability basis of the policy,
+    where beta of ASCE 7-22 12.8.7 is formed story by story (a story without a strength keeps beta = 1.0).
+
+    ``drift_forces`` (2026-11-12) = {"elf": Loads.Seismic_ELF.elf_drift_forces(...)} runs the two drift analyses
+    on a declared force basis of 12.8.6 instead of the strength-level ELF. The screen then declares that basis, and
+    every story carries the strength-level story shear as the demand of beta, so reduced drift forces never reduce
+    beta. The design route passes it only under the design-model-period drift force basis of its policy
+    (``declared_by`` "design policy"); a comparison declares itself as such."""
     from Design.SMRF_Elastic import floor_xy_displacements, gravity_weight_above_story
     from Design.SMRF_Demands import story_node_deltas, evaluate_drift_and_stability, seismic_design_category
     from Design.SMRF_Common import not_evaluated, summarize_checks
     checks, rows = [], []
+    from Design.SMRF_Demands import (stability_beta_basis_id, STABILITY_BETA_STORY_STRENGTH,
+                                     STABILITY_OVERSTRENGTH_FACTOR, STABILITY_PHI_BEAM_FLEXURE,
+                                     STABILITY_PHI_COLUMN_LOWER_BOUND)
+    beta_basis = stability_beta_basis_id(cfg.demands if cfg else None)
+    computed_beta = beta_basis == STABILITY_BETA_STORY_STRENGTH
+    capacities = ((stability or {}).get("capacity_kip") or {}) if computed_beta else {}
+    forces = (drift_forces or {}).get("elf")
+    strength_forces = None
+    if forces is not None:
+        from Loads.Seismic_ELF import DRIFT_FORCE_BASES, elf_story_forces
+        if forces.get("drift_force_basis") not in DRIFT_FORCE_BASES:
+            raise ValueError(f"drift force basis {forces.get('drift_force_basis')!r} is not one of {DRIFT_FORCE_BASES}.")
+        strength_forces = elf_story_forces(model_period_sec)["story_forces_kip"]
     # One risk basis for the category, Ie and the drift limit: a DemandPolicy that names another
     # category, or an ASCE_IE that is not that category's, raises here instead of being screened.
     risk = cfg.demands.risk_category if cfg else sp.ASCE_RISK_CATEGORY
@@ -1707,13 +1735,18 @@ def _drift_screen(model_period_sec, torsion=None, cfg=None):
         sdc = seismic_design_category(sp.ASCE_SDS, sp.ASCE_SD1, sp.ASCE_S1, risk)
     except ValueError:
         sdc = "D"
-    limit_sdc = sdc if sdc in ("D", "E", "F") else "D"
-    basis = sp.seismic_design_basis(risk_category=risk, redundancy_factor=1.3, seismic_design_category=limit_sdc)
+    # The declared redundancy basis decides rho of the 12.12.1.1 limit and the category it is taken for (2026-11-10).
+    from Design.SMRF_Demands import redundancy_basis_id, redundancy_factors, REDUNDANCY_BASIS_CONSERVATIVE
+    redundancy = redundancy_factors(redundancy_basis_id(cfg.demands if cfg else None), sdc)
+    limit_sdc = redundancy["limit_sdc"]
+    basis = sp.seismic_design_basis(risk_category=risk, redundancy_factor=redundancy["drift_limit"],
+                                    seismic_design_category=limit_sdc)
     for axis in ("x", "y"):
         combination = {"id": f"drift_{axis}", "dead": 1.0, "live": 1.0,
                        "ex": float(axis == "x"), "ey": float(axis == "y"), "live_pattern": "all"}
         try:
-            elf = _analyze_combination(combination, model_period_sec, torsion)
+            elf = (_analyze_combination(combination, model_period_sec, torsion) if forces is None
+                   else _analyze_combination(combination, model_period_sec, torsion, forces=forces))
             stories = []
             for k in range(1, sp.NUM_FLOOR + 1):
                 deltas = story_node_deltas(floor_xy_displacements(k), floor_xy_displacements(k - 1))
@@ -1723,13 +1756,20 @@ def _drift_screen(model_period_sec, torsion=None, cfg=None):
                                     for i in range(sp.NUM_BAY_X + 1)],
                                 "directions": [axis], "story_shear_kip": {
                                     axis: sum(elf["story_forces_kip"][k - 1:])},
-                                "gravity_above_kip": gravity_weight_above_story(k)})
+                                "gravity_above_kip": gravity_weight_above_story(k),
+                                **({"story_shear_capacity_kip": {axis: (capacities.get(k) or {}).get(axis)}}
+                                   if computed_beta else {}),
+                                **({"stability_demand_shear_kip": {axis: sum(strength_forces[k - 1:])}}
+                                   if strength_forces is not None else {})})
             result = evaluate_drift_and_stability(stories, importance_factor=basis["importance_factor"],
                                                   risk_category=basis["risk_category"],
                                                   drift_limit_ratio=basis["allowable_story_drift_ratio"],
                                                   redundancy_factor=basis["redundancy_factor"],
                                                   seismic_design_category=limit_sdc,
-                                                  second_order_included=True)
+                                                  second_order_included=True,
+                                                  overstrength_factor=STABILITY_OVERSTRENGTH_FACTOR,
+                                                  stability_beta_basis=beta_basis,
+                                                  strength_redundancy_factor=redundancy["strength"])
             checks.extend(result["checks"])
             rows.extend(result["stories"])
         except RuntimeError as exc:
@@ -1737,8 +1777,11 @@ def _drift_screen(model_period_sec, torsion=None, cfg=None):
     return {"checks": checks, "stories": rows,
             "assumptions": {"cd": 5.5, "rho_for_drift_load": 1.0, "rho_for_limit": basis["redundancy_factor"],
                             "limit_scope": (f"Risk Category {basis['risk_category']} solely moment frame; Table 12.12-1 limit "
-                                            "divided by rho as for SDC D/E/F (a lower SDC is screened as D, conservatively); "
-                                            "no low-rise allowance"),
+                                            + ("divided by rho as for SDC D/E/F (a lower SDC is screened as D, conservatively); "
+                                               if redundancy["basis"] == REDUNDANCY_BASIS_CONSERVATIVE else
+                                               "of the design's own SDC with rho = 1.0 (12.12.1.1; 12.3.4.1, 12.3.4.2 "
+                                               "condition 2, demonstrated in demands.redundancy); ")
+                                            + "no low-rise allowance"),
                             "risk_category": basis["risk_category"], "importance_factor": basis["importance_factor"],
                             "base_drift_limit_ratio": basis["allowable_story_drift_ratio"],
                             "effective_drift_limit_ratio": basis["effective_story_drift_ratio"],
@@ -1747,6 +1790,41 @@ def _drift_screen(model_period_sec, torsion=None, cfg=None):
                             "seismic_design_category": sdc,
                             "accidental_torsion_included": bool(torsion),
                             "gravity": "uniform full D+L plus member weight",
+                            # A force basis other than the strength-level ELF declares itself (2026-11-12).
+                            **({"drift_force_basis": forces.get("drift_force_basis"),
+                                "drift_force_period_sec": forces.get("design_period_sec"),
+                                "drift_force_computed_period_sec": forces.get("model_period_sec"),
+                                "drift_force_period_model": forces.get("period_model"),
+                                "drift_force_period_factor": forces.get("period_factor"),
+                                "drift_force_strength_period_sec": forces.get("strength_period_sec"),
+                                "drift_force_long_period_tl_sec": sp.ASCE_TL,
+                                "drift_force_cs": forces.get("cs"),
+                                "drift_force_seismic_weight_kip": forces.get("seismic_weight_kip"),
+                                "drift_force_base_shear_kip": forces.get("base_shear_kip"),
+                                "drift_force_story_forces_kip": list(forces.get("story_forces_kip") or []),
+                                "drift_force_governing_bound": forces.get("governing_bound"),
+                                "drift_force_minimum_0_044_sds_ie_applied": forces.get("minimum_0_044_sds_ie_applied"),
+                                "drift_force_minimum_0_5_s1_applied": forces.get("minimum_0_5_s1_applied"),
+                                "stability_demand_shear": ("strength-level ELF story shear of the design period "
+                                                           "(12.8.1, 12.8.2), not the drift run's story shear"),
+                                "drift_force_declared_by": (drift_forces.get("declared_by") or "comparison")}
+                               if forces is not None else {}),
+                            # The story-strength stability basis declares itself (SMRF_Demands.STABILITY_BASIS_KEYS).
+                            **({"stability_beta_basis": beta_basis,
+                                "stability_overstrength_factor": STABILITY_OVERSTRENGTH_FACTOR,
+                                "stability_beta_lower_bound": 1.25 / STABILITY_OVERSTRENGTH_FACTOR,
+                                "stability_strength_redundancy_factor": redundancy["strength"],
+                                "stability_phi_beam_flexure": STABILITY_PHI_BEAM_FLEXURE,
+                                "stability_phi_column_lower_bound": STABILITY_PHI_COLUMN_LOWER_BOUND,
+                                "stability_capacity_source": (stability or {}).get("source"),
+                                "stability_capacity_problem": (stability or {}).get("problem"),
+                                "stability_basis": ("ASCE 7-22 12.8.7: beta = rho x ELF story shear over the design "
+                                                    "shear capacity of the story in the final design (story mechanism "
+                                                    "with phi = 0.90 on the beam strengths at the joints and 0.65 on a "
+                                                    "column's own strength, ACI 318-19 Table 21.2.2), not less than "
+                                                    "1.25 / Omega0; 1.0 where no story strength exists; theta_max not "
+                                                    "less than 0.10")}
+                               if computed_beta else {}),
                             "model": "elastic cracked stiffness; PDelta columns; centerline joints"},
             **summarize_checks(checks)}
 
@@ -3270,6 +3348,10 @@ def design_request_identity(cfg=None):
     inputs = {key: getattr(sp, key) for key in keys}
     inputs["ASCE_CU"] = sp.asce_cu()                   # Table 12.8-1 at this site's SD1 (fixed 1.4 before 2026-10-24)
     inputs["PERIOD_MODEL"] = PERIOD_MODEL
+    # The concrete grade policy of the run when it is not the default (2026-11-14): another policy is another request.
+    from Design import Concrete_Grades as _grades
+    if _grades.active_policy_id() != _grades.DEFAULT_POLICY_ID:
+        inputs["CONCRETE_GRADE_POLICY"] = _grades.active_policy_id()
     policy = asdict(cfg)
     # The nonlinear-model profile the design is made for (Model/Analysis_Profile): part of the
     # policy so the methodology hash and the cache check both refuse a design made under another

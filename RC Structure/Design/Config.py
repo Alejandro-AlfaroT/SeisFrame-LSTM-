@@ -152,6 +152,10 @@ class RebarConfig:
     rho_col_max: float = 0.06
     rho_col_practical_max: float = 0.04
     rho_beam_practical_max: float = 0.0175
+    # The margin above the 9.6.1.2 minimum beam face steel ratio (owner decision 2026-11-11). It mirrors
+    # Structure_Parameters.BEAM_MIN_RHO_MARGIN, the one value the selection and the checks read, so that the margin a
+    # design was made with is part of its request identity.
+    rho_beam_min_margin: float = field(default_factory=lambda: sp.BEAM_MIN_RHO_MARGIN)
 
     cover_in: float = field(default_factory=lambda: sp.COVER)
     beam_clear_cover_in: float = field(default_factory=lambda: sp.BEAM_CLEAR_COVER_IN)
@@ -377,6 +381,9 @@ class DemandPolicy:
     # 2026-10-01), which also fixes Ie and the drift criterion (sp.seismic_design_basis). A policy that
     # names another category is refused by the design driver, not silently designed with a stale Ie.
     # The category does not select the occupancy, the gravity loading or the hazard declared below.
+    # Since the owner decision of 2026-11-12 the generated population runs under Risk Category II: the design
+    # search runner sets it per run (--risk-category, Structure_Parameters.apply_risk_category) before this
+    # configuration is read; the module default is unchanged.
     risk_category: str = field(default_factory=lambda: sp.ASCE_RISK_CATEGORY)
     site_class: str = field(default_factory=lambda: sp.ASCE_SITE_CLASS)
     occupancy: str = "office"
@@ -388,6 +395,31 @@ class DemandPolicy:
     rain_ponding_excluded: bool = True
     accidental_torsion_ratio: float = 0.05
     live_load_patterning: bool = True
+    # The redundancy basis (2026-11-10; Design.SMRF_Demands.REDUNDANCY_BASES): "rho_1_3_every_sdc_v1" carries
+    # rho = 1.3 in every strength combination and divides the drift limit by it in every SDC, without assessing
+    # ASCE 7-22 12.3.4.2; "asce7_22_12_3_4_demonstrated_v1" uses rho = 1.0 by 12.3.4.1 (SDC B, C) or 12.3.4.2
+    # condition 2 (SDC D-F), which each design must then demonstrate in its demands.redundancy row.
+    redundancy_basis: str = "rho_1_3_every_sdc_v1"
+    # The stability basis (2026-11-12; Design.SMRF_Demands.STABILITY_BETA_BASES): "beta_1_0_v1" takes beta of
+    # ASCE 7-22 12.8.7 as 1.0, so theta_max is its 0.10 lower bound; "asce7_22_12_8_7_story_strength_v1" forms beta
+    # for every story and direction as the story shear demand over the design shear capacity of the story in the
+    # final design (its story mechanism with strength reduction factors), not less than 1.25 / Omega0, and keeps
+    # 1.0 where no story strength exists.
+    stability_beta_basis: str = "beta_1_0_v1"
+    # The drift force basis (2026-11-13; Design.SMRF_Demands.DRIFT_FORCE_POLICY_BASES): "strength_level_elf_v1"
+    # applies the strength-level ELF forces to the drift runs; "asce7_22_12_8_6_design_model_period_v1" derives the
+    # drift forces from the computed period of the lateral design model the drift is computed on, without the Cu Ta
+    # limit (ASCE 7-22 12.8.6.2) and without the 0.044 SDS Ie lower bound (12.8.6.1, exception), the 0.5 S1 lower
+    # bound kept. drift_period_factor multiplies that computed period (1.0, or 0.85 as the commentary of 12.8.6.2
+    # advises); the period is never taken below the strength design period. It is 1.0 under the first basis.
+    drift_force_basis: str = "strength_level_elf_v1"
+    drift_period_factor: float = 1.0
+    # The lateral design basis of a two-system design (2026-11-14; Design.SMRF_Demands.LATERAL_DESIGN_BASES):
+    # "released_gravity_beams_v1" releases the interior beams in bending and keeps the interior columns continuous (the
+    # earlier basis: those columns take part of the lateral load of the design analyses); "perimeter_leaning_gravity_v1"
+    # releases the interior columns as well (leaning columns with their gravity load and P-delta), so the designated
+    # perimeter frames are proportioned for the whole lateral load (Design.Perimeter_Systems).
+    lateral_design_basis: str = "released_gravity_beams_v1"
     declared_by: str = ""
     declaration_date: str = ""
     declaration_basis: str = ""
@@ -605,6 +637,12 @@ class CapacityPolicy:
     # between the column above and the column below by the analysis, not equally
     # (``beam_delivery_analysis_split_v4``; ``beam_joint_delivery_limited_v2`` is the equal split it replaces).
     uniform_column_shear_method: Optional[str] = "beam_delivery_analysis_split_v4"
+    # The strength coefficient of a joint direction outside the seismic force-resisting system (owner decision
+    # 2026-11-14; Design.SMRF_Capacity_Design.GRAVITY_JOINT_STRENGTH_BASES). ``table_18_8_4_3_row_v1`` is the rule of
+    # every design saved before that date: the special moment frame row of the same joint, at or below the Chapter 15
+    # value (a record without the key is read as it, never relabelled). ``chapter_15_table_v1`` takes the Chapter 15
+    # table's own coefficient for the same joint.
+    gravity_joint_strength_basis: str = "table_18_8_4_3_row_v1"
 
 
 # ---------------------------------------------------------------------------

@@ -37,12 +37,15 @@ from Run_Naming import analysis_run_name  # noqa: E402
 
 SEED = 20260731
 
-# Two- and three-story frames are excluded. They need roughly four times the
-# spectral demand of an eight-story frame to reach the same drift, which made
-# a single intensity rule unreliable across the set, and they are the shortest
-# periods where the equal-displacement assumption behind that rule is weakest.
-# The upper bound moves to nine stories to keep the geometry pool large enough
-# and because taller frames are the more inelastic ones.
+# Two-story frames are excluded. Two- and three-story frames were left out of the first iteration
+# because they need roughly four times the spectral demand of an eight-story frame to reach the same
+# drift, which made a single intensity rule unreliable across the set, and they are the shortest
+# periods where the equal-displacement assumption behind that rule is weakest. Three-story frames
+# are members again from 2026-11-13 (user decision): with 12 to 18 ft stories they are 36 to 54 ft
+# tall and overlap the four-story buildings from 48 ft. The intensity rule has not been fitted on
+# them; that belongs to the response-history stage, not to design generation.
+# The upper bound is nine stories to keep the geometry pool large enough and because taller frames
+# are the more inelastic ones.
 # Bay width varies independently in X and Y. Forcing one width on both axes
 # made every frame square in plan, so span-driven demand could never differ
 # between the two directions and the biaxial ground motion had nothing
@@ -51,19 +54,23 @@ SEED = 20260731
 # direction, independently, and one story height per building of 12 to 18 ft, both in 0.5-ft steps
 # (25 bay-width levels, 13 story-height levels). The earlier 10-15 ft bays and 12-16 ft stories were
 # narrower than practice (NIST GCR 16-917-40 reports 20 to 30 ft as the typical economical beam span;
-# the 18-ft lower bound is the user's research choice, not the guide's). Bay counts are now 3..7
-# (user decision 2026-10-18); floor counts remain 4..9. Both stay integers. Lengths use half-foot ticks,
+# the 18-ft lower bound is the user's research choice, not the guide's). Bay counts are 3..6 (user
+# decision 2026-11-10; 3..7 from 2026-10-18 until then: the fourth level of the slab evidence mesh of a
+# 6x7 or 7x7 plan exceeds the 130,000-shell budget of the evidence profile, a 6x6 plan has 129,600);
+# floor counts are 3..9 (user decision 2026-11-13; 4..9 until then). Both stay integers. Lengths use
+# half-foot ticks,
 # so every value is an exact binary fraction and its inch value (6 x ticks) is exact. The basis name
 # travels with every plan built from these ranges so a plan of an earlier population is never mistaken
 # for this one.
-POPULATION_BASIS = "v2_bays3_7_18_30ft_stories_12_18ft_half_foot_steps_aspect_le_2p25_sdc_c_d_20261018"
+POPULATION_BASIS = "v2_bays3_6_floors3_9_18_30ft_stories_12_18ft_half_foot_steps_aspect_le_2p25_sdc_c_d_20261113"
 GEOMETRY_INCREMENT_FT = 0.5
 RANGES = {
-    # Bays 3-7 each way for future plans (user decision 2026-10-18). Existing saved plans and frozen
-    # smoke-run sources retain their original population; the three-bay minimum dates to 2026-10-14.
-    "num_bay_x": tuple(range(3, 8)),
-    "num_bay_y": tuple(range(3, 8)),
-    "num_floor": tuple(range(4, 10)),
+    # Bays 3-6 each way for future plans (user decision 2026-11-10; 3-7 from 2026-10-18 until then).
+    # Existing saved plans and frozen run sources retain their original population; the three-bay
+    # minimum dates to 2026-10-14.
+    "num_bay_x": tuple(range(3, 7)),
+    "num_bay_y": tuple(range(3, 7)),
+    "num_floor": tuple(range(3, 10)),                              # 3-9 stories (user decision 2026-11-13).
     "story_height_ft": tuple(tick / 2 for tick in range(24, 37)),  # 12–18 ft inclusive, 0.5 ft steps: 13 levels.
     "bay_x_width_ft": tuple(tick / 2 for tick in range(36, 61)),   # 18–30 ft inclusive, 0.5 ft steps: 25 levels.
     "bay_y_width_ft": tuple(tick / 2 for tick in range(36, 61)),

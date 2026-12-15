@@ -53,6 +53,7 @@ import math
 import sys
 from pathlib import Path
 
+import numpy as np
 import openseespy.opensees as ops
 
 import Structure_Parameters as sp
@@ -82,6 +83,23 @@ _ITER_PRIMARY = 25
 _TOL_FALLBACK = 1.0e-4
 _ITER_FALLBACK = 50
 _DT_SUBDIVIDE  = 10      # subdivide dt by this factor in last-resort recovery
+
+# The linear system of the transient analysis (2026-11-16). "band_general" is the banded solver every earlier
+# history was run with; "umfpack" is the sparse LU solver of OpenSees. The DOF numbering (RCM) is the same.
+LINEAR_SYSTEMS = {"band_general": ("BandGeneral",), "umfpack": ("UmfPack",)}
+DEFAULT_LINEAR_SYSTEM = "band_general"
+
+
+def linear_system_record(name):
+    """What a run description says about the linear system: nothing for the default (the description stays as it
+    was), the OpenSees system and the numberer otherwise."""
+    if name == DEFAULT_LINEAR_SYSTEM:
+        return {}
+    return {"linear_system": {"key": str(name), "system": list(LINEAR_SYSTEMS[name]), "numberer": "RCM"}}
+
+# How run_ntha holds the per-step histories while it runs (2026-11-16): "lists" keeps Python lists (the earlier
+# way, about 32 bytes a value); "arrays" fills preallocated float64 arrays (8 bytes a value). Same values.
+HISTORY_STORAGES = ("lists", "arrays")
 
 
 # ================================================================
@@ -572,12 +590,33 @@ def run_ntha(
     dt_factor: float = 1.0,
     log_path=None,
     hinge_history_stride: int | None = None,
+    rayleigh_coefficients=None,
+    damping_record=None,
+    free_vibration_tail_sec: float = 0.0,
+    step_observer=None,
+    linear_system=DEFAULT_LINEAR_SYSTEM,
+    history_storage="lists",
 ):
     """
     Run NLTHA on the current OpenSees model (gravity already applied).
 
+    ``rayleigh_coefficients`` (a0, a1) established by a declared damping policy (Analysis.Damping_Policy, 2026-11-14)
+    replace the fit to ``damping_ratio`` at two modes; ``damping_record`` is that policy's record, returned as
+    ``damping_policy``. ``step_observer`` (Analysis.Force_Envelope) gets the member local forces of the gravity state
+    (``start``) and of every scheduled step (``step``); its ``result()`` is returned as ``force_envelope``.
+    ``free_vibration_tail_sec`` runs that long after the excitation with zero ground acceleration (the Path series
+    give zero past their last value), for settled end-of-record offsets.
+
     ``hinge_history_stride`` overrides Structure_Parameters.NTHA_HINGE_HISTORY_STRIDE for the
     hinge moment-rotation history (1 stores every scheduled step).
+
+    ``linear_system`` (2026-11-16): a key of LINEAR_SYSTEMS; "band_general" (default) is the earlier analysis.
+
+    ``history_storage`` (2026-11-16): "lists" (default) returns the stored histories as Python lists, as before.
+    "arrays" fills preallocated float64 arrays and returns views of their filled rows: the hinge rotation and
+    moment histories (rows, 2H) and the element and joint force histories (rows, n). It also returns
+    ``hinge_rotation_with_gravity`` and ``hinge_moment_with_gravity``: the same buffers with the gravity state as
+    row 0, which the sample exporter uses without a copy. The values are those of the lists, bit for bit.
 
     Parameters
     ----------
@@ -603,6 +642,10 @@ def run_ntha(
     -------
     dict  (see module docstring)
     """
+    if history_storage not in HISTORY_STORAGES:
+        raise ValueError(f"history_storage must be one of {HISTORY_STORAGES}, got {history_storage!r}")
+    if linear_system not in LINEAR_SYSTEMS:
+        raise ValueError(f"linear_system must be one of {sorted(LINEAR_SYSTEMS)}, got {linear_system!r}")
     log_fh = _open_log(log_path)
 
     try:
@@ -612,6 +655,12 @@ def run_ntha(
             rayleigh_mode_i, rayleigh_mode_j,
             dt_factor, log_fh,
             hinge_history_stride=hinge_history_stride,
+            rayleigh_coefficients=rayleigh_coefficients,
+            damping_record=damping_record,
+            free_vibration_tail_sec=free_vibration_tail_sec,
+            step_observer=step_observer,
+            linear_system=linear_system,
+            history_storage=history_storage,
         )
     finally:
         if log_fh is not None:
@@ -624,11 +673,20 @@ def _run_ntha_impl(
     rayleigh_mode_i, rayleigh_mode_j,
     dt_factor, log_fh,
     hinge_history_stride=None,
+    rayleigh_coefficients=None,
+    damping_record=None,
+    free_vibration_tail_sec=0.0,
+    step_observer=None,
+    linear_system=DEFAULT_LINEAR_SYSTEM,
+    history_storage="lists",
 ):
     # ------------------------------------------------------------------
     # 1. Rayleigh damping
     # ------------------------------------------------------------------
-    if modal_results is not None:
+    if rayleigh_coefficients is not None:
+        # Coefficients of a declared damping policy (Analysis.Damping_Policy, 2026-11-14).
+        a0, a1 = (float(value) for value in rayleigh_coefficients)
+    elif modal_results is not None:
         a0, a1 = _compute_rayleigh(
             modal_results, damping_ratio,
             rayleigh_mode_i, rayleigh_mode_j,
@@ -642,7 +700,10 @@ def _run_ntha_impl(
         a1 = 2.0 * damping_ratio / (omega1 + omega2)
 
     ops.rayleigh(a0, 0.0, a1, 0.0)   # mass + initial-stiffness proportional
-    _log(log_fh, f"Rayleigh: a0={a0:.6e}, a1={a1:.6e}, zeta={damping_ratio:.3f}")
+    if damping_record is not None:
+        _log(log_fh, f"Rayleigh: a0={a0:.6e}, a1={a1:.6e}, policy={damping_record.get('policy_id')}")
+    else:
+        _log(log_fh, f"Rayleigh: a0={a0:.6e}, a1={a1:.6e}, zeta={damping_ratio:.3f}")
 
     # ------------------------------------------------------------------
     # 2. Ground motion time series and patterns
@@ -659,7 +720,7 @@ def _run_ntha_impl(
     # ------------------------------------------------------------------
     apply_analysis_constraints()
     ops.numberer("RCM")
-    ops.system("BandGeneral")
+    ops.system(*LINEAR_SYSTEMS[linear_system])
     ops.integrator("Newmark", 0.5, 0.25)
     ops.analysis("Transient")
     _set_primary_algorithm()
@@ -676,6 +737,11 @@ def _run_ntha_impl(
     # 5. Analysis loop
     # ------------------------------------------------------------------
     dt, n_steps = _analysis_step_schedule(record_x, record_y, dt_factor)
+    excitation_steps, tail_steps = n_steps, 0
+    if free_vibration_tail_sec:
+        # The free-vibration tail (2026-11-14): zero ground acceleration past the records' ends.
+        tail_steps = int(math.ceil(float(free_vibration_tail_sec) / dt - 1.0e-12))
+        n_steps += tail_steps
 
     time_history   = []
     roof_disp_x    = []
@@ -732,6 +798,21 @@ def _run_ntha_impl(
         rotation_0, moment_0, missing_0 = _hinge_history_rows(hinge_tag_order, _query_hinge_states(hinge_tag_order))
         hinge_gravity_state = {"time": float(ops.getTime()), "rotation": rotation_0, "moment": moment_0,
                                "missing_values": missing_0}
+    # Preallocated histories (history_storage "arrays", 2026-11-16). Row 0 of the hinge buffers is the gravity
+    # state and row r + 1 the r-th stored row; the force buffers hold one row per element-stride step.
+    use_arrays = history_storage == "arrays"
+    hinge_rows = element_rows = 0
+    if use_arrays:
+        hinge_capacity = -(-n_steps // hinge_stride) if hinge_ele_tags else 0
+        element_capacity = -(-n_steps // element_stride)
+        hinge_rotation_buffer = np.empty((hinge_capacity + 1, 2 * len(hinge_tag_order)))
+        hinge_moment_buffer = np.empty((hinge_capacity + 1, 2 * len(hinge_tag_order)))
+        if hinge_ele_tags:
+            hinge_rotation_buffer[0], hinge_moment_buffer[0] = rotation_0, moment_0
+        element_force_buffer = np.empty((element_capacity, 12 * len(element_tag_order)))
+        joint_force_buffer = np.empty((element_capacity, 6 * len(joint_node_order)))
+    if step_observer is not None:
+        step_observer.start(_query_element_forces(phys_ele_tags), float(ops.getTime()))
     commit_count = 0                      # states committed by the transient analysis so far
 
     convergence_log = []
@@ -797,21 +878,25 @@ def _run_ntha_impl(
         # Element force envelopes
         element_forces = _query_element_forces(phys_ele_tags)
         _update_envelope(element_envelope, element_forces)
+        if step_observer is not None:
+            step_observer.step(step, t, strategy, element_forces)
 
         if step % element_stride == 0:
             element_history_steps.append(step)
-            element_force_history.append(
-                [
-                    value
-                    for tag in element_tag_order
-                    for value in (element_forces.get(tag) or [0.0] * 12)[:12]
-                ]
+            element_row = [
+                value
+                for tag in element_tag_order
+                for value in (element_forces.get(tag) or [0.0] * 12)[:12]
+            ]
+            joint_row = _assemble_joint_forces(
+                element_tag_order, element_node_map, joint_node_positions
             )
-            joint_force_history.append(
-                _assemble_joint_forces(
-                    element_tag_order, element_node_map, joint_node_positions
-                )
-            )
+            if use_arrays:
+                element_force_buffer[element_rows], joint_force_buffer[element_rows] = element_row, joint_row
+                element_rows += 1
+            else:
+                element_force_history.append(element_row)
+                joint_force_history.append(joint_row)
         if hinge_ele_tags:
             _update_envelope(hinge_envelope, _query_element_forces(hinge_ele_tags))
 
@@ -828,8 +913,12 @@ def _run_ntha_impl(
                 hinge_history_strategy.append(strategy)
                 hinge_history_commits.append(commit_count)
                 hinge_history_missing += missing
-                hinge_rotation_history.append(rotation_row)
-                hinge_moment_history.append(moment_row)
+                if use_arrays:
+                    hinge_rows += 1
+                    hinge_rotation_buffer[hinge_rows], hinge_moment_buffer[hinge_rows] = rotation_row, moment_row
+                else:
+                    hinge_rotation_history.append(rotation_row)
+                    hinge_moment_history.append(moment_row)
         if joint_ele_tags:
             _update_rotation_envelope(joint_rotation_envelope, _query_hinge_rotations(joint_ele_tags))
 
@@ -840,6 +929,12 @@ def _run_ntha_impl(
     # 6. Assemble and return results
     # ------------------------------------------------------------------
     ops.wipeAnalysis()
+    if use_arrays:
+        # Views of the filled rows (no copy); a run that stopped early leaves its unused rows out.
+        hinge_rotation_history = hinge_rotation_buffer[1:hinge_rows + 1]
+        hinge_moment_history = hinge_moment_buffer[1:hinge_rows + 1]
+        element_force_history = element_force_buffer[:element_rows]
+        joint_force_history = joint_force_buffer[:element_rows]
 
     status = _make_status(
         npts_requested  = n_steps,
@@ -896,6 +991,8 @@ def _run_ntha_impl(
         "hinge_history_missing_values": hinge_history_missing,
         "hinge_gravity_state":     hinge_gravity_state,
         "hinge_history_substeps_per_subdivided_step": _DT_SUBDIVIDE,
+        **({"hinge_rotation_with_gravity": hinge_rotation_buffer[:hinge_rows + 1],
+            "hinge_moment_with_gravity": hinge_moment_buffer[:hinge_rows + 1]} if use_arrays and hinge_ele_tags else {}),
         "domain_time_at_failure":  domain_time_at_failure,
         "element_force_history":   element_force_history,
         "element_force_steps":     element_history_steps,
@@ -917,6 +1014,10 @@ def _run_ntha_impl(
         "damping_ratio":      damping_ratio,
         "rayleigh_a0":        a0,
         "rayleigh_a1":        a1,
+        **({"damping_policy": damping_record} if damping_record is not None else {}),
+        **({"force_envelope": step_observer.result()} if step_observer is not None else {}),
+        **({"excitation_steps": excitation_steps, "free_vibration_tail_steps": tail_steps,
+            "free_vibration_tail_sec": tail_steps * dt} if tail_steps else {}),
     }
 
 

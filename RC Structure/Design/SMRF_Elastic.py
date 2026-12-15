@@ -10,7 +10,7 @@ import Structure_Parameters as sp
 from Model import Member_Groups as mg
 from Model import Member_Properties as mp
 from Model.Build_Model import create_nodes, fix_base_nodes, node_tag, create_rigid_diaphragms, assign_nodal_masses
-from Model.IMK_Hinges import gravity_beam_released, reset_hinge_registry
+from Model.IMK_Hinges import gravity_beam_released, gravity_column_leaning, reset_hinge_registry
 
 
 METHOD_VERSION = 'cracked_elastic_design_frame_v2_exact_rigid_floor_constraints'
@@ -75,9 +75,10 @@ def build_design_model():
         # T/L section of their line (ACI 318-19 R6.6.3.1.1, 6.3.2 flange).
         iy = sp.rect_iy(b, h) if column else sp.beam_flexural_inertia_in4(*beam_line_family(ni, kind))
         ops.element("elasticBeamColumn", tag, ni, nj, b * h, e,
-                    sp.concrete_shear_modulus_ksi(e), modifier * sp.approx_rect_j(b, h),
+                    sp.concrete_shear_modulus_ksi(e), modifier * released_torsion_factor(tag, kind) * sp.approx_rect_j(b, h),
                     modifier * iy, modifier * sp.rect_iz(b, h), transform, *beam_end_releases(tag, kind))
     create_rigid_diaphragms()
+    fix_leaning_joint_rotations()
     assign_nodal_masses()
 
 
@@ -91,18 +92,63 @@ def _create_resolved_member(tag, ni, nj, kind):
     transform = (sp.COL_TRANSF_TAG if kind == "column" else
                  sp.BEAM_X_TRANSF_TAG if kind == "beam_x" else sp.BEAM_Y_TRANSF_TAG)
     ops.element("elasticBeamColumn", tag, ni, nj, section["area"], section["e"], section["g"],
-                modifier * section["j"], modifier * section["iy"], modifier * section["iz"], transform,
+                modifier * released_torsion_factor(tag, kind) * section["j"], modifier * section["iy"],
+                modifier * section["iz"], transform,
                 *beam_end_releases(tag, kind))
 
 
 def beam_end_releases(tag, kind):
-    """The element arguments that pin both ends of a beam in bending about both axes, when the perimeter-SFRS
-    design model releases it (Model.IMK_Hinges.gravity_beam_released: an interior beam under
-    Structure_Parameters.LATERAL_DESIGN_MODEL = "perimeter_sfrs"); nothing otherwise. OpenSees release code 3
-    = both ends; the released end moments read exactly zero in the local force vector."""
-    if kind == "column" or not gravity_beam_released(tag, kind):
-        return ()
-    return ("-releasez", 3, "-releasey", 3)
+    """The element arguments that pin both ends of a member in bending about both axes when the design model releases
+    it: an interior (gravity) beam under "perimeter_sfrs" or "perimeter_leaning" (Model.IMK_Hinges.
+    gravity_beam_released) and a gravity column under "perimeter_leaning" (gravity_column_leaning); nothing otherwise.
+    OpenSees release code 3 = both ends; the released end moments read exactly zero in the local force vector. A
+    released column keeps its axial stiffness and its PDelta transformation: a leaning column, whose gravity load
+    pushes on the diaphragms as the story drifts."""
+    released = gravity_column_leaning(tag, kind) if kind == "column" else gravity_beam_released(tag, kind)
+    return ("-releasez", 3, "-releasey", 3) if released else ()
+
+
+def released_torsion_factor(tag, kind):
+    """The factor on a member's torsional constant: Structure_Parameters.LEANING_TORSION_RATIO for a member released
+    under "perimeter_leaning" (a released beam would otherwise restrain the rotation of the frame joint it frames into
+    by its torsion, and a leaning column would resist the floor's rotation), 1.0 otherwise."""
+    if getattr(sp, "LATERAL_DESIGN_MODEL", "all_frames") != "perimeter_leaning":
+        return 1.0
+    released = gravity_column_leaning(tag, kind) if kind == "column" else gravity_beam_released(tag, kind)
+    return float(sp.LEANING_TORSION_RATIO) if released else 1.0
+
+
+def leaning_joint_nodes():
+    """The floor nodes of the perimeter-leaning model whose every framing member is released (the joints of the
+    gravity system): no member transfers moment there. Empty under every other model."""
+    if getattr(sp, "LATERAL_DESIGN_MODEL", "all_frames") != "perimeter_leaning":
+        return []
+    nx, ny, layout = sp.NUM_BAY_X, sp.NUM_BAY_Y, mg.active_layout()
+
+    def gravity(kind, i, j):
+        return mg.member_system(kind, i, j, nx, ny, layout) == mg.SYSTEM_GRAVITY
+
+    nodes = []
+    for k in range(1, sp.NUM_FLOOR + 1):
+        for j in range(ny + 1):
+            for i in range(nx + 1):
+                framing = [("column", i, j)]
+                framing += [("beam_x", i - 1, j)] if i > 0 else []
+                framing += [("beam_x", i, j)] if i < nx else []
+                framing += [("beam_y", i, j - 1)] if j > 0 else []
+                framing += [("beam_y", i, j)] if j < ny else []
+                if all(gravity(*member) for member in framing):
+                    nodes.append(node_tag(k, i, j))
+    return nodes
+
+
+def fix_leaning_joint_rotations():
+    """Fix the rotations about x and y of every fully released joint (leaning_joint_nodes): only the negligible
+    torsion of the released members reaches them, so they are fixed rather than left nearly singular. Their
+    translations stay free (the diaphragm and the leaning columns carry them); a moment applied there by the gravity
+    loads goes to the fixity, as on a pinned gravity system."""
+    for node in leaning_joint_nodes():
+        ops.fix(node, 0, 0, 0, 1, 1, 0)
 
 
 def floor_xy_displacements(k):

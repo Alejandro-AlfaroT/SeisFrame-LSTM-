@@ -33,6 +33,13 @@ gravity column frames only gravity beams in every layout, and 7 ksi is 1.4 times
 
 Records written before this module carry no ``concrete_grade_policy``; they are read under the earlier rule, one
 grade per member type (``LEGACY_POLICY_ID``).
+
+A run may declare another policy of KNOWN_POLICIES (2026-11-14): Structure_Parameters.CONCRETE_GRADE_POLICY, set by
+``apply_policy``; unset, the policy in force is the default, role_concrete_grades_v1, described above. Everything
+below reads the policy in force. A saved record is read under the policy it names, and installing it makes that policy
+the one in force. role_concrete_grades_v2 (owner decisions of 2026-11-14): special-frame columns 6-10 ksi; one grade
+per floor for the slab and every beam, special-frame and gravity, on a 6, 7, 8 ksi ladder (a single pour, which
+settles the gravity-beam question for that policy); gravity columns 4-8 ksi from 4 ksi.
 """
 from __future__ import annotations
 
@@ -56,6 +63,13 @@ KNOWN_POLICIES = {
                                 "special_frame_beam_ladder_ksi": (5.0, 6.0, 8.0),
                                 "gravity_column_ladder_ksi": (5.0, 6.0, 7.0),
                                 "gravity_beam_ladder_ksi": (5.0, 6.0, 7.0)},
+    # Owner decisions of 2026-11-14: one grade per floor (slab, special-frame beams and gravity beams) on 6-8 ksi,
+    # gravity columns 4-8 ksi. The gravity beams' ladder is the floor's.
+    "role_concrete_grades_v2": {"separate_gravity_beams": False,
+                                "special_frame_column_ladder_ksi": (6.0, 7.0, 8.0, 9.0, 10.0),
+                                "special_frame_beam_ladder_ksi": (6.0, 7.0, 8.0),
+                                "gravity_column_ladder_ksi": (4.0, 5.0, 6.0, 7.0, 8.0),
+                                "gravity_beam_ladder_ksi": (6.0, 7.0, 8.0)},
 }
 
 
@@ -72,6 +86,32 @@ if len(_matching) != 1:
     raise RuntimeError("The concrete grade ladders or SEPARATE_GRAVITY_BEAMS match no entry of KNOWN_POLICIES: add a new "
                        "policy id for the new definition (saved records are read under the definition their id names).")
 POLICY_ID = _matching[0]
+# POLICY_ID is the default policy: the definition of Section_Design's ladders. A run may declare another known policy
+# (2026-11-14), which is then the policy in force.
+DEFAULT_POLICY_ID = POLICY_ID
+DECISIONS = {"role_concrete_grades_v1": DECISION_ID, "role_concrete_grades_v2": "owner decisions of 2026-11-14"}
+
+
+def active_policy_id():
+    """The grade policy in force: the run's declared one, the default when none is declared."""
+    value = getattr(sp, "CONCRETE_GRADE_POLICY", None) or DEFAULT_POLICY_ID
+    if value not in KNOWN_POLICIES:
+        raise mg.GroupedStateError(f"Concrete grade policy {value!r} is not one of {sorted(KNOWN_POLICIES)}.")
+    return value
+
+
+def definition(policy=None):
+    """The ladders of a known policy, the one in force by default."""
+    return KNOWN_POLICIES[active_policy_id() if policy is None else policy]
+
+
+def apply_policy(policy_id=None):
+    """Make ``policy_id`` the grade policy in force (None: the default). An unknown id is refused."""
+    value = DEFAULT_POLICY_ID if policy_id is None else policy_id
+    if value not in KNOWN_POLICIES:
+        raise ValueError(f"Concrete grade policy {value!r} is not one of {sorted(KNOWN_POLICIES)}.")
+    sp.CONCRETE_GRADE_POLICY = value
+    return value
 # Fields of a saved concrete_grades block that are explanation, not state: a wording change keeps a record readable.
 PROSE_KEYS = {"basis", "rule", "joint_concrete_basis", "slab_concrete_basis"}
 GRAVITY_BEAM_RULE = ("gravity beams share the special-frame beam grade: the slab is cast with the beams and each T/L "
@@ -80,6 +120,27 @@ GRAVITY_BEAM_RULE = ("gravity beams share the special-frame beam grade: the slab
 JOINT_CONCRETE_BASIS = ("joint shear and hook development use the column below the joint (joint_core_takes_the_column_below_v1); "
                         "column-strength concrete is declared placed in the floor at the column where the column's f'c "
                         "exceeds 1.4 times the floor's (ACI 318-19 15.5(a), user decision 2026-10-03)")
+# Why the gravity beams hold the grade they hold, by policy. Under role_concrete_grades_v2 the question is settled:
+# one concrete per floor.
+GRAVITY_BEAM_RULES = {"role_concrete_grades_v1": GRAVITY_BEAM_RULE,
+                      "role_concrete_grades_v2": ("one concrete per floor (owner decision 2026-11-14): the slab and every "
+                                                  "beam of a floor, special-frame and gravity, are one pour at one grade "
+                                                  "on the floor's ladder")}
+
+
+def gravity_beam_rule():
+    return GRAVITY_BEAM_RULES[active_policy_id()]
+
+
+def limitation_notes():
+    """Sentences a record's limitations gain under a policy other than the default (none under the default)."""
+    if active_policy_id() == DEFAULT_POLICY_ID:
+        return []
+    ladders = definition()
+    return [f"Concrete grade policy {active_policy_id()} ({DECISIONS[active_policy_id()]}) is in force, and the ladders "
+            f"named above are not: special-frame columns {list(ladders['special_frame_column_ladder_ksi'])} ksi, one "
+            f"grade per floor for the slab and every beam on {list(ladders['special_frame_beam_ladder_ksi'])} ksi, "
+            f"gravity columns {list(ladders['gravity_column_ladder_ksi'])} ksi from the lowest."]
 
 
 def _family(member_type, systems, ladder, start, basis):
@@ -90,25 +151,28 @@ def _family(member_type, systems, ladder, start, basis):
 def families(policy_id):
     """{family: {member_type, systems, ladder, start_ksi, basis}} of a grouping policy. ``start_ksi`` None means the
     family starts from the seed's grade; a value means every new search starts that family there."""
+    ladders, decision = definition(), DECISIONS[active_policy_id()]              # the policy in force (2026-11-14)
+    columns, beams = ladders["special_frame_column_ladder_ksi"], ladders["special_frame_beam_ladder_ksi"]
+    gravity_columns, gravity_beams = ladders["gravity_column_ladder_ksi"], ladders["gravity_beam_ladder_ksi"]
     if not mg.is_system_policy(policy_id):
-        return {"column": _family("column", (mg.SYSTEM_SFRS,), COLUMN_CONCRETE_STRENGTHS_KSI, None,
+        return {"column": _family("column", (mg.SYSTEM_SFRS,), columns, None,
                                   "band policy: every column is part of the SFRS"),
-                "beam": _family("beam", (mg.SYSTEM_SFRS,), BEAM_CONCRETE_STRENGTHS_KSI, None,
+                "beam": _family("beam", (mg.SYSTEM_SFRS,), beams, None,
                                 "band policy: every beam is part of the SFRS")}
-    result = {"sfrs_column": _family("column", (mg.SYSTEM_SFRS,), COLUMN_CONCRETE_STRENGTHS_KSI, None,
+    result = {"sfrs_column": _family("column", (mg.SYSTEM_SFRS,), columns, None,
                                      "special moment frame columns of the active layout"),
-              "gravity_column": _family("column", (mg.SYSTEM_GRAVITY,), GRAVITY_COLUMN_CONCRETE_STRENGTHS_KSI,
-                                        GRAVITY_COLUMN_CONCRETE_STRENGTHS_KSI[0],
-                                        "columns outside the SFRS of the active layout (" + DECISION_ID + ")")}
-    if SEPARATE_GRAVITY_BEAMS:
-        result["sfrs_beam"] = _family("beam", (mg.SYSTEM_SFRS,), BEAM_CONCRETE_STRENGTHS_KSI, None,
+              "gravity_column": _family("column", (mg.SYSTEM_GRAVITY,), gravity_columns,
+                                        gravity_columns[0],
+                                        "columns outside the SFRS of the active layout (" + decision + ")")}
+    if ladders["separate_gravity_beams"]:
+        result["sfrs_beam"] = _family("beam", (mg.SYSTEM_SFRS,), beams, None,
                                       "special moment frame beams of the active layout")
-        result["gravity_beam"] = _family("beam", (mg.SYSTEM_GRAVITY,), GRAVITY_BEAM_CONCRETE_STRENGTHS_KSI,
-                                         GRAVITY_BEAM_CONCRETE_STRENGTHS_KSI[0],
-                                         "beams outside the SFRS of the active layout (" + DECISION_ID + ")")
+        result["gravity_beam"] = _family("beam", (mg.SYSTEM_GRAVITY,), gravity_beams,
+                                         gravity_beams[0],
+                                         "beams outside the SFRS of the active layout (" + decision + ")")
     else:
-        result["beam"] = _family("beam", (mg.SYSTEM_SFRS, mg.SYSTEM_GRAVITY), BEAM_CONCRETE_STRENGTHS_KSI, None,
-                                 GRAVITY_BEAM_RULE)
+        result["beam"] = _family("beam", (mg.SYSTEM_SFRS, mg.SYSTEM_GRAVITY), beams, None,
+                                 gravity_beam_rule())
     return result
 
 
@@ -172,11 +236,13 @@ def seeded(state):
     return state
 
 
-def problems(state, policy=POLICY_ID):
+def problems(state, policy=None):
     """Why a grouped design's grades break a grade policy (empty when they hold).
 
     ``POLICY_ID``: one grade per family over the full height, and a family with a declared start (the gravity ladder)
-    on its own ladder. ``LEGACY_POLICY_ID``: one column grade and one beam grade for the whole frame."""
+    on its own ladder. ``LEGACY_POLICY_ID``: one column grade and one beam grade for the whole frame. ``policy`` None
+    is the policy in force (2026-11-14); another known policy is read only while it is the one in force."""
+    policy = active_policy_id() if policy is None else policy
     issues = []
     if policy == LEGACY_POLICY_ID:
         for kind in ("column", "beam"):
@@ -185,8 +251,8 @@ def problems(state, policy=POLICY_ID):
                 issues.append(f"{kind} groups use different concrete grades {sorted(values)}; a record without a concrete "
                               f"grade policy keeps one {kind} grade for the whole frame")
         return issues
-    if policy != POLICY_ID:
-        return [f"unknown concrete grade policy {policy!r} (known: {POLICY_ID}, {LEGACY_POLICY_ID})"]
+    if policy != active_policy_id():
+        return [f"unknown concrete grade policy {policy!r} (known: {active_policy_id()}, {LEGACY_POLICY_ID})"]
     for family, spec in families(state.policy_id).items():
         values = sorted({state.designs[gid].fc_ksi for gid in groups_of(state, family)})
         if len(values) > 1:
@@ -198,7 +264,7 @@ def problems(state, policy=POLICY_ID):
     return issues
 
 
-def require(state, policy=POLICY_ID):
+def require(state, policy=None):
     issues = problems(state, policy)
     if issues:
         raise mg.GroupedStateError("Concrete grades are not admissible: " + "; ".join(issues) + ".")
@@ -212,10 +278,11 @@ def _gravity_beams(state, families_):
         return {"groups": 0, "fc_ksi": None, "within_gravity_ladder": None,
                 "rule": "no gravity beams" if mg.is_system_policy(state.policy_id) else "band policy: no gravity system"}
     values = sorted({state.designs[gid].fc_ksi for gid in gids})
-    within = all(any(abs(v - fc) <= 1e-9 for fc in GRAVITY_BEAM_CONCRETE_STRENGTHS_KSI) for v in values)
+    ladder = definition()["gravity_beam_ladder_ksi"]
+    within = all(any(abs(v - fc) <= 1e-9 for fc in ladder) for v in values)
     return {"groups": len(gids), "fc_ksi": values[0] if len(values) == 1 else values,
-            "within_gravity_ladder": within, "gravity_ladder": list(GRAVITY_BEAM_CONCRETE_STRENGTHS_KSI),
-            "rule": "own family on the gravity ladder" if "gravity_beam" in families_ else GRAVITY_BEAM_RULE}
+            "within_gravity_ladder": within, "gravity_ladder": list(ladder),
+            "rule": "own family on the gravity ladder" if "gravity_beam" in families_ else gravity_beam_rule()}
 
 
 def describe(state):
@@ -228,7 +295,7 @@ def describe(state):
         rows[family] = {"member_type": spec["member_type"], "systems": list(spec["systems"]), "groups": len(gids),
                         "fc_ksi": fc, "ladder": list(spec["ladder"]), "start_ksi": spec["start_ksi"],
                         "at_top_rung": None if fc is None else fc >= spec["ladder"][-1] - 1e-9, "basis": spec["basis"]}
-    return {"policy": POLICY_ID, "grouping_policy": state.policy_id, "families": rows,
+    return {"policy": active_policy_id(), "grouping_policy": state.policy_id, "families": rows,
             "gravity_beams": _gravity_beams(state, known), "joint_concrete_basis": JOINT_CONCRETE_BASIS,
             "slab_concrete_basis": "the slab is cast with the beams: its grade is the shared beam grade of the floor"}
 
@@ -247,13 +314,14 @@ def family_grades(policy_id, sections):
 
 def identity_block():
     """The declared grade policy, for the request identity: a record made under another policy is another request."""
-    return {"policy": POLICY_ID, "decision": DECISION_ID,
-            "special_frame_column_ladder_ksi": list(COLUMN_CONCRETE_STRENGTHS_KSI),
-            "special_frame_beam_ladder_ksi": list(BEAM_CONCRETE_STRENGTHS_KSI),
-            "gravity_column_ladder_ksi": list(GRAVITY_COLUMN_CONCRETE_STRENGTHS_KSI),
-            "gravity_beam_ladder_ksi": list(GRAVITY_BEAM_CONCRETE_STRENGTHS_KSI),
-            "separate_gravity_beams": SEPARATE_GRAVITY_BEAMS,
-            "gravity_beam_rule": None if SEPARATE_GRAVITY_BEAMS else GRAVITY_BEAM_RULE,
+    ladders = definition()
+    return {"policy": active_policy_id(), "decision": DECISIONS[active_policy_id()],
+            "special_frame_column_ladder_ksi": list(ladders["special_frame_column_ladder_ksi"]),
+            "special_frame_beam_ladder_ksi": list(ladders["special_frame_beam_ladder_ksi"]),
+            "gravity_column_ladder_ksi": list(ladders["gravity_column_ladder_ksi"]),
+            "gravity_beam_ladder_ksi": list(ladders["gravity_beam_ladder_ksi"]),
+            "separate_gravity_beams": ladders["separate_gravity_beams"],
+            "gravity_beam_rule": None if ladders["separate_gravity_beams"] else gravity_beam_rule(),
             "one_grade_per_family_over_the_full_height": True}
 
 
@@ -275,7 +343,7 @@ def readable_policy_problem(record):
     """Why this code cannot read a saved record's grades under the policy it names, or None (the current policy and
     the legacy rule are readable)."""
     policy = policy_of_record(record)
-    if policy in (POLICY_ID, LEGACY_POLICY_ID):
+    if policy in KNOWN_POLICIES or policy == LEGACY_POLICY_ID:
         return None
-    return (f"the record was written under concrete grade policy {policy!r}; this code reads {POLICY_ID!r} and records "
-            f"without a policy ({LEGACY_POLICY_ID}); design the case again under the current policy")
+    return (f"the record was written under concrete grade policy {policy!r}; this code reads {sorted(KNOWN_POLICIES)} and "
+            f"records without a policy ({LEGACY_POLICY_ID}); design the case again under a known policy")

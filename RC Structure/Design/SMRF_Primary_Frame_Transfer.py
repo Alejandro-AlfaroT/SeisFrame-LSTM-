@@ -39,6 +39,8 @@ def installed_primary_definition(physical_definition,gravity_case):
     if state is None or state.identity()!=physical_definition['state_identity']:
         raise ValueError('Primary and physical gravity definitions must describe the same installed candidate')
     beams=[];columns=[];model=systems.design_model_for()
+    if model==systems.LEANING_MODEL:
+        raise ValueError('The primary frame transfer keeps continuous columns; it does not implement the perimeter-leaning model')
     previous=sp.LATERAL_DESIGN_MODEL
     try:
         sp.LATERAL_DESIGN_MODEL=model

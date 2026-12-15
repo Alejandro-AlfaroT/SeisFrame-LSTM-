@@ -165,7 +165,7 @@ def _imk_hinge_member_rows(element_rows, untracked=None):
     untracked = [] if untracked is None else untracked
     if sp.ELEMENT_FORMULATION != "imk":
         return rows
-    frozen = spring_mapping.is_frozen()
+    frozen = spring_mapping.uses_half_member()
 
     for element in element_rows:
         element_type = element["element_type"]

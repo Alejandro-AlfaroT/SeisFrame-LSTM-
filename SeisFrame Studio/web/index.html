@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SeisFrame</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%230B2545'/%3E%3Cpolyline points='26.9,6.4 26.9,6.5 26.8,6.7 26.7,7.1 26.5,7.6 26.3,8.3 26.0,9.1 25.7,10.0 25.4,11.1 25.0,12.3 24.5,13.6 24.1,15.0 23.6,16.6 23.0,18.1 22.4,19.4 21.9,20.6 21.2,21.5 20.6,22.2 19.9,22.7 19.2,23.0 18.5,23.3 17.8,23.5 17.1,23.7 16.4,23.8 15.6,24.0 14.9,24.1 14.2,24.2 13.5,24.3 12.8,24.4 12.1,24.5 11.4,24.6 10.8,24.7 10.1,24.8 9.5,24.9 9.0,25.0 8.4,25.1 7.9,25.2 7.5,25.2 7.0,25.3 6.6,25.4 6.3,25.4 6.0,25.5 5.7,25.5 5.5,25.5 5.3,25.6 5.2,25.6 5.1,25.6 5.1,25.6' stroke='%232EA3F2' fill='none' stroke-width='2.7' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpolyline points='5.1,25.6 5.1,25.5 5.2,25.3 5.3,24.9 5.5,24.4 5.7,23.7 6.0,22.9 6.3,22.0 6.6,20.9 7.0,19.7 7.5,18.4 7.9,17.0 8.4,15.4 9.0,13.9 9.5,12.6 10.2,11.4 10.8,10.5 11.4,9.8 12.1,9.3 12.8,9.0 13.5,8.7 14.2,8.5 14.9,8.3 15.6,8.2 16.4,8.0 17.1,7.9 17.8,7.8 18.5,7.7 19.2,7.6 19.9,7.5 20.6,7.4 21.2,7.3 21.9,7.2 22.5,7.1 23.0,7.0 23.6,6.9 24.1,6.8 24.5,6.8 25.0,6.7 25.4,6.6 25.7,6.6 26.0,6.5 26.3,6.5 26.5,6.5 26.7,6.4 26.8,6.4 26.9,6.4 26.9,6.4' stroke='%23FF7A00' fill='none' stroke-width='2.7' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='26.9' cy='6.4' r='2.6' fill='%23FF7A00' stroke='%230B2545' stroke-width='1'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+<script src="vendor/three-0.128.0/three.min.js"></script>
+<script src="vendor/three-0.128.0/OrbitControls.js"></script>
+<script src="vendor/plotly-2.27.0/plotly.min.js"></script>
+</head>
+<body>
+<div class="app">
+  <nav class="menu">
+    <div class="brand">
+      <svg aria-hidden='true' xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><polyline points='16.0,16.0 16.1,15.6 16.2,15.3 16.4,14.9 16.5,14.5 16.6,14.2 16.7,13.8 16.9,13.4 17.0,13.1 17.1,12.7 17.3,12.4 17.4,12.1 17.5,11.7 17.6,11.4 17.8,11.1 17.9,10.8 18.0,10.6 18.1,10.3 18.2,10.1 18.3,9.9 18.4,9.6 18.6,9.5 18.6,9.3 18.7,9.1 18.8,9.0 18.9,8.8 19.0,8.7 19.1,8.6 19.1,8.5 19.2,8.4 19.2,8.3 19.3,8.3 19.3,8.2 19.3,8.2' stroke='#9CC3E8' fill='none' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'/><polyline points='19.3,8.2 19.4,8.1 19.4,8.1 19.4,8.2 19.3,8.4 19.2,8.7 19.1,9.0 18.9,9.5 18.7,10.1 18.5,10.8 18.2,11.6 18.0,12.4 17.6,13.3 17.3,14.3 16.9,15.4 16.6,16.5 16.2,17.7 15.8,18.8 15.4,19.9 15.0,20.9 14.6,21.8 14.1,22.6 13.7,23.3 13.4,23.8 13.0,24.3 12.6,24.7 12.3,25.0 12.0,25.3 11.7,25.5 11.5,25.6 11.3,25.7 11.1,25.8 11.0,25.9 10.9,25.9' stroke='#8FD0FF' fill='none' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'/><polyline points='10.9,25.9 10.9,25.9 10.9,25.9 11.0,25.7 11.1,25.3 11.3,24.8 11.5,24.2 11.7,23.4 12.0,22.5 12.4,21.5 12.8,20.3 13.2,19.1 13.6,17.7 14.1,16.2 14.6,14.7 15.2,13.2 15.7,11.7 16.3,10.5 16.9,9.4 17.4,8.5 18.0,7.7 18.6,7.2 19.1,6.8 19.7,6.4 20.2,6.2 20.6,6.0 21.1,5.8 21.5,5.7 21.8,5.6 22.1,5.5 22.4,5.4 22.6,5.4 22.7,5.3 22.8,5.3' stroke='#79C4FA' fill='none' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'/><polyline points='22.8,5.3 22.8,5.3 22.8,5.4 22.7,5.8 22.5,6.3 22.3,7.0 22.0,7.9 21.6,8.9 21.2,10.2 20.8,11.5 20.2,13.1 19.7,14.8 19.1,16.6 18.4,18.4 17.8,20.2 17.1,21.7 16.3,23.0 15.6,23.9 14.9,24.7 14.1,25.2 13.4,25.6 12.7,25.9 12.0,26.1 11.3,26.3 10.7,26.5 10.1,26.6 9.6,26.7 9.1,26.8 8.6,26.8 8.2,26.9 7.9,27.0 7.7,27.0 7.5,27.0 7.4,27.0' stroke='#5FB6F6' fill='none' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'/><polyline points='7.4,27.0 7.4,27.0 7.5,26.8 7.6,26.4 7.9,25.7 8.2,24.8 8.6,23.7 9.0,22.3 9.5,20.8 10.1,19.0 10.8,17.1 11.5,15.0 12.2,12.9 13.0,11.0 13.8,9.5 14.7,8.3 15.6,7.4 16.5,6.9 17.4,6.4 18.3,6.1 19.2,5.9 20.0,5.7 20.9,5.5 21.7,5.4 22.4,5.3 23.2,5.2 23.8,5.1 24.4,5.0 24.9,4.9 25.4,4.8 25.7,4.8 26.0,4.7 26.2,4.7 26.3,4.7' stroke='#46ABF4' fill='none' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'/><polyline points='26.3,4.7 26.3,4.7 26.2,5.0 26.0,5.5 25.7,6.4 25.4,7.5 24.9,8.9 24.4,10.5 23.7,12.4 23.0,14.5 22.2,16.8 21.4,19.1 20.5,21.2 19.5,22.8 18.6,23.9 17.5,24.7 16.5,25.3 15.5,25.6 14.4,25.9 13.3,26.1 12.3,26.3 11.2,26.5 10.3,26.6 9.3,26.8 8.4,26.9 7.6,27.0 6.8,27.2 6.1,27.3 5.5,27.3 5.0,27.4 4.6,27.5 4.3,27.5 4.1,27.6 4.0,27.6' stroke='#2EA3F2' fill='none' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'/><polyline points='4.0,27.6 4.0,27.5 4.1,27.2 4.3,26.5 4.7,25.5 5.1,24.2 5.6,22.6 6.3,20.6 7.0,18.4 7.8,16.0 8.7,13.5 9.7,11.2 10.8,9.4 11.9,8.2 13.0,7.4 14.2,6.8 15.4,6.5 16.6,6.2 17.9,6.0 19.1,5.8 20.3,5.6 21.5,5.4 22.6,5.2 23.7,5.1 24.7,4.9 25.6,4.8 26.5,4.6 27.3,4.5 28.0,4.4 28.6,4.3 29.0,4.3 29.4,4.2 29.6,4.2 29.8,4.2' stroke='#FF7A00' fill='none' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'/><circle cx='29.8' cy='4.2' r='2.5' fill='#FF7A00' stroke='#0B1D35' stroke-width='1'/></svg>
+      <div class="words"><span class="name"><b>Seis</b>Frame</span><small>Surrogate Model</small></div>
+    </div>
+    <div class="menu-item"><button>File</button><div class="dropdown">
+      <button data-act="new-grid">New building on a grid…</button>
+      <button data-act="new">New from accepted design…</button>
+      <button data-act="projects">Open project…</button>
+      <hr><button data-act="about-model">Model in use</button>
+    </div></div>
+    <div class="menu-item"><button>Define</button><div class="dropdown">
+      <button data-act="new-grid">New building on a grid… <span class="hint">bays, stories, site, sections</span></button>
+      <button data-act="new">Building from an accepted design…</button>
+    </div></div>
+    <div class="menu-item"><button>Assign</button><div class="dropdown">
+      <button data-act="assign">Sections and reinforcement… <span class="hint">by band and system</span></button>
+      <button data-act="groups">Section groups of the members (view)</button>
+    </div></div>
+    <div class="menu-item"><button>Ground motion</button><div class="dropdown">
+      <button data-act="motion">Choose record pair and scale…</button>
+    </div></div>
+    <div class="menu-item"><button>Analyze</button><div class="dropdown">
+      <button data-act="run">Run SeisFrame-LSTM <span class="hint">processor, a few seconds</span></button>
+      <button disabled>Run OpenSees for comparison <span class="hint">milestone 4</span></button>
+    </div></div>
+    <div class="menu-item"><button>Display</button><div class="dropdown">
+      <button data-act="color-peak">Hinges: peak plastic rotation so far</button>
+      <button data-act="color-now">Hinges: plastic rotation now</button>
+      <button data-act="color-moment">Hinges: |M| / My now</button>
+      <hr>
+      <button data-act="source-pred">Response: SeisFrame-LSTM</button>
+      <button data-act="source-ops">Response: OpenSees (recorded) <span class="hint">when on file</span></button>
+      <button data-act="source-side">Response: side by side (SeisFrame-LSTM and OpenSees)</button>
+      <hr>
+      <button data-act="tab-results">Story drift and roof displacement</button>
+      <button data-act="tab-hinge">Hinge response (click a hinge)</button>
+      <hr>
+      <button data-act="toggle-left">Left panel <span class="hint">[</span></button>
+      <button data-act="toggle-right">Right panel <span class="hint">]</span></button>
+      <hr>
+      <button data-act="theme">Dark interface</button>
+    </div></div>
+    <div class="menu-item"><button>Help</button><div class="dropdown">
+      <button data-act="about-results">What the surrogate gives and does not give</button>
+      <button data-act="about-model">Model in use</button>
+    </div></div>
+    <div class="spacer"></div>
+    <span class="model-badge" id="modelBadge">loading model…</span>
+  </nav>
+
+  <div class="tools">
+    <div class="group">
+      <button data-act="new-grid" title="New building on a grid"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="1.5" width="9" height="9"/><path d="M1.5 6h9M6 1.5v9M12.5 9.5v5M10 12h5"/></svg>New grid</button>
+      <button data-act="new" title="New project from an accepted design"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 14.5V2.5h10v12M3 6.5h10M3 10.5h10M8 2.5v12M1.5 14.5h13"/></svg>Accepted design</button>
+      <button data-act="assign" id="tAssign" disabled title="Edit sections and reinforcement by band and system"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4h12M2 8h12M2 12h12"/><circle class="knob" cx="5" cy="4" r="1.7"/><circle class="knob" cx="10.5" cy="8" r="1.7"/><circle class="knob" cx="7" cy="12" r="1.7"/></svg>Assign</button>
+      <button data-act="motion" id="tMotion" disabled title="Choose a ground motion"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M1 8h2l1.2-3.5L6 12l1.6-8L9.4 11l1.3-4.5L12 9.5l.8-1.5H15"/></svg>Motion</button>
+      <button data-act="run" id="tRun" class="primary" disabled title="Run SeisFrame-LSTM"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 2.8v10.4L13 8z" class="solid"/></svg>Run</button>
+    </div>
+    <div class="group">
+      <div class="seg"><button data-view="iso" class="on">3D</button><button data-view="xz">X–Z</button><button data-view="yz">Y–Z</button><button data-view="plan">Plan</button></div>
+    </div>
+    <div class="group">
+      <label title="What the 3D view draws: the SeisFrame-LSTM prediction, the recorded OpenSees response history of the same building and motion (only when one is on file), or both side by side with the same camera, exaggeration and colour scales">Response <select id="source" disabled>
+        <option value="pred">SeisFrame-LSTM</option>
+        <option value="ops">OpenSees (recorded)</option>
+        <option value="side">Side by side</option>
+      </select></label>
+      <label>Hinges <select id="colorBy">
+        <option value="peak">peak plastic rotation so far</option>
+        <option value="now">plastic rotation now</option>
+        <option value="moment">|M| / My now</option>
+      </select></label>
+      <label>Deformation × <select id="dScale"><option>1</option><option>5</option><option selected>10</option><option>20</option><option>50</option></select></label>
+    </div>
+    <div class="group last">
+      <button id="tGround" class="chip on" title="Draw the ground moving under the building (the whole motion, exaggerated by the same factor)">Ground moves</button>
+      <button id="tGravity" class="chip on" title="Show the interior gravity frames">Gravity frames</button>
+      <button id="tSlabs" class="chip on" title="Show the floor slabs">Slabs</button>
+    </div>
+    <div class="spacer"></div>
+    <button id="tTheme" data-act="theme" class="ghost" title="Switch between the light and the dark interface (remembered)"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 9.8A5.5 5.5 0 1 1 6.2 3 4.3 4.3 0 0 0 13 9.8z"/></svg>Dark</button>
+  </div>
+
+  <aside class="tree" id="tree"></aside>
+
+  <main class="view" id="view">
+    <div class="empty" id="empty">
+      <div class="big">No building open</div>
+      <div>Type a building on a grid, or open one of the model's accepted designs (training, validation or held-out test buildings).</div>
+      <div style="display:flex;gap:10px"><button data-act="new-grid">New building on a grid…</button><button data-act="new">New from accepted design…</button></div>
+    </div>
+    <div class="overlay tl" id="ovInfo" hidden></div>
+    <div class="overlay bl" id="ovLegend" hidden></div>
+    <canvas class="hud" id="hud" hidden></canvas>
+    <button class="edge left" id="edgeL" data-act="toggle-left" title="Hide the left panel ([)">‹</button>
+    <button class="edge right" id="edgeR" data-act="toggle-right" title="Hide the right panel (])">›</button>
+    <canvas class="live" id="live" hidden></canvas>
+  </main>
+
+  <aside class="side">
+    <div class="tabs"><button data-tab="props" class="on">Properties</button><button data-tab="results">Results</button><button data-tab="hinge">Hinge</button></div>
+    <section class="tab on" id="tab-props"></section>
+    <section class="tab" id="tab-results"></section>
+    <section class="tab" id="tab-hinge"></section>
+  </aside>
+
+  <div class="time">
+    <button id="play" disabled>▶</button>
+    <input type="range" id="slider" min="0" max="0" value="0" disabled>
+    <span class="clock" id="clock">t = 0.00 s</span>
+    <label>speed <select id="speed"><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1× (real time)</option><option value="2">2×</option><option value="4">4×</option></select></label>
+    <button id="record" title="Record the simulation from t = 0 to the end at the chosen speed (1920 x 1080); you then choose to save it as MP4 or discard it">● Record</button>
+  </div>
+  <div class="status"><span id="stModel"></span><span id="stJob"></span><span id="stMsg"></span></div>
+</div>
+
+<div class="modal-back" id="modal"><div class="modal">
+  <header><h2 id="modalTitle"></h2><button data-act="close">×</button></header>
+  <div class="content" id="modalBody"></div>
+  <footer id="modalFoot"></footer>
+</div></div>
+
+<script src="app.js"></script>
+</body>
+</html>

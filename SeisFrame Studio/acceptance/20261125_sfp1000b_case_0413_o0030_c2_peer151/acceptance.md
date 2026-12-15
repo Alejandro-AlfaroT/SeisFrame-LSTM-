@@ -1,0 +1,23 @@
+**Acceptance check: sfp1000b_case_0413_o0030 / c2_peer151**
+
+train building, earthquake Spitak Armenia, 1024 hinges, 1002 clock rows. Model gru_seed1_e100_wd03_full / best.pt (epoch 93). Built by the program in a worker process in 14 s (project sfp1000b_case_0413_o0030__20261125_144932). Result: **PASSED**.
+
+| Rule | Result |
+|---|---|
+| R1 graph arrays identical (spring inputs to 1e-5 standardised; three noise inputs at rounding level) | pass |
+| R2 motion, folded motion and peak accelerations identical | pass |
+| R3 prediction to 1e-5 with the three noise inputs as stored | pass |
+
+| Output | Largest value | Difference, noise inputs as stored | Difference, as rebuilt | As rebuilt over largest |
+|---|---|---|---|---|
+| moment_ratio | 1.066 | 8.9e-07 | 0.0051 | 0.48 % |
+| plastic | 0.6047 | 7.5e-07 | 0.0045 | 0.74 % |
+| floor_drift | 0.7148 | 0 | 0 | 0.00 % |
+
+| Noise input | Largest raw / largest mode share | Largest standardised, stored | Largest standardised, rebuilt |
+|---|---|---|---|
+| mode_3_share_x_over_my | 1.9e-08 | 0.566 | 0.052 |
+| mode_3_share_y_over_my | 6.1e-08 | 2.3 | 0.853 |
+| mode_9_share_x_over_my | 0.0e+00 | 0 | 0 |
+
+Units: moment ratio M / My; plastic rotation in 0.01 rad; floor drift in percent of floor elevation.

@@ -248,6 +248,10 @@ def _require_grouped_model_scope():
 
 
 def build_model():
+    if getattr(sp, "LATERAL_DESIGN_MODEL", "all_frames") == "perimeter_leaning":
+        # A design idealization (Design.SMRF_Elastic, 2026-11-14); the nonlinear model is the physical frame.
+        raise mg.GroupedStateError("The nonlinear model is not built under LATERAL_DESIGN_MODEL 'perimeter_leaning'; "
+                                   "that model is a design idealization (Design.SMRF_Elastic).")
     ops.wipe()
     ops.model("basic", "-ndm", 3, "-ndf", 6)
 

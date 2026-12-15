@@ -924,10 +924,17 @@ def _joint_requirements(state, established):
                         if beam is None:
                             continue
                         basis = mp.beam_strengths(beam)["basis"]
+                        # The torsion side bars' increment the strong-column check adds to every beam's nominal
+                        # moment (Group_Capacity.scwb_evidence), from the torsion design in force (2026-11-08). At an
+                        # exterior end whose slab bars are undeveloped the check takes the larger of the rectangular-
+                        # plus-side-bar and the flange-concrete strengths, so there the requirement can ask for more
+                        # than the check adds (the screen errs on the safe side).
+                        from Design.SMRF_Conventional_Floor import side_bar_strength_increment
+                        side = side_bar_strength_increment(beam, 1.0)
                         for sign in ("positive", "negative"):
                             flexure = sign if end == "j" else ("negative" if sign == "positive" else "positive")
                             # The strong-column basis the evaluator reads (either datum, Group_Capacity.scwb_evidence).
-                            sums[sign] += basis[f"scwb_{'sagging' if flexure == 'positive' else 'hogging'}_{end}_kip_in"]
+                            sums[sign] += basis[f"scwb_{'sagging' if flexure == 'positive' else 'hogging'}_{end}_kip_in"] + side
                     entry[axis] = sp.SCWB_RATIO_MIN * max(sums.values())
                 requirements[(level, i, j)] = entry
     return requirements

@@ -84,7 +84,7 @@ def _member_length(n_i, n_j):
     return length
 
 
-def beam_yield_moments(member_type, n_i, n_j):
+def beam_yield_moments(member_type, n_i, n_j, *, family_record=False):
     """(hogging, sagging) yield moments for a beam member, kip-in.
 
     Slab-aware designs use the developed beam-plus-slab strengths from
@@ -93,8 +93,13 @@ def beam_yield_moments(member_type, n_i, n_j):
     family (x/y, perimeter/interior line). Without a slab the two signs
     come from the actual top and bottom bars. The legacy bundled-load model
     keeps its symmetric max(top, bottom) strength.
+
+    ``family_record`` returns the beam's composite_beam_strengths record instead (None without a slab in the model);
+    the beam candidate calibration reads the sagging steel couple from it.
     """
     if sp.SLAB_THICKNESS_IN is None:
+        if family_record:
+            return None
         symmetric = sp.beam_nominal_moment_y()
         return symmetric, symmetric, {"basis": "legacy symmetric max(top, bottom) bars", "family": None}
     from Design.SMRF_Beam_Slab_Strength import (composite_beam_strengths, beam_family,
@@ -132,6 +137,8 @@ def beam_yield_moments(member_type, n_i, n_j):
     slab = {"thickness_in": sp.SLAB_THICKNESS_IN, "fy_ksi": sp.SLAB_FY_KSI}
     geometry = {"bay_x_in": sp.BAY_X, "bay_y_in": sp.BAY_Y, "h_col_in": sp.H_COL, "b_col_in": sp.B_COL}
     family = composite_beam_strengths(beam, slab, layout, geometry, axis, position)
+    if family_record:
+        return family
     anchorage = perimeter_slab_bar_anchorage(layout, axis, sp.B_BEAM, sp.BEAM_CLEAR_COVER_IN,
                                              sp.rebar_diameter(sp.BEAM_STIRRUP_BAR_SIZE), sp.FC_BEAM_KSI, sp.SLAB_FY_KSI)
     hogging, sagging = family["mn_negative_kip_in"], family["mn_positive_kip_in"]
@@ -210,14 +217,15 @@ def _member_properties(member_type, axial_kip=0.0, family=None):
 
     axis, position = family if family is not None else (member_type[-1] if member_type in ("beam_x", "beam_y") else "x", "interior")
     section = sp.beam_flexural_section(axis, position)
+    iy, iy_basis = _beam_vertical_inertia(section["iy_in4"], section["basis"], sp.B_BEAM, sp.H_BEAM, modifier)
     return {
         "area": sp.rect_area(sp.B_BEAM, sp.H_BEAM),
         "e": sp.concrete_ec_ksi(sp.FC_BEAM_KSI),
         "g": sp.concrete_shear_modulus_ksi(sp.concrete_ec_ksi(sp.FC_BEAM_KSI)),
         "j": modifier * sp.approx_rect_j(sp.B_BEAM, sp.H_BEAM),
-        "iy": modifier * section["iy_in4"],
+        "iy": iy,
         "iz": modifier * sp.rect_iz(sp.B_BEAM, sp.H_BEAM),
-        "iy_basis": section["basis"],
+        "iy_basis": iy_basis,
         "flange_width_in": section["flange_width_in"],
         "family": f"{axis}_{position}",
         "my": sp.beam_nominal_moment_y(),
@@ -225,6 +233,75 @@ def _member_properties(member_type, axial_kip=0.0, family=None):
         "theta_y": sp.IMK_BEAM_THETA_Y,
         "stiffness_modifier": modifier,
     }
+
+
+def _beam_candidate_active():
+    """Whether the configured member spring calibration is the beam candidate of 2026-11-26 (never raises)."""
+    return spring_mapping.active_calibration() == spring_mapping.BEAM_CANDIDATE
+
+
+def _beam_vertical_inertia(gross_iy, basis, b_in, h_in, modifier):
+    """(effective Iy, basis) of a beam's vertical bending in the hinge member model.
+
+    The frozen calibration and the replay use the configured modifier on the frame's gross section (the T/L section
+    with a slab). The beam candidate uses 0.30 Ig of the rectangular web: the secant stiffness to yield of the beam
+    component study (2026-11-26), for the hinge member model only; the design's elastic model is not changed."""
+    if _beam_candidate_active():
+        fraction = spring_mapping.CANDIDATE_BEAM_STIFFNESS_FRACTION
+        return (fraction * sp.rect_iy(b_in, h_in),
+                f"{fraction:g} Ig of the rectangular web, hinge member model only ({spring_mapping.BEAM_CANDIDATE})")
+    return modifier * gross_iy, basis
+
+
+def _apply_beam_candidate(props, fc_ksi, b_in, h_in, family):
+    """The beam candidate's strength rules on a beam's hinge properties (vertical bending), in place.
+
+    Hogging: the yield moment is unchanged and the peak ratio is Haselton Eq. 3.17 at zero axial load. Sagging without
+    a compression flange: the same. Sagging with a slab flange in compression: the yield moment becomes the steel
+    couple (Design.SMRF_Beam_Slab_Strength.sagging_steel_couple), not below CANDIDATE_SAGGING_YIELD_FLOOR of the
+    section-function sagging strength, and the peak is the Eq. 3.17 ratio times the section-function sagging strength,
+    which the props carried until now. ``family`` is the beam's composite_beam_strengths record, None without a slab
+    in the model. After this call ``my_sagging*`` are the installed yield moments and ``my_sagging_section*`` the
+    section-function strengths.
+    """
+    from Design.SMRF_Beam_Slab_Strength import sagging_steel_couple
+    ratio = spring_mapping.haselton_peak_ratio(0.0, fc_ksi)
+    floor_fraction = spring_mapping.CANDIDATE_SAGGING_YIELD_FLOOR
+    flange = family is not None and family["effective_flange_width_in"] > b_in
+    record = {"peak_ratio_eq_3_17": ratio, "fc_ksi": fc_ksi, "compression_flange_in_sagging": bool(flange),
+              "sagging_yield_floor_fraction": floor_fraction, "ends": {}}
+    installed = {}
+    for end in ("i", "j"):
+        section = props.get(f"my_sagging_{end}", props.get("my_sagging", props["my"]))
+        couple = None
+        if flange:
+            # An exterior end whose slab bars are not developed carries the undeveloped sagging strength.
+            undeveloped = (section == family["mn_undeveloped_positive_kip_in"]
+                           and family["mn_undeveloped_positive_kip_in"] != family["mn_positive_kip_in"])
+            couple = sagging_steel_couple(family, h_in, sp.FY_KSI, slab_developed=not undeveloped)
+        use_couple = couple is not None and couple["moment_kip_in"] < section
+        floored = use_couple and couple["moment_kip_in"] < floor_fraction * section
+        if floored:
+            # Below the tested range of the rule (owner decision 2026-11-26): the bound, not the couple.
+            installed[end], rule = floor_fraction * section, "floor of the tested range"
+        elif use_couple:
+            installed[end], rule = couple["moment_kip_in"], "steel couple"
+        else:
+            installed[end], rule = section, "section-function strength"
+        props[f"my_sagging_section_{end}"] = section
+        props[f"my_sagging_{end}"] = installed[end]
+        props[f"fmax_sagging_{end}"] = ratio * section / installed[end]
+        props[f"fmax_hogging_{end}"] = ratio
+        record["ends"][end] = {"sagging_rule": rule,
+                               "sagging_yield_kip_in": installed[end], "sagging_section_function_kip_in": section,
+                               "sagging_peak_over_yield": props[f"fmax_sagging_{end}"],
+                               "hogging_peak_over_yield": ratio, "steel_couple": couple}
+    props["my_sagging_section"] = props.get("my_sagging", props["my"])
+    if flange:
+        props["my_sagging"] = max(installed.values())
+    props["web_iy_gross_in4"] = sp.rect_iy(b_in, h_in)
+    props["depth_in"] = h_in
+    props["beam_candidate"] = record
 
 
 def _resolved_member_properties(member, axial_kip=0.0):
@@ -263,6 +340,10 @@ def _resolved_member_properties(member, axial_kip=0.0):
                  my_hogging=hogging, my_sagging=sagging, my=max(hogging, sagging),
                  my_hogging_i=basis.get("hogging_i_kip_in", hogging), my_hogging_j=basis.get("hogging_j_kip_in", hogging),
                  my_sagging_i=basis.get("sagging_i_kip_in", sagging), my_sagging_j=basis.get("sagging_j_kip_in", sagging))
+    if _beam_candidate_active():
+        props["iy"], props["iy_basis"] = _beam_vertical_inertia(section["iy"], flexural["basis"], design.b_in,
+                                                                design.h_in, modifier)
+        _apply_beam_candidate(props, design.fc_ksi, design.b_in, design.h_in, strengths.get("family"))
     return props, basis
 
 
@@ -357,8 +438,8 @@ def imk_hinge_thresholds(member_type, rot_dir, length, *, props=None, family=Non
     Kept for the legacy replay only. Under the frozen calibration the capping and cutoff rotations are per end, axis
     and sign of the installed material; read them with installed_spring_points.
     """
-    if spring_mapping.is_frozen():
-        raise ValueError(f"imk_hinge_thresholds reads the global IMK_THETA_* constants; under {spring_mapping.FROZEN_V2} "
+    if spring_mapping.uses_half_member():
+        raise ValueError(f"imk_hinge_thresholds reads the global IMK_THETA_* constants; under {spring_mapping.active_calibration()} "
                          "read the installed spring with Model.IMK_Hinges.installed_spring_points(ele_tag, end, axis)")
     components = imk_hinge_stiffness_components(member_type, rot_dir, length, props=props, family=family,
                                                 axial_kip=axial_kip)
@@ -457,7 +538,10 @@ def _define_imk_peak_material(mat_tag, elastic_stiffness, yield_moment, backbone
         raise ValueError("Member flexure requires IMKBilin or IMKPeakOriented; calibrate joint IMKPinching separately")
     if yield_moment_negative is None:
         yield_moment_negative = yield_moment
-    frozen = spring_mapping.is_frozen()
+    # The half-member calibrations: the frozen V2 one, or the beam candidate of 2026-11-26 (same conversion; a beam's
+    # vertical-bending spring brings its own peak ratios and energy stiffness in reference["beam_rules"]).
+    frozen = spring_mapping.uses_half_member()
+    calibration = spring_mapping.active_calibration()
 
     def rotation(sign, key):
         # Per-sign value, else the backbone's symmetric value, else the
@@ -476,20 +560,22 @@ def _define_imk_peak_material(mat_tag, elastic_stiffness, yield_moment, backbone
         # own energies, a Haselton backbone and the half-member conversion, nothing else.
         spring_mapping.require_configuration()
         if not canonical or anchored or energy_calibration is not None or verification_only:
-            raise ValueError(f"{spring_mapping.FROZEN_V2} installs canonical-orientation member springs only "
+            raise ValueError(f"{calibration} installs canonical-orientation member springs only "
                              f"({spring_mapping._context_label(spring_context)})")
         if not backbone or backbone.get("source") != "haselton_2008" \
-                or backbone.get("member_spring_calibration") != spring_mapping.FROZEN_V2:
-            raise ValueError(f"{spring_mapping._context_label(spring_context)}: {spring_mapping.FROZEN_V2} requires the "
+                or backbone.get("member_spring_calibration") != calibration:
+            raise ValueError(f"{spring_mapping._context_label(spring_context)}: {calibration} requires the "
                              "member's Haselton backbone built under the same calibration")
         by_axis = backbone.get("deterioration_by_axis") or {}
         if axis not in by_axis:
             raise ValueError(f"{spring_mapping._context_label(spring_context)}: no Eq. 3.20 lambda for spring axis {axis!r}")
+        beam_rules = (reference or {}).get("beam_rules")
 
         def member_branch(sign, strength, direction):
+            fmax = beam_rules["fmax_fy"][direction] if beam_rules is not None else getattr(sp, f"IMK_FMAXFY_{sign}")
             return spring_mapping.MemberBranch(direction, strength, rotation(sign, "theta_p"),
                                                rotation(sign, "theta_pc"), rotation(sign, "theta_u"),
-                                               getattr(sp, f"IMK_FMAXFY_{sign}"), getattr(sp, f"IMK_FRESFY_{sign}"))
+                                               fmax, getattr(sp, f"IMK_FRESFY_{sign}"))
         indicator = backbone.get("bond_slip_indicator", bond_slip_indicator())
         owner = backbone.get("slip_owner", "member_hinge")
         provenance = {"backbone_source": backbone["source"],
@@ -515,7 +601,8 @@ def _define_imk_peak_material(mat_tag, elastic_stiffness, yield_moment, backbone
             c_s=sp.IMK_C_S, c_c=sp.IMK_C_C, c_a=sp.IMK_C_A, c_k=sp.IMK_C_K, d_pos=sp.IMK_D_POS, d_neg=sp.IMK_D_NEG,
             reverse=reverse_physical, physical_directions=physical_directions, provenance=provenance,
             context=spring_context, length_in=reference.get("length_in"),
-            k0_from_section=reference.get("k0_from_section"), element_factor=reference.get("element_factor"))
+            k0_from_section=reference.get("k0_from_section"), element_factor=reference.get("element_factor"),
+            calibration=calibration, beam_rules=beam_rules)
 
     # Deterioration capacities: the member backbone carries them when
     # IMK_DETERIORATION_MODE translated Haselton's lambda into the OpenSees
@@ -588,10 +675,28 @@ def _create_hinge_node(source_node, hinge_node):
     ops.node(hinge_node, *ops.nodeCoord(source_node))
 
 
+# The lateral design models that release the interior (gravity) beams (Structure_Parameters.LATERAL_DESIGN_MODELS).
+RELEASED_BEAM_MODELS = ("perimeter_sfrs", "perimeter_leaning")
+
+
 def gravity_beam_released(ele_tag, member_type):
-    """Whether this beam's ends are released in the current model: the perimeter-SFRS design model and an
-    interior (gravity) beam (Model.Member_Groups.member_system). Columns are never released."""
-    if member_type not in ("beam_x", "beam_y") or getattr(sp, "LATERAL_DESIGN_MODEL", "all_frames") != "perimeter_sfrs":
+    """Whether this beam's ends are released in the current model: a perimeter design model ("perimeter_sfrs" or
+    "perimeter_leaning") and an interior (gravity) beam (Model.Member_Groups.member_system). Columns are released only
+    under "perimeter_leaning" (gravity_column_leaning)."""
+    if member_type not in ("beam_x", "beam_y") or getattr(sp, "LATERAL_DESIGN_MODEL", "all_frames") not in RELEASED_BEAM_MODELS:
+        return False
+    kind, _story, i, j = mg.member_position(ele_tag)
+    if kind != member_type:
+        raise mg.GroupedStateError(f"Element {ele_tag} is built as a {member_type} but its tag is a {kind}.")
+    return mg.member_system(member_type, i, j, sp.NUM_BAY_X, sp.NUM_BAY_Y, mg.active_layout()) == mg.SYSTEM_GRAVITY
+
+
+def gravity_column_leaning(ele_tag, member_type):
+    """Whether this column is a leaning column of the current model: the perimeter-leaning design model (2026-11-14)
+    and a column of no seismic force-resisting frame in either direction (Model.Member_Groups.member_system). A column
+    of a perimeter frame keeps its bending stiffness about both axes: it is a designated member, designed for the
+    actions it attracts in either direction."""
+    if member_type != "column" or getattr(sp, "LATERAL_DESIGN_MODEL", "all_frames") != "perimeter_leaning":
         return False
     kind, _story, i, j = mg.member_position(ele_tag)
     if kind != member_type:
@@ -664,6 +769,18 @@ def _create_end_hinge(
     references = {axis: {"length_in": length, "element_factor": imk_elastic_inertia_factor(),
                          "k0_from_section": _elastic_rotational_stiffness(props["e"], props[inertia], length)}
                   for axis, inertia in (("y", "iy"), ("z", "iz"))}
+    rules = props.get("beam_candidate")
+    if rules is not None:
+        # Beam candidate (2026-11-26): this end's peak ratios and the energy stiffness of a beam's vertical bending.
+        end = "i" if end_id == 1 else "j"
+        references["y"]["beam_rules"] = {
+            "fmax_fy": {"hogging": props[f"fmax_hogging_{end}"], "sagging": props[f"fmax_sagging_{end}"]},
+            "energy_stiffness": spring_mapping.candidate_energy_stiffness(
+                props["e"], props["web_iy_gross_in4"], length, props["depth_in"]),
+            "record": {"applied": True, "peak_ratio_eq_3_17": rules["peak_ratio_eq_3_17"], "fc_ksi": rules["fc_ksi"],
+                       "compression_flange_in_sagging": rules["compression_flange_in_sagging"],
+                       "sagging_yield_floor_fraction": rules["sagging_yield_floor_fraction"],
+                       "beam_vertical_stiffness": props.get("iy_basis"), "end": rules["ends"][end]}}
     if energy_profiles is None and (anchored or canonical):
         material_y = _define_imk_peak_material(mat_y, ke_y, hogging, backbone, sagging, anchored=anchored,
             canonical=canonical, reverse_physical=reverse_physical, physical_directions=directions_y,
@@ -760,11 +877,11 @@ def create_imk_member(ele_tag, n_i, n_j, member_type, transf_tag, *, joint_nodes
     joint_i, joint_j = (int(joint_nodes[0]), int(joint_nodes[1])) if joint_nodes is not None else (n_i, n_j)
     # The member spring calibration is checked before the domain is touched: the frozen calibration refuses a
     # configuration that would mix it with another policy (Model/IMK_Spring_Mapping.configuration_problems).
-    if spring_mapping.is_frozen():
+    if spring_mapping.uses_half_member():
         spring_mapping.require_configuration()
         if _verification_calibrations is not None:
-            raise ValueError(f"{spring_mapping.FROZEN_V2} derives its own energies; synthetic member energy fixtures "
-                             f"need the explicit legacy replay ({spring_mapping.LEGACY_REPLAY})")
+            raise ValueError(f"{spring_mapping.active_calibration()} derives its own energies; synthetic member energy "
+                             f"fixtures need the explicit legacy replay ({spring_mapping.LEGACY_REPLAY})")
     # Validate all four profiles before mutating the OpenSees domain. Normal
     # builders never pass the private synthetic-fixture argument.
     energy_profiles = _member_energy_profiles(ele_tag, _verification_calibrations)
@@ -802,6 +919,9 @@ def create_imk_member(ele_tag, n_i, n_j, member_type, transf_tag, *, joint_nodes
                      my_hogging_j=strength_basis.get("hogging_j_kip_in", hogging),
                      my_sagging_i=strength_basis.get("sagging_i_kip_in", sagging),
                      my_sagging_j=strength_basis.get("sagging_j_kip_in", sagging))
+        if _beam_candidate_active():
+            _apply_beam_candidate(props, sp.FC_BEAM_KSI, sp.B_BEAM, sp.H_BEAM,
+                                  beam_yield_moments(member_type, joint_i, joint_j, family_record=True))
     # One backbone per END: the bar-slip share of the plastic rotation is owned per end
     # (Model/Deformation_Ownership), so a first-story column's base end and joint end are
     # calibrated separately even though they share the axial load.
@@ -830,7 +950,7 @@ def create_imk_member(ele_tag, n_i, n_j, member_type, transf_tag, *, joint_nodes
 
     ke_y = imk_hinge_stiffness(member_type, "rot_y", length, props=props)
     ke_z = imk_hinge_stiffness(member_type, "rot_z", length, props=props)
-    frozen = spring_mapping.is_frozen()
+    frozen = spring_mapping.uses_half_member()
     _HINGE_REGISTRY[int(ele_tag)] = {
         "ele_tag": int(ele_tag),
         "member_type": member_type,

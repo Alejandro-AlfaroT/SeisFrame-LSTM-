@@ -441,7 +441,10 @@ def deterioration_for_member(member_type, nu, design=None, depths=None, *, calib
         return {"deterioration_source": "direct_opensees"}
     if mode != "haselton_2008":
         raise ValueError(f"Unknown IMK_DETERIORATION_MODE: {mode!r}")
-    frozen = mapping.is_frozen(calibration)
+    # The beam candidate (2026-11-26) keeps the half-member reference and Eq. 3.20; only the energy of a beam's
+    # vertical-bending spring is computed differently, where that spring is installed.
+    frozen = mapping.uses_half_member(calibration)
+    candidate = mapping.is_beam_candidate(calibration)
     values = _section_values(member_type, design)
     spacing = values[9]
     depths = depths if depths is not None else effective_depths(member_type, design)
@@ -466,12 +469,16 @@ def deterioration_for_member(member_type, nu, design=None, depths=None, *, calib
         historical = {axis: {"lambda_opensees_rad": entry.pop("lambda_opensees_rad"),
                              "lambda_opensees_by_mode_rad": entry.pop("lambda_opensees_by_mode_rad")}
                       for axis, entry in by_axis.items()}
+        frozen_rule = ("per spring: theta_y_ref,E = My_canonical / K0 (half-member reference); "
+                       "Eref_S = Eref_C = lambda * My_canonical * theta_y_ref,E; "
+                       "Eref_A = Eref_K = 1e12 * My_canonical (Model/IMK_Spring_Mapping)")
         return {"deterioration_source": "haselton_2008_eq3_20_member_reference_energy",
-                "deterioration_calibration_id": mapping.FROZEN_V2,
+                "deterioration_calibration_id": mapping.BEAM_CANDIDATE if candidate else mapping.FROZEN_V2,
                 "deterioration_equation_version": EQ_3_20_VERSION,
-                "deterioration_energy_rule": ("per spring: theta_y_ref,E = My_canonical / K0 (half-member reference); "
-                                              "Eref_S = Eref_C = lambda * My_canonical * theta_y_ref,E; "
-                                              "Eref_A = Eref_K = 1e12 * My_canonical (Model/IMK_Spring_Mapping)"),
+                "deterioration_energy_rule": (("a beam's vertical-bending spring: theta_y,E = My_canonical / K_E with "
+                                               "K_E = 3 (EIy/EIg) Ec Ig,web / Ls of Haselton Eq. 3.1, and "
+                                               "Eref_S = Eref_C = 4 lambda * My_canonical * theta_y,E; every other "
+                                               "spring: " + frozen_rule) if candidate else frozen_rule),
                 "lambda_haselton_dimensionless": strong["lambda_haselton_dimensionless"],
                 "deterioration_by_axis": by_axis,
                 "deterioration_effective_depths": depths,

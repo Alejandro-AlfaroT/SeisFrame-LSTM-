@@ -135,6 +135,80 @@ def elf_story_forces(model_period_sec=None):
     }
 
 
+# ---- forces for the drift determination (ASCE 7-22 12.8.6) ---------------------------------------------------
+# The strength-level forces above also serve the drift runs by default. The basis below takes the two reductions
+# the standard permits for drift only (2026-11-12): the computed period without the Cu Ta limit (12.8.6.2), and Cs
+# without the lower bound 0.044 SDS Ie >= 0.01 (ASCE 7-22 Eq. 12.8-6; 12.8.6.1, exception). The lower bound
+# 0.5 S1 / (R / Ie) for S1 >= 0.6 (ASCE 7-22 Eq. 12.8-7) has no exception and stays.
+DRIFT_FORCES_STRENGTH_LEVEL = "strength_level_elf_v1"
+DRIFT_FORCES_COMPUTED_PERIOD = "asce7_22_12_8_6_computed_period_v1"
+DRIFT_FORCE_BASES = (DRIFT_FORCES_STRENGTH_LEVEL, DRIFT_FORCES_COMPUTED_PERIOD)
+
+
+def drift_response_coefficient(period_sec):
+    """Cs for the drift determination: 12.8.1.1 without the lower bound 0.044 SDS Ie (12.8.6.1, exception); the
+    lower bound 0.5 S1 / (R / Ie) applies where S1 >= 0.6, as it does for strength."""
+    period_sec = float(period_sec)
+    if not period_sec > 0.0:
+        raise ValueError("a positive period is required for the drift forces.")
+    r_over_i = sp.ASCE_R / sp.ASCE_IE
+    cs = sp.ASCE_SDS / r_over_i
+    if period_sec <= sp.ASCE_TL:
+        cs_max = sp.ASCE_SD1 / (period_sec * r_over_i)
+    else:
+        cs_max = sp.ASCE_SD1 * sp.ASCE_TL / (period_sec**2 * r_over_i)
+    near_fault = sp.ASCE_S1 >= 0.6
+    cs_min = 0.5 * sp.ASCE_S1 / r_over_i if near_fault else 0.0
+    governing = "Cs_basic"
+    if cs > cs_max:
+        cs, governing = cs_max, "Cs_max (period)"
+    if cs < cs_min:
+        cs, governing = cs_min, "Cs_min (0.5 S1 / (R/Ie) only)"
+    return {"cs": cs, "cs_basic": sp.ASCE_SDS / r_over_i, "cs_max": cs_max, "cs_min": cs_min,
+            "governing_bound": governing, "minimum_0_044_sds_ie_applied": False,
+            "minimum_0_5_s1_applied": bool(near_fault)}
+
+
+def elf_drift_forces(computed_period_sec, *, period_model, strength_period_sec=None, period_factor=1.0):
+    """ELF forces for the drift determination on the computed-period basis (DRIFT_FORCES_COMPUTED_PERIOD).
+
+    ``computed_period_sec`` is the first period of the model named by ``period_model`` (recorded, never inferred).
+    The period used is ``period_factor`` times it, without the Cu Ta limit, and not less than
+    ``strength_period_sec`` (the period the strength forces were derived from) when that is given: a shorter drift
+    period would only raise the forces above the strength level. The result has the fields of elf_story_forces, so
+    apply_elf_loads takes it as its ``elf``."""
+    computed, factor = float(computed_period_sec), float(period_factor)
+    if not computed > 0.0 or not 0.0 < factor <= 1.0:
+        raise ValueError("the drift forces need a positive computed period and a period factor in (0, 1].")
+    if not isinstance(period_model, str) or not period_model:
+        raise ValueError("the model the drift period was computed on must be named.")
+    period = factor * computed
+    raised = strength_period_sec is not None and period < float(strength_period_sec)
+    if raised:
+        period = float(strength_period_sec)
+    coefficients = drift_response_coefficient(period)
+    weights = seismic_weight_per_floor()
+    heights = floor_heights_ft()
+    total_weight = sum(weights)
+    base_shear = coefficients["cs"] * total_weight
+    k = vertical_distribution_exponent(period)
+    products = [w * h**k for w, h in zip(weights, heights)]
+    total_product = sum(products)
+    if total_product <= 0.0:
+        raise ValueError("Degenerate ELF vertical distribution; check geometry.")
+    ta = sp.asce_approx_fundamental_period_sec()
+    return {
+        "design_period_sec": period, "asce_ta_sec": ta, "model_period_sec": computed,
+        "period_capped_at_cu_ta": False, "cu": sp.asce_cu(), "cu_rule": sp.ASCE_CU_RULE,
+        "seismic_weight_kip": total_weight, "base_shear_kip": base_shear, "vertical_distribution_k": k,
+        "story_forces_kip": [base_shear * p / total_product for p in products],
+        "story_weights_kip": weights, "story_heights_ft": heights, **coefficients,
+        "drift_force_basis": DRIFT_FORCES_COMPUTED_PERIOD, "period_model": period_model,
+        "period_factor": factor, "strength_period_sec": strength_period_sec,
+        "period_raised_to_strength_period": bool(raised), "period_over_cu_ta": period / (sp.asce_cu() * ta),
+    }
+
+
 def accidental_torsion_moment(direction, story_force_kip, ratio=0.05, amplification=1.0, floor=None):
     """ASCE 7-22 12.8.4.2/12.8.4.3: Mta = Ax * (ratio * B_perp) * Fx at one level.
 

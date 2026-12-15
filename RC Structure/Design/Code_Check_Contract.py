@@ -401,6 +401,10 @@ def expected_inventory(state, cfg=None):
     exact.add(("regularity", "demands.vertical_strength_regularity", ""))
     if cfg.demands.accidental_torsion_ratio:
         exact.add(("torsion", "demands.torsional_amplification", ""))
+    from Design.SMRF_Demands import redundancy_basis_id, REDUNDANCY_BASIS_CONSERVATIVE
+    if redundancy_basis_id(cfg.demands) != REDUNDANCY_BASIS_CONSERVATIVE:
+        # rho = 1.0 must be demonstrated by the design (ASCE 7-22 12.3.4.1; 12.3.4.2 condition 2; 2026-11-10).
+        exact.add(("regularity", "demands.redundancy", ""))
     if cfg.floor_analysis.transfer_to_frame:
         computed=(getattr(cfg.floor_analysis,'common_action_procedure',None) or {}).get('kind')=='computed_common_actions_v1'
         if computed:

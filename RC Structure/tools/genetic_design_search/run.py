@@ -12,7 +12,9 @@ generation_config and its basis (proposal_policy); the defaults are the earlier 
 severity_preferred_jumps_v1 (with --beam-jumps demand_sized_v1) gives --preferred-share of the guided draws to the
 severe screened demand-sized proposals (failures at --preferred-severe-utilization and above);
 severity_preferred_jumps_v2 scales that share by the failure weight the pool addresses. --drift-jumps
-stiffness_sized_v1 lets H5 add a larger catalog step for a severe drift or stability failure.
+stiffness_sized_v1 lets H5 add a larger catalog step for a severe drift or stability failure. --selection-policy
+seisframe_ga_selection_v3 compares candidates on their failure families (lower bounds where evidence is missing),
+keeps an elite and draws parents by rank (Design.Genetic_Population); v2, the earlier rule, is the default.
 
 ``--design-evidence PROFILE.json`` loads the run's design-evidence profile (Design.Design_Evidence_Profile, schema
 design_evidence_profile_v1; tools/genetic_design_search/evidence_profiles/README.md): a slab refinement plan and the
@@ -52,7 +54,9 @@ V3_ONLY = {"offspring_per_generation": None, "proposal_budget": 400, "max_wall_s
            "evaluation_error_limit": 2, "guided_selection": "uniform_operator_v1", "severity_floor": .2,
            "severity_cap": 1.0, "categorical_weight": .5, "beam_jumps": "local_frontier_v1", "jump_target_dcr": .85,
            "jump_max_sections": 8, "jump_max_seconds": 15.0, "jump_partial_tolerance": .02, "jump_min_gain": .02,
-           "preferred_severe_utilization": 1.25, "preferred_share": .80, "drift_jumps": "none"}
+           "preferred_severe_utilization": 1.25, "preferred_share": .80, "drift_jumps": "none",
+           "selection_policy": "seisframe_ga_selection_v2", "cycle_repair": "none", "joint_route": "core_only",
+           "beam_companion": "none", "column_order": "both_offered_v1"}
 EXIT_ERROR_BOUND = 3                      # generation_v3 stopped at its evaluation-error bound (see the first error)
 
 
@@ -61,6 +65,7 @@ def parser():
     from Design.Genetic_Generation import INITIALIZATION_POLICIES
     from Design.Genetic_Jumps import POLICIES as JUMP_POLICIES
     from Design.Genetic_Operators import DRIFT_POLICIES, SELECTION_POLICIES
+    from Design.Genetic_Population import SELECTION_POLICIES as SURVIVAL_POLICIES
     result = argparse.ArgumentParser(description=__doc__)
     result.add_argument("--engine", choices=ENGINES, default="heuristic_v2")
     source = result.add_mutually_exclusive_group(required=True)
@@ -71,6 +76,23 @@ def parser():
     result.add_argument("--grouping", choices=GROUPINGS, default=DEFAULT_GROUPING)
     result.add_argument("--seed-column", nargs=3, type=float, required=True, metavar=("B", "H", "FC"))
     result.add_argument("--seed-beam", nargs=3, type=float, required=True, metavar=("B", "H", "FC"))
+    result.add_argument("--seed-gravity-column", nargs=2, type=float, default=None, metavar=("B", "H"),
+                        help="the starting section of the gravity columns of a two-system grouping (default: the "
+                             "frame's --seed-column size); a size only, the gravity grade starts on its own ladder; "
+                             "never larger than the frame's")
+    result.add_argument("--seed-gravity-beam", nargs=2, type=float, default=None, metavar=("B", "H"),
+                        help="the starting section of the gravity beams of a two-system grouping (default: the frame's "
+                             "--seed-beam size); never wider or deeper than the frame's")
+    result.add_argument("--gravity-joint-basis", choices=("table_18_8_4_3_row_v1", "chapter_15_table_v1"), default=None,
+                        help="the strength coefficient of a joint direction outside the seismic force-resisting system "
+                             "(CapacityPolicy.gravity_joint_strength_basis): table_18_8_4_3_row_v1 (default: the special "
+                             "moment frame row of the same joint, the earlier rule) or chapter_15_table_v1 (the Chapter "
+                             "15 table's own coefficient)")
+    result.add_argument("--concrete-grades", choices=("role_concrete_grades_v1", "role_concrete_grades_v2"), default=None,
+                        help="the concrete grade policy (Design.Concrete_Grades): role_concrete_grades_v1 (default: "
+                             "special-frame columns 6-10 ksi, beams 5, 6, 8 ksi, gravity columns 5-7 ksi) or "
+                             "role_concrete_grades_v2 (columns 6-10 ksi, one grade per floor on 6-8 ksi, gravity "
+                             "columns 4-8 ksi; the beam seed must then be on the 6-8 ksi ladder)")
     result.add_argument("--population-size", type=int, default=None, help="heuristic_v2: 8; generation_v3: 4")
     result.add_argument("--max-evaluations", type=int, default=24)
     result.add_argument("--max-generations", type=int, default=None,
@@ -104,6 +126,9 @@ def parser():
     result.add_argument("--beam-rho-practical-max", type=float, default=None,
                         help="the run's practical beam face steel ratio ceiling (RebarConfig.rho_beam_practical_max, "
                              "default 0.015; at most the authorized 0.0175; the 18.6.3.1 limit governs when lower)")
+    result.add_argument("--beam-min-rho-margin", type=float, default=None,
+                        help="the margin added to the 9.6.1.2 minimum beam face steel ratio for this run (default 0, the "
+                             "code minimum; at most 0.005)")
     result.add_argument("--guided-selection", choices=SELECTION_POLICIES, default=None,
                         help="generation_v3: uniform_operator_v1 (the earlier rule, default), severity_weighted_v1, "
                              "severity_preferred_jumps_v1 or severity_preferred_jumps_v2 (v1 with a branch guard)")
@@ -116,8 +141,31 @@ def parser():
     result.add_argument("--beam-jumps", choices=JUMP_POLICIES, default=None,
                         help="generation_v3: local_frontier_v1 (the earlier rule, default) or demand_sized_v1")
     result.add_argument("--drift-jumps", choices=DRIFT_POLICIES, default=None,
-                        help="generation_v3: none (the one-step H5, default) or stiffness_sized_v1 (a bounded larger "
-                             "catalog step for a severe drift failure, sized on member stiffness; full evaluation decides)")
+                        help="generation_v3: none (the one-step H5, default), stiffness_sized_v1 (a bounded larger "
+                             "catalog step for a severe drift failure, sized on member stiffness; full evaluation "
+                             "decides), stiffness_sized_v2 (v1 plus the concrete grades and the governing row) or "
+                             "stiffness_sized_v3 (v2 with the concrete grades held back while the route has a larger section left)")
+    result.add_argument("--beam-companion", choices=("none", "scwb_sized_v1"), default=None,
+                        help="generation_v3: none (default) or scwb_sized_v1 (a guided size step of a frame beam short "
+                             "in flexure takes the columns of its joints with it, sized on the parent's failing ratios)")
+    result.add_argument("--selection-policy", choices=SURVIVAL_POLICIES, default=None,
+                        help="generation_v3: seisframe_ga_selection_v2 (the earlier rule, default) or "
+                             "seisframe_ga_selection_v3 (failure-family quality, elite, rank-weighted parents)")
+    result.add_argument("--cycle-repair", choices=("none", "invariant_shortfall_v1"), default=None,
+                        help="generation_v3: none (default) or invariant_shortfall_v1 (one bounded repair child of an "
+                             "unresolved reinforcement cycle whose tried states share an unmet selection rule)")
+    result.add_argument("--joint-route", choices=("core_only", "core_and_column_above_v1", "column_step_removed_v1"),
+                        default=None,
+                        help="generation_v3: core_only (default), core_and_column_above_v1 (H4 also grows a smaller "
+                             "column above the joint core, whose section sets the effective joint area) or "
+                             "column_step_removed_v1 (that column takes the core's size and the core's own size "
+                             "step is withheld)")
+    result.add_argument("--column-order", choices=("both_offered_v1", "grade_first_v1", "grade_first_v2"), default=None,
+                        help="generation_v3: both_offered_v1 (default: a failing column is offered its size step and "
+                             "its family grade step), grade_first_v1 (the size step is withheld while the family has "
+                             "a higher concrete grade left; the drift and stability route is untouched) or "
+                             "grade_first_v2 (v1, and a threading blockage at a column short of its own strength "
+                             "raises that column's grade before it grows)")
     result.add_argument("--jump-target-dcr", type=float, default=None,
                         help="generation_v3, demand_sized_v1: the DCR a jump is sized to on frozen demand (0.85)")
     result.add_argument("--jump-max-sections", type=int, default=None,
@@ -134,6 +182,38 @@ def parser():
     result.add_argument("--preferred-share", type=float, default=None,
                         help="generation_v3, severity_preferred_jumps_v1: the share of guided draws given to the preferred "
                              "pool when it is not empty (0.80)")
+    result.add_argument("--redundancy-basis", default=None,
+                        choices=("rho_1_3_every_sdc_v1", "asce7_22_12_3_4_demonstrated_v1"),
+                        help="the redundancy basis (DemandPolicy.redundancy_basis): rho_1_3_every_sdc_v1 (default: 1.3 in "
+                             "every strength combination and under the drift limit in every SDC) or "
+                             "asce7_22_12_3_4_demonstrated_v1 (1.0 by ASCE 7-22 12.3.4.1 or 12.3.4.2 condition 2, which "
+                             "each design demonstrates in its demands.redundancy row)")
+    result.add_argument("--stability-beta-basis", default=None,
+                        choices=("beta_1_0_v1", "asce7_22_12_8_7_story_strength_v1"),
+                        help="the stability basis (DemandPolicy.stability_beta_basis): beta_1_0_v1 (default: beta of ASCE "
+                             "7-22 12.8.7 taken as 1.0, theta_max 0.10) or asce7_22_12_8_7_story_strength_v1 (beta formed "
+                             "for every story and direction from the story shear strength of the final design, not less "
+                             "than 1.25 / Omega0)")
+    result.add_argument("--drift-force-basis", default=None,
+                        choices=("strength_level_elf_v1", "asce7_22_12_8_6_design_model_period_v1"),
+                        help="the drift force basis (DemandPolicy.drift_force_basis): strength_level_elf_v1 (default: the "
+                             "strength-level ELF forces on the drift runs) or asce7_22_12_8_6_design_model_period_v1 (forces "
+                             "from the computed period of the lateral design model, without the Cu Ta limit and the 0.044 "
+                             "SDS Ie lower bound, ASCE 7-22 12.8.6.1 and 12.8.6.2)")
+    result.add_argument("--drift-period-factor", type=float, default=None,
+                        help="the factor on that computed period (DemandPolicy.drift_period_factor), in (0, 1]: 1.0 by "
+                             "default, 0.85 as the commentary of ASCE 7-22 12.8.6.2 advises; only with the "
+                             "design-model-period basis")
+    result.add_argument("--lateral-design-basis", default=None,
+                        choices=("released_gravity_beams_v1", "perimeter_leaning_gravity_v1"),
+                        help="the lateral design basis of a two-system grouping (DemandPolicy.lateral_design_basis): "
+                             "released_gravity_beams_v1 (default: interior beams released, interior columns continuous) "
+                             "or perimeter_leaning_gravity_v1 (the interior columns released as well: leaning columns, "
+                             "so the design analyses credit the gravity system with no lateral stiffness)")
+    result.add_argument("--risk-category", default=None, choices=("II", "III"),
+                        help="the Risk Category of the run (ASCE 7-22 Table 1.5-1): it fixes Ie (Table 1.5-2) and the story "
+                             "drift limit (Table 12.12-1). Default III. The analysis profile must be one declared under "
+                             "the category (II: v2_nonlinear_flexure_screening_risk_ii_v1)")
     result.add_argument("--design-evidence", type=Path, default=None,
                         help="a design-evidence profile (design_evidence_profile_v1): slab refinement plan and slab-action "
                              "assertions with provenance, review and scope; default: single-mesh, nothing asserted")
@@ -141,6 +221,10 @@ def parser():
     result.add_argument("--output-dir", type=Path, help="A new directory (existing ones are refused unless --resume)")
     result.add_argument("--plan-only", action="store_true", help="Validate inputs and print the search space; no solves or files")
     return result
+
+
+# The risk category of a run that names none: Structure_Parameters' own default (owner decision 2026-10-01).
+DEFAULT_RISK_CATEGORY = "III"
 
 
 def dump(value):
@@ -188,7 +272,9 @@ def generation_config(args):
         beam_jump_max_sections=option("jump_max_sections"), beam_jump_max_seconds=option("jump_max_seconds"),
         beam_jump_partial_tolerance=option("jump_partial_tolerance"), beam_jump_min_gain=option("jump_min_gain"),
         preferred_severe_utilization=option("preferred_severe_utilization"), preferred_share=option("preferred_share"),
-        drift_jump_policy=option("drift_jumps"))
+        drift_jump_policy=option("drift_jumps"), selection_policy=option("selection_policy"),
+        cycle_repair_policy=option("cycle_repair"), joint_route_policy=option("joint_route"),
+        beam_companion_policy=option("beam_companion"), column_order_policy=option("column_order"))
     config.validate()
     return config
 
@@ -218,12 +304,38 @@ def prepare(args):
             raise ValueError("--case-id is used only with --manifest")
         case = json.loads(args.case_file.read_text(encoding="utf-8-sig"))
         profile, source_path = args.profile, args.case_file
+    # The risk category of this run (2026-11-12), set before the analysis profile checks the state it requires and
+    # before the configuration is read, so the profile identity and the request identity carry it; a run without the
+    # option is explicitly on the default category.
+    import Structure_Parameters as _sp_risk
+    declared_risk = getattr(args, "risk_category", None)
+    _sp_risk.apply_risk_category(DEFAULT_RISK_CATEGORY if declared_risk is None else declared_risk)
     configure_case(case, profile)
+    # The concrete grade policy of this run (2026-11-14), set before the seed and the design space are built; a run
+    # without the option is explicitly on the default policy.
+    from Design import Concrete_Grades as _grades
+    declared_grades = getattr(args, "concrete_grades", None)
+    _grades.apply_policy(declared_grades)
+    # The beam minimum steel margin of this run (2026-11-11), set before the configuration is read so the request
+    # identity carries it; a run without the option is explicitly on the code minimum.
+    import Structure_Parameters as _sp
+    minimum_margin = getattr(args, "beam_min_rho_margin", None)
+    _sp.apply_beam_min_rho_margin(0.0 if minimum_margin is None else minimum_margin)
     cfg = DesignConfig.from_structure_parameters()
     ceiling, overrides = getattr(args, "beam_rho_practical_max", None), None
+    if minimum_margin:
+        overrides = {"rebar.rho_beam_min_margin": {"value": float(minimum_margin), "default": 0.0,
+                                                   "authorized_max": _sp.BEAM_MIN_RHO_MARGIN_MAX}}
+    if declared_grades is not None and declared_grades != _grades.DEFAULT_POLICY_ID:
+        overrides = {**(overrides or {}),
+                     "materials.concrete_grade_policy": {"value": declared_grades, "default": _grades.DEFAULT_POLICY_ID}}
+    if declared_risk is not None and declared_risk != DEFAULT_RISK_CATEGORY:
+        overrides = {**(overrides or {}),
+                     "demands.risk_category": {"value": declared_risk, "default": DEFAULT_RISK_CATEGORY}}
     if ceiling is not None:
         # Validated (at most the authorized ceiling) and recorded before the evaluation identity is taken.
-        overrides = {"rebar.rho_beam_practical_max": {"value": float(ceiling), "default": cfg.rebar.rho_beam_practical_max,
+        overrides = {**(overrides or {}),
+                     "rebar.rho_beam_practical_max": {"value": float(ceiling), "default": cfg.rebar.rho_beam_practical_max,
                                                       "authorized_max": BEAM_PRACTICAL_RATIO_AUTHORIZED_MAX}}
         cfg = with_beam_practical_ratio(cfg, ceiling)
     # The design-evidence profile (2026-11-01): validated, checked against this run's scope and applied before the
@@ -238,8 +350,60 @@ def prepare(args):
         design_evidence = profile_file.summary()
     else:
         design_evidence = evidence_profile.default_summary()
+    declared_redundancy = getattr(args, "redundancy_basis", None)
+    if declared_redundancy is not None and declared_redundancy != cfg.demands.redundancy_basis:
+        # Recorded with the run's other configuration overrides, before the evaluation identity is taken.
+        from dataclasses import replace as _replace
+        overrides = dict(overrides or {})
+        overrides["demands.redundancy_basis"] = {"value": declared_redundancy, "default": cfg.demands.redundancy_basis}
+        cfg = _replace(cfg, demands=_replace(cfg.demands, redundancy_basis=declared_redundancy))
+    declared_stability = getattr(args, "stability_beta_basis", None)
+    if declared_stability is not None and declared_stability != cfg.demands.stability_beta_basis:
+        # The stability basis of this run (2026-11-12), recorded with the other configuration overrides.
+        from dataclasses import replace as _replace_policy
+        overrides = dict(overrides or {})
+        overrides["demands.stability_beta_basis"] = {"value": declared_stability,
+                                                     "default": cfg.demands.stability_beta_basis}
+        cfg = _replace_policy(cfg, demands=_replace_policy(cfg.demands, stability_beta_basis=declared_stability))
+    declared_joints = getattr(args, "gravity_joint_basis", None)
+    if declared_joints is not None and declared_joints != cfg.capacity.gravity_joint_strength_basis:
+        # The strength basis of the gravity joint directions of this run (2026-11-14), recorded with the other
+        # configuration overrides before the evaluation identity is taken.
+        from dataclasses import replace as _replace_capacity
+        overrides = dict(overrides or {})
+        overrides["capacity.gravity_joint_strength_basis"] = {"value": declared_joints,
+                                                              "default": cfg.capacity.gravity_joint_strength_basis}
+        cfg = _replace_capacity(cfg, capacity=_replace_capacity(cfg.capacity, gravity_joint_strength_basis=declared_joints))
+    declared_forces = getattr(args, "drift_force_basis", None)
+    declared_factor = getattr(args, "drift_period_factor", None)
+    if (declared_forces is not None and declared_forces != cfg.demands.drift_force_basis) \
+            or (declared_factor is not None and declared_factor != cfg.demands.drift_period_factor):
+        # The drift force basis of this run (2026-11-13), recorded with the other configuration overrides.
+        from dataclasses import replace as _replace_forces
+        from Design.SMRF_Demands import drift_period_factor as _checked_factor
+        overrides = dict(overrides or {})
+        demands_now = cfg.demands
+        if declared_forces is not None and declared_forces != demands_now.drift_force_basis:
+            overrides["demands.drift_force_basis"] = {"value": declared_forces, "default": demands_now.drift_force_basis}
+            demands_now = _replace_forces(demands_now, drift_force_basis=declared_forces)
+        if declared_factor is not None and declared_factor != demands_now.drift_period_factor:
+            overrides["demands.drift_period_factor"] = {"value": declared_factor,
+                                                       "default": demands_now.drift_period_factor}
+            demands_now = _replace_forces(demands_now, drift_period_factor=declared_factor)
+        _checked_factor(demands_now)               # a factor outside (0, 1], or one without its basis, stops here
+        cfg = _replace_forces(cfg, demands=demands_now)
+    declared_lateral = getattr(args, "lateral_design_basis", None)
+    if declared_lateral is not None and declared_lateral != cfg.demands.lateral_design_basis:
+        # The lateral design basis of this run (2026-11-14), recorded with the other configuration overrides.
+        from dataclasses import replace as _replace_lateral
+        overrides = dict(overrides or {})
+        overrides["demands.lateral_design_basis"] = {"value": declared_lateral,
+                                                     "default": cfg.demands.lateral_design_basis}
+        cfg = _replace_lateral(cfg, demands=_replace_lateral(cfg.demands, lateral_design_basis=declared_lateral))
     grouping = mg.default_system_policy(case.get("seismic_site")) if args.grouping == "auto" else args.grouping
-    state, seed = gr.seed_from_sections(args.seed_column, args.seed_beam, policy_id=grouping)
+    state, seed = gr.seed_from_sections(args.seed_column, args.seed_beam, policy_id=grouping,
+                                        gravity_column=getattr(args, "seed_gravity_column", None),
+                                        gravity_beam=getattr(args, "seed_gravity_beam", None))
     space = ga.DesignSpace(state)
     if cfg.floor_analysis.slab_refinement is not None:
         # The profile's plan resolved on the seed's own floors (no solve): a plan the slab stage would refuse is refused

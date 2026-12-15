@@ -1,0 +1,10 @@
+# made by the program, not sources
+projects/
+catalog/
+__pycache__/
+*.partial
+settings.json
+
+# Keep the Markdown acceptance reports. Raw runs contain local paths and logs.
+acceptance/*/acceptance.json
+acceptance/*/console.log

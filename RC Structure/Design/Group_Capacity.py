@@ -416,7 +416,7 @@ def joint_transition(entry, column_hoops=None, column_axial=None):
     return column_transition(core.design,above.design,**kwargs,physical_context=context)
 
 
-def joint_shear(entry, axis, strengths, transition, beam_hoops, rule=JOINT_RULE_SFRS):
+def joint_shear(entry, axis, strengths, transition, beam_hoops, rule=JOINT_RULE_SFRS, gravity_basis=None, reconciled=False):
     """Vj against phi Vn for one joint and direction, from its real incident members.
 
     ``rule`` JOINT_RULE_SFRS: 18.8.4, beam steel at 1.25 fy and the column shear from the probable moments.
@@ -425,6 +425,11 @@ def joint_shear(entry, axis, strengths, transition, beam_hoops, rule=JOINT_RULE_
     strength row is the Table 18.8.4.3 classification of the same joint, at or below the Table 15.4.2.3 value
     in every row, so the Chapter 15 nominal strength is conservative. The strength reduction factor is
     0.75 for Chapter 15 (15.4.2.2 / Table 21.2.1(b)), 0.85 for SMRF joints (21.2.4.4).
+
+    ``gravity_basis`` (2026-11-14, Design.Config.CapacityPolicy.gravity_joint_strength_basis): under
+    cd.GRAVITY_JOINT_CHAPTER_15_TABLE the coefficient of a JOINT_RULE_GRAVITY direction is the Chapter 15 table's own
+    value for the same classification, and the result says so (its capacity basis, the coefficient, the Table 18.8.4.3
+    row it replaces). None or the default keeps the row above; a JOINT_RULE_SFRS direction never reads it.
     """
     phi = JOINT_SHEAR_PHI[rule]  # Reject unknown rules instead of treating them as gravity directions.
     core, beams = entry["core"].design, entry["beams"][axis]
@@ -484,6 +489,19 @@ def joint_shear(entry, axis, strengths, transition, beam_hoops, rule=JOINT_RULE_
         column_clear, None if transverse_design is None else (transverse_design.top_bars, transverse_design.bot_bars),
         None if hoops is None else hoops.get("bar_size"), continuity)
     gamma = classification["gamma"]
+    capacity_basis, declared_basis = JOINT_SHEAR_BASES[rule], {}
+    if rule == JOINT_RULE_GRAVITY and cd.gravity_joint_strength_basis_id(gravity_basis) == cd.GRAVITY_JOINT_CHAPTER_15_TABLE:
+        from Design.SMRF_Joints import CHAPTER_15_TABLE_BASIS
+        row = gamma
+        key = (classification["column"]["state"], classification["beam"]["state"], classification["confinement"]["confined"])
+        gamma = cd.JOINT_SHEAR_GAMMA_CHAPTER_15[key]
+        table = cd.CHAPTER_15_JOINT_TABLE_ACI_318_19 if reconciled else cd.CHAPTER_15_JOINT_TABLE
+        classification = {**classification, "table": table, "gamma": gamma,
+                          "gamma_basis": (f"{table}: column {key[0]}, beam {key[1]}, "
+                                          f"{'confined' if key[2] else 'not confined'} -> gamma {gamma:g} "
+                                          f"(Table 18.8.4.3 row of the same joint: {row:g})")}
+        capacity_basis = CHAPTER_15_TABLE_BASIS
+        declared_basis = {"gravity_joint_strength_basis": cd.GRAVITY_JOINT_CHAPTER_15_TABLE, "table_18_8_4_3_row_gamma": row}
     parallel = len(beams) if bw >= cd.CONFINING_BEAM_WIDTH_RATIO * width else 0
     perpendicular = (len(transverse) if transverse_design is not None
                      and transverse_design.b_in >= cd.CONFINING_BEAM_WIDTH_RATIO * depth else 0)
@@ -505,7 +523,7 @@ def joint_shear(entry, axis, strengths, transition, beam_hoops, rule=JOINT_RULE_
             "beams_in_direction": len(beams), "beams_perpendicular": len(transverse),
             "beam_face_forces_kip": forces, "column_shear_kip": vcol, "hogging_beam_tag": hogging_beam,
             "probable_face_forces_complete": True, "column_shear_consistent_with_mpr": True,
-            "nominal_vn_kip": vn, "capacity_basis": JOINT_SHEAR_BASES[rule],
+            "nominal_vn_kip": vn, "capacity_basis": capacity_basis,
             'joint_area_dimensions_in': {'parallel': area_depth, 'transverse': area_width},
             'joint_area_basis': 'lesser actual lower/upper section; original classification retained; physical confinement checked separately',
             "rule": rule, "clause": JOINT_RULE_CLAUSE[rule], "steel_stress_factor": steel_factor,
@@ -519,7 +537,7 @@ def joint_shear(entry, axis, strengths, transition, beam_hoops, rule=JOINT_RULE_
             "unevaluated_evidence": classification["unevaluated_evidence"],
             "confined_faces": parallel + perpendicular, "joint_core_in": {"depth": depth, "width": width, "fc_ksi": core.fc_ksi},
             "aj_in2": aj, "vj_kip": vj, "phi": phi, "phi_vn_kip": phi * vn, "passes": vj <= phi * vn,
-            "slab_steel_in_tension_included": True}
+            "slab_steel_in_tension_included": True, **declared_basis}
 
 
 def joint_anchorage(entry, axis, column_hoop_bar):
@@ -874,6 +892,14 @@ def build_group_capacity_design(actions, expected_ids, cfg, transfers=None, stat
     column_axial = {gid:max((row["axial_max_kip"] for per_story in data.get("stories",{}).values()
                             for row in per_story.values()),default=None) for gid,data in columns.items()}
     inventory = joint_inventory(state)
+    # The strength basis of the gravity joint directions of this run (2026-11-14); a configuration without it is on
+    # the earlier rule.
+    gravity_basis = cd.gravity_joint_strength_basis_id(
+        getattr(getattr(cfg, "capacity", None), "gravity_joint_strength_basis", None))
+    # The 2026-11-14 ACI 318-19 reconciliation of the strings, under the corrected design basis only (replay of records
+    # saved under the earlier basis keeps their evidence; Design.Perimeter_Systems.reconciled_gravity_rules).
+    from Design.Perimeter_Systems import reconciled_gravity_rules
+    reconciled = reconciled_gravity_rules(cfg)
     strengths = {tag: beam_probable_strengths(state.member(tag))
                  for gid, group in state.groups.items() if group["member_type"] != "column" for tag in group["member_tags"]}
     joint_types, transitions = {}, {}
@@ -912,7 +938,8 @@ def build_group_capacity_design(actions, expected_ids, cfg, transfers=None, stat
             aggregate['joints'] = sorted({j for item in aggregate['contexts'].values() for j in item['joints']})
             aggregate['supported'] = all(item['supported'] for item in aggregate['contexts'].values())
             aggregate['physically_verified'] = all(item.get('physically_verified', False) for item in aggregate['contexts'].values())
-        shear = {axis: joint_shear(entry, axis, strengths, transition, beam_hoops, joint_rule(entry, axis, state))
+        shear = {axis: joint_shear(entry, axis, strengths, transition, beam_hoops, joint_rule(entry, axis, state),
+                                   gravity_basis=gravity_basis, reconciled=reconciled)
                  for axis in ("x", "y") if entry["beams"][axis]}
         hoop_bar = (columns[entry["core"].group_id]["hoops"] or {}).get("bar_size")
         joint_types[type_id] = {
@@ -1022,14 +1049,20 @@ def build_group_capacity_design(actions, expected_ids, cfg, transfers=None, stat
         for axis, item in kind["shear"].items():
             checks.append(make_check("joint.shear_screen", item["clause"], item["vj_kip"], item["phi_vn_kip"], "<=", "kip", item["id"],
                                      details={"rule": item["rule"], "beam_moment_basis": item["beam_moment_basis"]}))
+            # The table the coefficient comes from (2026-11-14): ACI 318-19 Table 15.4.2.3 for a gravity direction under
+            # the Chapter 15 basis, Table 18.8.4.3 otherwise.
+            table_clause = ("ACI 318-19 Table 15.4.2.3; 15.2.6-15.2.8"
+                            if reconciled and (item.get("classification") or {}).get("table") == cd.CHAPTER_15_JOINT_TABLE_ACI_318_19
+                            else "ACI 318-19 Table 18.8.4.3; 15.2.6-15.2.8")
             if item["evidence_complete"]:
-                checks.append(make_check("joint.classification_evidence", "ACI 318-19 Table 18.8.4.3; 15.2.6-15.2.8", 1, 1, "==",
+                checks.append(make_check("joint.classification_evidence", table_clause, 1, 1, "==",
                                          location=item["id"], details={"gamma_basis": item["gamma_basis"],
                                                                        "scope": "declared detailing intent and the declared "
                                                                                 "transition; the drawn cage is independent verification"}))
             else:
-                checks.append(not_evaluated("joint.classification_evidence", "ACI 318-19 Table 18.8.4.3; 15.2.6-15.2.8",
-                                            f"Table 18.8.4.3 inputs rest on evidence not supplied "
+                checks.append(not_evaluated("joint.classification_evidence", table_clause,
+                                            ("the joint classification inputs" if reconciled else "Table 18.8.4.3 inputs")
+                                            + f" rest on evidence not supplied "
                                             f"({', '.join(item['unevaluated_evidence'])}); gamma {item['gamma']:g} is the "
                                             "conservative row, not a verified classification", item["id"]))
         for axis, item in kind["anchorage"].items():
@@ -1094,6 +1127,7 @@ def build_group_capacity_design(actions, expected_ids, cfg, transfers=None, stat
             "transitions": transitions, "scwb": scwb, "splices": splices, "transition_splices": couplers, "transverse": hoops,
             "gravity_frame": gravity,"beam_torsion":torsion,"common_torsion_input":common_torsion,
             "joint_rules": {type_id: {axis: item["rule"] for axis, item in kind["shear"].items()} for type_id, kind in joint_types.items()},
+            **({} if gravity_basis == cd.GRAVITY_JOINT_ROW_18_8_4_3 else {"gravity_joint_strength_basis": gravity_basis}),
             "joint_evidence": {"beam_capacity_shear": [m for data in beams.values() for m in data["governing_members"]],
                                "joint_shear": [item for kind in joint_types.values() for item in kind["shear"].values()]},
             "checks": checks, "accepted": all(c["status"] == "pass" for c in checks)}

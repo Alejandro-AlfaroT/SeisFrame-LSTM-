@@ -310,6 +310,35 @@ def composite_beam_strengths(beam, slab, layout, geometry, axis, position, flang
     }
 
 
+def sagging_steel_couple(family, beam_depth_in, beam_fy_ksi, *, slab_developed=True):
+    """Sagging steel couple of a beam from its composite_beam_strengths record (beam component study, 2026-11-26).
+
+    The bottom bars at yield times their distance to the yield-force centroid of the top-face steel: the beam's top
+    bars and, where ``slab_developed``, the slab mats inside the flange. It is the moment at which a slab beam was
+    measured to yield in sagging after a hogging excursion had opened the flange cracks; the section-function sagging
+    strength (mn_positive) is reached only at large rotation. Reads the record; changes nothing in it. None when a
+    face has no steel.
+    """
+    rows = family["bar_rows"]
+    bottom_bars = sum(r["bars"] for r in rows["bottom"])
+    top_bars = sum(r["bars"] for r in rows["top"])
+    if bottom_bars <= 0 or top_bars <= 0:
+        return None
+    area = family["steel_area_in2"]["bottom"] / bottom_bars            # one bar size on both faces of the beam
+    bottom_force = family["steel_area_in2"]["bottom"] * beam_fy_ksi
+    bottom_depth = beam_depth_in - sum(r["bars"] * r["elevation_from_face_in"] for r in rows["bottom"]) / bottom_bars
+    top_face = [(r["elevation_from_face_in"], r["bars"] * area * beam_fy_ksi) for r in rows["top"]]
+    if slab_developed:
+        top_face += [(layer["depth_in"], layer["area_in2"] * family["slab_steel_fy_ksi"])
+                     for layer in family["slab_layers_from_top"]]
+    force = sum(f for _, f in top_face)
+    centroid = sum(y * f for y, f in top_face) / force
+    lever = bottom_depth - centroid
+    return {"moment_kip_in": bottom_force * lever, "lever_arm_in": lever, "bottom_yield_force_kip": bottom_force,
+            "top_face_yield_force_kip": force, "top_face_centroid_from_top_in": centroid,
+            "slab_mats_counted": bool(slab_developed and family["slab_layers_from_top"])}
+
+
 _BAR_DIAMETER = {3: 0.375, 4: 0.5, 5: 0.625, 6: 0.75, 7: 0.875, 8: 1.0, 9: 1.128, 10: 1.27, 11: 1.41}
 
 

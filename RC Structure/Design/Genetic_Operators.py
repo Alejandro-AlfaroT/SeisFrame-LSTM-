@@ -133,15 +133,85 @@ v11 (2026-11-08, stiffness-sized drift steps; declared run policies, the earlier
       are: with beam flexure the only failure family, a is v1's. A key counts as addressed when any of its
       proposals is an eligible pool genome, so a drift key whose sized step equals a beam jump leaves a at v1's
       until that genome is drawn. The pool and its scores are v1's.
+
+v12 (2026-11-08):
+
+  stiffness_sized_v2 (ctx["guided_policy"]["drift_jump"]). v1's H5 plus the existing concrete grades and the
+      governing row. Every H5 route also proposes one rung of each target's concrete family (the beam family for
+      the beams bounding the story, the SFRS column family for its columns; a family gene changes every group it
+      names). At u >= DRIFT_SIZED_TRIGGER each target gene adds one sized option, sized on the largest failing
+      utilization of the same reason and axis over every story the gene reaches (guided_alternatives collects the
+      parent's rows: drift_rows), not on the drawn row alone; a grade option is the smallest higher grade of the
+      family whose concrete modulus ratio (Structure_Parameters.concrete_ec_ksi) reaches that utilization, else
+      the highest. The estimate is recorded with the option and never read as a pass; the evaluation decides.
+  Joint route core_and_column_above_v1 (ctx["guided_policy"]["joint_route"]; core_only, the default, keeps v11).
+      At a joint shear failure whose column above is smaller than the joint core, H4 also gives the column above one
+      square step: the effective joint area is the smaller section's.
+  cycle_repair_alternatives. Single-gene proposals for the rules every tried state of an unresolved reinforcement
+      cycle leaves unmet (beam unit: depth and width steps; column unit: square section step and family grade step).
+
+v13 (2026-11-11, after the ten-building run of that day; declared run policies, the earlier rules remain):
+
+  stiffness_sized_v3 (ctx["guided_policy"]["drift_jump"]). v2's H5 with the section first: on a story drift or
+      stability route no concrete grade is proposed while any target of the route (the story's SFRS columns, the
+      beams of the floors that bound it) has a larger section of its lever's direction left; each grade step is
+      recorded as withheld (section_step_available). With every target section at its catalog end the grades are
+      proposed as in v2. In that run a deeper frame beam moved the governing drift ratio by a median factor of
+      0.86 and a frame column grade by 0.98 (read from the run, not a property of the method).
+  Companion columns (ctx["guided_policy"]["beam_companion"] == scwb_sized_v1; none, the default, keeps v12). A
+      guided depth or width step of an SFRS beam size gene (local, demand-sized or stiffness-sized; never R1) whose
+      parent has a failing flexural row on one of the gene's groups takes with it the SFRS column size gene of every
+      joint core those groups frame into. The beam will be reinforced toward its demand, so its nominal strength is
+      taken to rise by its largest failing flexural utilization u_b; where the parent's strong-column row of those
+      cores also fails at u_c the columns already lack that much. The companion is the smallest larger square option
+      whose section strength ratio (h_new / h_old)^3, the flexural strength of a square column at an unchanged steel
+      ratio, reaches u_b * max(1, u_c), else the largest. It depends on the parent and the gene only, so one beam
+      step is one genome whatever diagnostic proposes it. The proposal keeps its one requested gene; the companions
+      are listed on the proposal and its origins and reported by ``finalize`` as companion_changes, apart from the
+      induced changes of the profile repair. An estimate that chooses the column size, never a pass.
+
+v14 (2026-11-14, after the 300-building run of 2026-11-13; a declared run policy, the earlier rules remain):
+
+  Joint route column_step_removed_v1 (ctx["guided_policy"]["joint_route"]). Where the column above a joint is
+      smaller than the joint core, the joint shear check uses the smaller section (Group_Capacity.joint_shear) and
+      the Table 18.8.4.3 row of a column that is not continuous (SMRF_Transitions, the conservative branch of a
+      reduced column). At a joint shear failure of such a joint H4 proposes the column above at the core's own
+      size, one requested gene (lever column_to_core; the origin names both groups), and the core's family grade.
+      The core's own size step is withheld (column_size_step): a larger core changes neither the area nor the
+      row of that joint. With no smaller column above, the proposals are core_only's. In the returned outputs
+      of that run, buildings of four stories or more at the highest hazard, 6 of 884 evaluations with a frame
+      column size step were accepted and 47 of 984 without (read from the run, not a property of the method).
+      The evaluation decides; the proposal is never read as a pass.
+
+v15 (2026-11-14, owner decision of the same day; a declared run policy, the earlier rules remain):
+
+  Column order grade_first_v1 (ctx["guided_policy"]["column_order"]; both_offered_v1, the default, keeps v14).
+      Where a failing column is offered its own size step together with its family's grade step (H1, the column
+      rows of H2 and H3, H4 on joint shear), the size step is withheld (grade_step_available) while that family
+      has a higher grade left: the concrete strength is raised before the section grows. At the top grade the size
+      step is proposed as before. The drift and stability route H5 is untouched (the section is its stiffness
+      lever), as are the column moves that answer geometry: the lanes of a threading blockage, the through-bar
+      depth and hook rows of H4, and the column above taking the size of the joint core.
+
+v16 (2026-11-14, after the first searches under that order; a further declared policy, the earlier ones remain):
+
+  Column order grade_first_v2. grade_first_v1, and: where the parent has a failing strength row (column_pm or
+      column_line_exhausted) for a column of a grade family, a threading blockage at a core of that family proposes
+      the family's grade step and withholds the core's size steps (grade_step_available), while the family has a
+      higher grade left. Such a cage is heavy because its concrete is weak; a larger column answers the row and
+      leaves the cause. Without such a strength row the threading levers are the earlier ones (a cage at minimum
+      steel is not helped by stronger concrete). The strength rows come from the parent's diagnostics
+      (guided_alternatives, ctx["strength_short_columns"]); a route called without them is grade_first_v1.
 """
 from __future__ import annotations
 
 import copy
 
+import Structure_Parameters as sp
 from Design import Genetic_Jumps as jumps
 from Design.Genetic_Diagnostics import RULES, digest, finite
 
-VERSION = "seisframe_ga_operators_v11"
+VERSION = "seisframe_ga_operators_v16"
 OPERATORS = ("H1", "H2", "H3", "H4", "H5", "R1")
 UNIFORM = "uniform_operator_v1"
 SEVERITY_WEIGHTED = "severity_weighted_v1"
@@ -155,7 +225,37 @@ PREFERENCE_VERSION_V2 = "severe_demand_sized_preference_guarded_v1"
 # Drift steps of H5 (v11): "none" keeps the one-step H5; stiffness_sized_v1 adds the bounded larger option.
 DRIFT_NONE = "none"
 DRIFT_SIZED = "stiffness_sized_v1"
-DRIFT_POLICIES = (DRIFT_NONE, DRIFT_SIZED)
+DRIFT_SIZED_V2 = "stiffness_sized_v2"     # v1 plus the concrete grades and the governing row (v12)
+DRIFT_SIZED_V3 = "stiffness_sized_v3"     # v2 with the grades held back while the route has a larger section left (v13)
+DRIFT_POLICIES = (DRIFT_NONE, DRIFT_SIZED, DRIFT_SIZED_V2, DRIFT_SIZED_V3)
+DRIFT_SIZED_POLICIES = (DRIFT_SIZED, DRIFT_SIZED_V2, DRIFT_SIZED_V3)
+DRIFT_GOVERNING_POLICIES = (DRIFT_SIZED_V2, DRIFT_SIZED_V3)   # the grades and the governing row of v12
+# Companion columns of a guided beam step (v13): none (v12) or scwb_sized_v1.
+COMPANION_NONE = "none"
+COMPANION_SCWB = "scwb_sized_v1"
+COMPANION_POLICIES = (COMPANION_NONE, COMPANION_SCWB)
+COMPANION_REASONS = ("beam_flexure", "beam_lane_limited_strength", "beam_threading_constrained_strength")
+COMPANION_LEVERS = ("depth", "width")
+COMPANION_STRENGTH = "square column section strength at an unchanged steel ratio, h^3"
+DRIFT_REASONS = ("story_drift", "story_stability")
+# H4 at a column reduction: core_only (v11), core_and_column_above_v1 (v12) or column_step_removed_v1 (v14).
+JOINT_ROUTE_CORE = "core_only"
+JOINT_ROUTE_ABOVE = "core_and_column_above_v1"
+JOINT_ROUTE_STEP = "column_step_removed_v1"
+JOINT_ROUTE_POLICIES = (JOINT_ROUTE_CORE, JOINT_ROUTE_ABOVE, JOINT_ROUTE_STEP)
+COLUMN_TO_CORE = "column_to_core"       # (v14) the column above a joint takes the size of the joint core
+# Order of a failing column's own levers (v15): both_offered_v1 (v14 and before: the size step and the family grade
+# step are both proposed) or grade_first_v1 (the size step is withheld while the family has a higher grade left).
+COLUMN_ORDER_BOTH = "both_offered_v1"
+COLUMN_ORDER_GRADE_FIRST = "grade_first_v1"
+COLUMN_ORDER_GRADE_FIRST_V2 = "grade_first_v2"     # (v16) v1, and at a threading blockage of a column short of strength
+COLUMN_ORDER_POLICIES = (COLUMN_ORDER_BOTH, COLUMN_ORDER_GRADE_FIRST, COLUMN_ORDER_GRADE_FIRST_V2)
+COLUMN_ORDER_GRADE_FIRST_POLICIES = (COLUMN_ORDER_GRADE_FIRST, COLUMN_ORDER_GRADE_FIRST_V2)
+# The rows that say a column is short of its own strength (v16): its cage is then set by its concrete.
+STRENGTH_SHORT_REASONS = ("column_pm", "column_line_exhausted")
+# Repair children of unresolved reinforcement cycles (v12).
+CYCLE_REPAIR_LEVERS = {"beam": ("depth", "width"), "column": ("column_up", "grade_up")}
+CYCLE_REPAIR_REASON = "reinforcement_cycle_shortfall"
 DRIFT_SIZED_TRIGGER = 1.25       # the drift or stability utilization from which H5 adds a stiffness-sized option
 DRIFT_SIZED_REACH = "lever_direction_catalog"   # a sized step reaches any larger option of its lever's direction
 DRIFT_TARGET = 1.0               # drift estimates aim at the limit itself
@@ -265,7 +365,7 @@ def route(ctx, diagnostic):
             wanted = None if target is None else (tuple(target) if kind == "size" else target)
             choices = [x for x in options if x == wanted and jumps.in_direction(lever, old, x)]
         elif drift:
-            wanted = None if target is None else tuple(target)
+            wanted = None if target is None else (tuple(target) if kind == "size" else target)
             choices = [x for x in options if x == wanted and drift_direction(lever, old, x)]
         elif lever == "grade_up":
             higher = [x for x in options if x > old]
@@ -273,8 +373,9 @@ def route(ctx, diagnostic):
         elif lever == "column_up":
             larger = [x for x in options if x[0] == x[1] and x[0] > old[0] and x[1] > old[1]]
             choices = [min(larger)] if larger else []
-        elif lever in ("column_lanes", "transition_lanes"):
-            # The look-ahead size itself, only when it is a legal larger square option of this gene.
+        elif lever in ("column_lanes", "transition_lanes", COLUMN_TO_CORE):
+            # The named size itself (a look-ahead size; under column_to_core the joint core's), only when it is a
+            # legal larger square option of this gene.
             choices = [x for x in options if target is not None and x == tuple(target) and x[0] == x[1]
                        and x[0] > old[0] and x[1] > old[1]]
         else:
@@ -290,7 +391,14 @@ def route(ctx, diagnostic):
         for target in choices:
             raw = list(ctx["genome"])
             raw[index] = options.index(target)
+            # (v13) The columns a guided beam size step takes with it under the declared companion policy.
+            companions = beam_companions(ctx, gene) if lever in COMPANION_LEVERS else []
+            for item in companions:
+                raw[item["index"]] = item["allele"]
+            shown = [{k: v for k, v in item.items() if k not in ("index", "allele")} for item in companions]
             origin = {"diagnostic_id": d["id"], "reason": reason, "operator": operator, "target_group": gid, "lever": lever}
+            if shown:
+                origin["companions"] = copy.deepcopy(shown)
             if transition is not None:
                 origin["transition"] = dict(transition)
             if jump is not None:
@@ -304,7 +412,31 @@ def route(ctx, diagnostic):
                                "origins": [origin],
                                "requested_gene": gene["name"], "from": old, "to": target,
                                "requested_scope_groups": list(gene["groups"]),
-                               "synthetic_diagnostic": d.get("synthetic") is True})
+                               "synthetic_diagnostic": d.get("synthetic") is True,
+                               **({"companions": shown} if shown else {})})
+
+    column_order = (ctx.get("guided_policy") or {}).get("column_order")
+    grade_first = column_order in COLUMN_ORDER_GRADE_FIRST_POLICIES
+    strength_short = (set(ctx.get("strength_short_columns") or []) if column_order == COLUMN_ORDER_GRADE_FIRST_V2
+                      else set())
+
+    def grade_before_lanes(core):
+        """(v16) Whether a threading blockage at ``core`` takes its family's grade step in place of a larger column:
+        a column of the core's grade family is short of its own strength in this parent, and the family has a higher
+        grade left."""
+        if not strength_short:
+            return False
+        _index, gene, _options, _old, higher = steps(core, "grade_up")
+        return bool(higher) and any(group in strength_short for group in gene["groups"])
+
+    def column_step(gid):
+        """(v15) A failing column's own size step, beside its family grade step: proposed, or under grade_first_v1
+        withheld while that family has a higher grade left."""
+        if grade_first and steps(gid, "grade_up")[4]:
+            withhold(gid, "column_up", "grade_step_available: the column's family has a higher concrete grade left, "
+                                       "which is raised before the section grows")
+        else:
+            add(gid, "column_up")
 
     def threading_levers(gid, axis, named, cores, sized, transitions, consistent, missing):
         """The column levers of a threading blockage, shared by every trigger that carries one. ``named``: the cores
@@ -329,6 +461,13 @@ def route(ctx, diagnostic):
                 if core not in sized:
                     withhold(core, "column_up", "transition_only: the core cage admits the bars; its growth does not "
                                                 "open the transition joint")
+                    continue
+                if grade_before_lanes(core):
+                    # (v16) The cage blocks because the column is short of strength: its concrete first.
+                    withhold(core, "column_up", "grade_step_available: a column of the core's grade family is short of "
+                                                "its own strength in this design, so the cage that blocks is set by its "
+                                                "concrete, which is raised before the section grows")
+                    add(core, "grade_up")
                     continue
                 add(core, "column_up")
                 if isinstance(lookahead.get(core), (list, tuple)) and len(lookahead[core]) == 2:
@@ -487,7 +626,7 @@ def route(ctx, diagnostic):
         if not targets or any(g not in groups or groups[g]["member_type"] != "column" for g in targets):
             return stop("invalid_connected_column_inventory")
         for gid in sorted(set(targets)):
-            add(gid, "column_up")
+            column_step(gid)
             add(gid, "grade_up")
     elif operator in ("H2", "H3"):
         gid = d.get("group_id")
@@ -501,7 +640,7 @@ def route(ctx, diagnostic):
                 withhold(gid, "column_up", "cage_at_minimum_ratio: a larger section raises the probable-moment "
                                            "shear faster than the section limit")
             else:
-                add(gid, "column_up")
+                column_step(gid)
             add(gid, "grade_up")
         else:
             if not member_type.startswith("beam_"):
@@ -573,9 +712,34 @@ def route(ctx, diagnostic):
                     return stop("ambiguous_geometric_bottleneck")
                 add(gid, d["blocked_dimension"])
     elif operator == "H4":
-        add(kind["core_group"], "column_up")
-        if reason == "joint_shear":
-            add(kind["core_group"], "grade_up")
+        core, above = kind["core_group"], kind.get("column_above_group")
+        joint_route = (ctx.get("guided_policy") or {}).get("joint_route")
+        # The effective joint area is the smaller of the core and the column above (Group_Capacity.joint_shear).
+        stepped = (reason == "joint_shear" and above in groups and above != core
+                   and groups[above]["member_type"] == "column"
+                   and any(a < c for a, c in zip(_size_of(ctx, above), _size_of(ctx, core))))
+        if stepped and joint_route == JOINT_ROUTE_STEP:
+            # (v14) A smaller column above: the joint is checked on the smaller section and on the row of a column
+            # that is not continuous, so the core's own size step changes neither. The column above takes the
+            # core's size as one requested gene (an equal size above is within the nonincreasing-upward order);
+            # the core keeps its family grade step.
+            withhold(core, "column_up", "column_size_step: the column above is smaller, so the joint is checked on "
+                                        "its section and on the row of a column that is not continuous; a larger "
+                                        "core changes neither")
+            add(core, "grade_up")
+            add(above, COLUMN_TO_CORE, _size_of(ctx, core),
+                transition={"core_group": core, "above_group": above, "band": "upper_band"})
+        else:
+            if reason == "joint_shear":
+                column_step(core)                 # (v15) beside the grade step below; the other H4 rows are geometry
+            else:
+                add(core, "column_up")
+            if reason == "joint_shear":
+                add(core, "grade_up")
+                # Under the declared joint route core_and_column_above_v1 a smaller column above takes its own
+                # square step (v12), within the nonincreasing-upward repair.
+                if stepped and joint_route == JOINT_ROUTE_ABOVE:
+                    add(above, "column_up")
     elif operator == "H5":
         story, axis = d.get("story"), d.get("axis")
         if type(story) is not int or axis not in ("x", "y"):
@@ -588,19 +752,49 @@ def route(ctx, diagnostic):
             return stop("no_eligible_sfrs_band")
         for gid in targets:
             add(gid, "column_up" if groups[gid]["member_type"] == "column" else "depth")
-        severity_u = utilization(d)
-        if ((ctx.get("guided_policy") or {}).get("drift_jump", DRIFT_NONE) == DRIFT_SIZED and severity_u is not None
-                and severity_u >= DRIFT_SIZED_TRIGGER):
-            # A bounded stiffness-sized option per target gene (v11): the estimate chooses the option only.
-            base["drift_sized"] = []
+        policy = (ctx.get("guided_policy") or {}).get("drift_jump", DRIFT_NONE)
+        # (v13) stiffness_sized_v3: the concrete grades are held back while any target of this route still has a
+        # larger section of its lever's direction (the section is the stiffness lever, the grade the reserve).
+        held = set()
+        if policy == DRIFT_SIZED_V3 and any(
+                steps(gid, "column_up" if groups[gid]["member_type"] == "column" else "depth")[4] for gid in targets):
+            held = set(targets)
+        if policy in DRIFT_GOVERNING_POLICIES:
+            # The existing concrete grades of the targets' families (v12): one rung of each family gene.
             for gid in targets:
-                lever = "column_up" if groups[gid]["member_type"] == "column" else "depth"
-                sized = stiffness_sized_option(ctx, gid, lever, severity_u)
-                base["drift_sized"].append({"group": gid, "lever": lever,
-                                            "outcome": None if sized is None else sized["outcome"],
-                                            "to": None if sized is None else sized["option"]})
+                if gid in held:
+                    withhold(gid, "grade_up", "section_step_available: a larger section is left on the route, so the "
+                                              "concrete grade is held back")
+                else:
+                    add(gid, "grade_up")
+        severity_u = utilization(d)
+        if policy in DRIFT_SIZED_POLICIES and severity_u is not None and severity_u >= DRIFT_SIZED_TRIGGER:
+            # A bounded stiffness-sized option per target gene (v11; v12 adds the grades and sizes on the governing
+            # row of the gene's stories): the estimate chooses the option only.
+            base["drift_sized"] = []
+            levers = [(gid, "column_up" if groups[gid]["member_type"] == "column" else "depth") for gid in targets]
+            if policy in DRIFT_GOVERNING_POLICIES:
+                levers += [(gid, "grade_up") for gid in targets if gid not in held]
+            seen = set()
+            for gid, lever in levers:
+                governing = governing_drift(ctx, d, gid, lever) if policy in DRIFT_GOVERNING_POLICIES else None
+                sized_on = severity_u if governing is None else max(severity_u, governing)
+                sized = stiffness_sized_option(ctx, gid, lever, sized_on)
+                entry = {"group": gid, "lever": lever, "outcome": None if sized is None else sized["outcome"],
+                         "to": None if sized is None else sized["option"]}
+                if policy in DRIFT_GOVERNING_POLICIES:
+                    gene = _gene_of(ctx, gid, lever)
+                    if (gene, lever) in seen:
+                        continue                       # a family gene the route already sized (one record each)
+                    seen.add((gene, lever))
+                    entry.update(gene=gene, row_utilization=severity_u, governing_utilization=governing,
+                                 sized_on_utilization=sized_on)
+                base["drift_sized"].append(entry)
                 if sized is not None and sized["option"] is not None:
-                    add(gid, lever, target=sized["option"], drift=sized["estimate"])
+                    estimate = dict(sized["estimate"])
+                    if policy in DRIFT_GOVERNING_POLICIES:
+                        estimate.update(row_utilization=severity_u, governing_utilization=governing)
+                    add(gid, lever, target=sized["option"], drift=estimate)
     unique = {}
     for p in candidates:
         key = tuple(p["requested_genome"])
@@ -613,9 +807,194 @@ def route(ctx, diagnostic):
             "reason": "eligible_alternatives" if proposals else "no_legal_move", "proposals": proposals}
 
 
+def _size_of(ctx, gid):
+    """(width, depth) of a group's size gene allele in the parent's genome."""
+    index, gene = next((i, g) for i, g in enumerate(ctx["genes"]) if g["kind"] == "size" and gid in g["groups"])
+    return tuple(gene["options"][ctx["genome"][index]])
+
+
+def _gene_of(ctx, gid, lever):
+    kind = "grade" if lever == "grade_up" else "size"
+    return next((g["name"] for g in ctx["genes"] if g["kind"] == kind and gid in g["groups"]), None)
+
+
+def governing_drift(ctx, d, gid, lever):
+    """(v12) The largest failing utilization of ``d``'s reason and axis among the parent's rows (ctx drift_rows) over
+    every story the lever's gene reaches: a column group its stories, a beam group the two stories each of its
+    floors bounds; a family grade gene every story its groups reach. None without the parent's rows."""
+    rows = ctx.get("drift_rows")
+    kind = "grade" if lever == "grade_up" else "size"
+    gene = next((g for g in ctx["genes"] if g["kind"] == kind and gid in g["groups"]), None)
+    if not isinstance(rows, dict) or gene is None:
+        return None
+    stories = set()
+    for group in gene["groups"]:
+        g = ctx["groups"].get(group) or {}
+        levels = set(g.get("stories_or_floors") or [])
+        if g.get("member_type") == "column":
+            stories |= levels
+        elif str(g.get("member_type", "")).startswith("beam_"):
+            stories |= levels | {f + 1 for f in levels}
+    values = [u for (reason, axis, story), u in rows.items()
+              if reason == d.get("reason") and axis == d.get("axis") and story in stories]
+    return max(values) if values else None
+
+
+def _routable(ctx, d):
+    """Whether ``route`` would act on ``d`` (its evidence gates, before any lever): bound to the parent and basis, a
+    valid applicable failure of a mapped reason with its dependencies shown and a defensible numeric check that the
+    status does not contradict."""
+    if d.get("parent_identity") != ctx.get("parent_identity") or d.get("basis_identity") != ctx.get("basis_identity"):
+        return False
+    if d.get("status") != "fail" or d.get("applicable") is not True or d.get("evidence_valid") is not True:
+        return False
+    if not d.get("id") or d.get("reason") not in RULES:
+        return False
+    if any((d.get("dependencies") or {}).get(k) is not True for k in RULES[d["reason"]][1]):
+        return False
+    a, b, comparison = d.get("demand"), d.get("capacity"), d.get("comparison")
+    if not finite(a) or not finite(b) or comparison not in ("<=", ">=", "==") or not d.get("units"):
+        return False
+    return not {"<=": a <= b, ">=": a >= b, "==": a == b}[comparison]
+
+
+def _local_choices(ctx, gid, lever):
+    """(index, gene, options, old value, the lever's local steps) of one group's gene in the parent's genome."""
+    kind = "grade" if lever == "grade_up" else "size"
+    index, gene = next((i, g) for i, g in enumerate(ctx["genes"]) if g["kind"] == kind and gid in g["groups"])
+    options = [tuple(o) if kind == "size" else o for o in gene["options"]]
+    old = options[ctx["genome"][index]]
+    if lever == "grade_up":
+        higher = [x for x in options if x > old]
+        return index, gene, options, old, ([min(higher)] if higher else [])
+    if lever == "column_up":
+        larger = [x for x in options if x[0] == x[1] and x[0] > old[0] and x[1] > old[1]]
+        return index, gene, options, old, ([min(larger)] if larger else [])
+    return index, gene, options, old, frontier(options, old, lever)
+
+
+def cycle_repair_alternatives(ctx, rules):
+    """(v12) Single-gene repair proposals for the selection rules every tried state of an unresolved reinforcement
+    cycle leaves unmet (Grouped_Design.cycle_diagnosis). 'beam:<unit>:<status>' takes the local depth and width steps
+    of the unit's beam size genes (the room its cage lacks); 'column:<unit>:<status>' the next larger square section of
+    each of the unit's column size genes and the next grade of their concrete family. A unit is a size gene's name or
+    the last part of it (a family of bands, such as sfrs_column), and the rule's member type filters the genes.
+    Returns {"proposals": distinct genomes in sorted order, "unmatched": rules naming no gene}; an estimate of
+    nothing: the full evaluation decides."""
+    validate_context(ctx)
+    found, unmatched = {}, []
+    for rule in sorted(set(rules)):
+        parts = rule.split(":")
+        member = parts[0] if len(parts) >= 3 else None
+        if member not in CYCLE_REPAIR_LEVERS:
+            unmatched.append(rule)
+            continue
+        unit = parts[1]
+        genes = [g for g in ctx["genes"] if g["kind"] == "size" and (g["name"] == unit or g["name"].endswith("__" + unit))
+                 and all((ctx["groups"][gid]["member_type"] == "column") == (member == "column") for gid in g["groups"])]
+        if not genes:
+            unmatched.append(rule)
+            continue
+        operator = "H2" if member == "column" else "H3"
+        for gene in genes:
+            gid = gene["groups"][0]
+            for lever in CYCLE_REPAIR_LEVERS[member]:
+                index, target_gene, options, old, choices = _local_choices(ctx, gid, lever)
+                for target in choices:
+                    raw = list(ctx["genome"])
+                    raw[index] = options.index(target)
+                    origin = {"diagnostic_id": f"cycle:{rule}", "reason": CYCLE_REPAIR_REASON, "operator": operator,
+                              "target_group": gid, "lever": lever, "rule": rule}
+                    if tuple(raw) in found:
+                        found[tuple(raw)]["origins"].append(origin)
+                        continue
+                    found[tuple(raw)] = {"operator": operator, "selected_operator": operator,
+                                         "parent_identity": ctx["parent_identity"], "basis_identity": ctx["basis_identity"],
+                                         "requested_genome": raw, "origins": [origin], "requested_gene": target_gene["name"],
+                                         "from": old, "to": target, "requested_scope_groups": list(target_gene["groups"]),
+                                         "synthetic_diagnostic": False}
+    return {"proposals": [found[key] for key in sorted(found)], "unmatched": unmatched}
+
+
+def companion_rows(ctx, diagnostics):
+    """(v13) The parent's failing rows a companion column is sized on, from the rows the router would act on only:
+    {"beam": {beam group: its largest failing flexural utilization}, "scwb": {joint core group: its largest failing
+    strong-column utilization}}."""
+    beam, scwb = {}, {}
+    for d in diagnostics:
+        if not _routable(ctx, d):
+            continue
+        u = utilization(d)
+        if u is None or u <= 1.0:
+            continue
+        if d.get("reason") in COMPANION_REASONS and d.get("group_id") in ctx["groups"]:
+            beam[d["group_id"]] = max(beam.get(d["group_id"], 0.0), u)
+        elif d.get("reason") == "scwb":
+            core = ((ctx.get("joints") or {}).get(d.get("joint_id")) or {}).get("core_group")
+            if core in ctx["groups"]:
+                scwb[core] = max(scwb.get(core, 0.0), u)
+    return {"beam": beam, "scwb": scwb}
+
+
+def beam_companions(ctx, gene):
+    """(v13, scwb_sized_v1) The column size changes that accompany a guided size step of the beam size gene ``gene``:
+    one per SFRS column size gene of the joint cores the gene's groups frame into, when the policy is declared, the
+    parent's rows are in the context (companion_rows) and one of the gene's groups has a failing flexural row. Each
+    is {"index", "allele", "gene", "groups", "from", "to", the utilizations, "required_strength_ratio",
+    "strength_ratio", "estimated_ratio_after", "outcome", "policy", "basis"}; a column gene with no larger square
+    option gives none. The estimate chooses the size and is recorded with it; the full evaluation decides."""
+    rows = ctx.get("companion_rows")
+    if (ctx.get("guided_policy") or {}).get("beam_companion") != COMPANION_SCWB or not isinstance(rows, dict):
+        return []
+    groups = ctx["groups"]
+    if gene["kind"] != "size" or not all(str(groups[g]["member_type"]).startswith("beam_")
+                                         and groups[g].get("system") == "sfrs" for g in gene["groups"]):
+        return []
+    beam_u = max((rows["beam"].get(g, 0.0) for g in gene["groups"]), default=0.0)
+    if beam_u <= 1.0:
+        return []
+    cores = sorted({t["core_group"] for t in (ctx.get("joint_types") or {}).values()
+                    if t.get("core_group") in groups and groups[t["core_group"]]["member_type"] == "column"
+                    and groups[t["core_group"]].get("system") == "sfrs"
+                    and any(g in ((t.get("beams") or {}).get(axis) or []) for axis in ("x", "y") for g in gene["groups"])})
+    result, seen = [], set()
+    for core in cores:
+        index, column = next((i, g) for i, g in enumerate(ctx["genes"]) if g["kind"] == "size" and core in g["groups"])
+        if column["name"] in seen:
+            continue
+        seen.add(column["name"])
+        options = [tuple(o) for o in column["options"]]
+        current = options[ctx["genome"][index]]
+        larger = sorted(x for x in options if x[0] == x[1] and x[0] > current[0] and x[1] > current[1])
+        if not larger:
+            continue
+        scwb_u = max((rows["scwb"].get(g, 0.0) for g in column["groups"]), default=0.0)
+        required = beam_u * max(1.0, scwb_u)
+
+        def strength(x):
+            return float(x[0]) * float(x[1]) ** 2
+
+        reaching = [x for x in larger if strength(x) / strength(current) >= required]
+        chosen = reaching[0] if reaching else larger[-1]
+        ratio = strength(chosen) / strength(current)
+        result.append({"index": index, "allele": options.index(chosen), "gene": column["name"],
+                       "groups": list(column["groups"]), "from": list(current), "to": list(chosen),
+                       "beam_gene": gene["name"], "beam_flexural_utilization": beam_u,
+                       "strong_column_utilization": scwb_u if scwb_u > 1.0 else None,
+                       "required_strength_ratio": required, "strength_ratio": ratio,
+                       "estimated_ratio_after": required / ratio,
+                       "outcome": "reaches_required_estimated" if reaching else "largest_within_catalog",
+                       "policy": COMPANION_SCWB,
+                       "basis": COMPANION_STRENGTH + "; the beam is taken to be reinforced to its demand; an estimate "
+                                "that chooses the column size, the full evaluation decides"})
+    return result
+
+
 def drift_direction(lever, old, new):
-    """Whether ``new`` is a larger option of a drift step's lever: a larger square column, or a deeper beam that
-    keeps at least its width."""
+    """Whether ``new`` is a larger option of a drift step's lever: a larger square column, a deeper beam that
+    keeps at least its width, or a higher concrete grade (v12)."""
+    if lever == "grade_up":
+        return new > old
     if lever == "column_up":
         return new[0] == new[1] and new[0] > old[0] and new[1] > old[1]
     if lever == "depth":
@@ -630,15 +1009,21 @@ def stiffness_sized_option(ctx, gid, lever, utilization_value):
     beam's ~ b h^3. Returns None without exactly one size gene, else {"option" (None when no larger option exists),
     "outcome", "estimate"}; the estimate chooses the option, is recorded with the proposal and never certifies
     it."""
-    matches = [(i, g) for i, g in enumerate(ctx["genes"]) if g["kind"] == "size" and gid in g["groups"]]
-    if len(matches) != 1 or lever not in ("column_up", "depth"):
+    kind = "grade" if lever == "grade_up" else "size"
+    matches = [(i, g) for i, g in enumerate(ctx["genes"]) if g["kind"] == kind and gid in g["groups"]]
+    if len(matches) != 1 or lever not in ("column_up", "depth", "grade_up"):
         return None
     index, gene = matches[0]
-    options = [tuple(o) for o in gene["options"]]
+    options = [tuple(o) if kind == "size" else o for o in gene["options"]]
     old = options[ctx["genome"][index]]
 
     def stiffness(x):
+        if lever == "grade_up":
+            return sp.concrete_ec_ksi(float(x))          # the model's own Ec of the family's members (v12)
         return float(x[0]) ** 4 if lever == "column_up" else float(x[0]) * float(x[1]) ** 3
+
+    def shown(x):
+        return list(x) if kind == "size" else x
     larger = sorted((x for x in options if drift_direction(lever, old, x)), key=lambda x: (stiffness(x), x))
     if not larger:
         return {"option": None, "outcome": "no_larger_option", "estimate": None}
@@ -646,13 +1031,16 @@ def stiffness_sized_option(ctx, gid, lever, utilization_value):
     reaching = [x for x in larger if stiffness(x) / stiffness(old) >= utilization_value / DRIFT_TARGET]
     chosen = reaching[0] if reaching else larger[-1]
     ratio = stiffness(chosen) / stiffness(old)
-    return {"option": list(chosen), "outcome": "reaches_utilization_estimated" if reaching else "stiffest_within_bound",
-            "estimate": {"basis": ("member flexural stiffness ratio (square column h^4, beam b h^3); the building's "
-                                   "drift is what the full evaluation finds"),
+    basis = ("concrete modulus ratio of the family's members (Structure_Parameters.concrete_ec_ksi, Ec = 57000 "
+             "sqrt(f'c)); the building's drift is what the full evaluation finds" if kind == "grade" else
+             "member flexural stiffness ratio (square column h^4, beam b h^3); the building's drift is what the full "
+             "evaluation finds")
+    return {"option": shown(chosen), "outcome": "reaches_utilization_estimated" if reaching else "stiffest_within_bound",
+            "estimate": {"basis": basis,
                          "utilization": utilization_value, "stiffness_ratio": ratio,
                          "estimated_utilization": utilization_value / ratio, "target_utilization": DRIFT_TARGET,
                          "rank_in_direction": larger.index(chosen) + 1, "options_in_direction": len(larger),
-                         "from": list(old), "to": list(chosen),
+                         "from": shown(old), "to": shown(chosen),
                          "outcome": "reaches_utilization_estimated" if reaching else "stiffest_within_bound"}}
 
 
@@ -732,6 +1120,25 @@ def guided_alternatives(ctx, diagnostics):
     by_operator, abstentions, withheld, failures = {}, {}, {}, {}
     jump_counts = {"proposed": 0, "local_step": 0, "other_lever": 0, "unit_target": 0, "fallbacks": {}}
     drift_counts = {}
+    if (ctx.get("guided_policy") or {}).get("beam_companion") == COMPANION_SCWB:
+        # The parent's failing beam flexure and strong-column rows (v13): a companion column is sized on them.
+        ctx = {**ctx, "companion_rows": companion_rows(ctx, diagnostics)}
+    if (ctx.get("guided_policy") or {}).get("column_order") == COLUMN_ORDER_GRADE_FIRST_V2:
+        # (v16) The parent's column groups short of their own strength: a threading blockage at such a column's cage
+        # is answered by its concrete grade first.
+        ctx = {**ctx, "strength_short_columns": sorted({d["group_id"] for d in diagnostics
+                                                         if d.get("reason") in STRENGTH_SHORT_REASONS
+                                                         and d.get("group_id") in ctx["groups"] and _routable(ctx, d)})}
+    if (ctx.get("guided_policy") or {}).get("drift_jump") in DRIFT_GOVERNING_POLICIES:
+        # The parent's failing drift and stability rows (v12): a sized option is sized on the governing one.
+        rows = {}
+        for d in diagnostics:
+            if d.get("reason") in DRIFT_REASONS and type(d.get("story")) is int and _routable(ctx, d):
+                u = utilization(d)
+                if u is not None:
+                    key = (d["reason"], d.get("axis"), d["story"])
+                    rows[key] = max(rows.get(key, 0.0), u)
+        ctx = {**ctx, "drift_rows": rows}
     for d in diagnostics:
         result = route(ctx, d)
         for item in result.get("drift_sized") or []:
@@ -1191,7 +1598,7 @@ def _direction_valid(lever, old, new):
         return True
     if lever == "grade_up":
         return new > old
-    if lever in ("column_up", "column_lanes", "transition_lanes"):
+    if lever in ("column_up", "column_lanes", "transition_lanes", COLUMN_TO_CORE):
         return new[0] == new[1] and new[0] > old[0] and new[1] > old[1]
     if lever == "depth":
         return new[1] > old[1] and new[0] >= old[0]
@@ -1236,6 +1643,9 @@ def finalize(ctx, proposal, repaired_genome, repair_log):
         return {"gene": g["name"], "kind": g["kind"], "from": values[ctx["genome"][i]], "to": values[repaired_genome[i]],
                 "groups": list(g["groups"])}
 
+    # (v13) The companion changes the proposal carries are kept apart from what the profile repair induced.
+    named = {item.get("gene") for item in proposal.get("companions") or []}
+    paired = {i for i in effective if i != requested and ctx["genes"][i]["name"] in named}
     groups = sorted({gid for i in effective for gid in ctx["genes"][i]["groups"]})
     tags = sorted({tag for gid in groups for tag in ctx["groups"][gid]["member_tags"]})
     requested_change = change(requested)
@@ -1243,7 +1653,8 @@ def finalize(ctx, proposal, repaired_genome, repair_log):
     return {"status": "ready_for_evaluation", "reason": "repaired_child_differs_from_parent", "engineering_accepted": False,
             "proposal": proposal, "repaired_genome": list(repaired_genome), "repair_log": copy.deepcopy(repair_log),
             "requested_change": requested_change,
-            "induced_changes": [change(i) for i in effective if i != requested],
+            "induced_changes": [change(i) for i in effective if i != requested and i not in paired],
+            **({"companion_changes": [change(i) for i in sorted(paired)]} if named else {}),
             "effective_genes": [ctx["genes"][i]["name"] for i in effective],
             "affected_groups": groups, "affected_member_tags": tags,
             "genome_identity": digest({"basis": ctx["basis_identity"], "genes": list(repaired_genome)}),

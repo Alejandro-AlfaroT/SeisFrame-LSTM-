@@ -14,11 +14,16 @@ and detailed for compatibility with the design displacement delta_u (18.14.2.1, 
   (d) joints per Chapter 15.
 * 18.14.3.3, induced effects above phi Mn or phi Vn, or not calculated:
   (a) materials and splices per 18.2.5 to 18.2.8; (b) beams per 18.14.3.2(a) and 18.6.5 (capacity shear);
-  (c) columns per 18.7.4, 18.7.5 and 18.7.6, 18.7.4.3 excepted; (d) joints per the intermediate-frame joint
-      shear rule (318-25 18.4.4.1).
+  (c) columns per 18.7.4, 18.7.5 and 18.7.6, all of 18.7.4 under the declared ACI 318-19 (the bond rule 18.7.4.3
+      included; the 18.7.4.3 exception is ACI 318-25's and is not used), hoops beyond l0 per 18.7.5.5 (5 db for
+      Grade 80 bars); (d) joints per 18.4.4.1 (joint detailing).
 
-The text was read from the ACI 318-25 book on 2026-10-16; the record's declared edition stays 318-19, whose
-18.14.3 says the same in substance. 18.14.1.1 limits the section to SDC D, E and F; the research population
+The text was read from the ACI 318-25 book on 2026-10-16; the record's declared edition stays 318-19. The editions
+differ in 18.14.3.3(c) (ACI 318-19 has no 18.7.4.3 exception; 2026-11-14 source-checked review of the 318-19 text),
+so a heavy-branch column requires 18.7.4.3 here. Every column group, gravity columns of either branch included, is held
+to 18.7.4.3 by the separate check column.bar_bond_development (Design.Group_Capacity.column_group_bar_bond), which
+column_requirements names and whose result the gravity evidence carries. The joint shear strength of a gravity
+direction is the Chapter 15 rule (ACI 318-19 15.4.2, Table 15.4.2.3; Design.Group_Capacity.joint_rule). 18.14.1.1 limits the section to SDC D, E and F; the research population
 applies it to its SDC C frames as well, as a declared design-basis choice, so one rule covers the dataset.
 
 This module is the rule layer only: pure functions of a member's induced actions, strengths, section and
@@ -39,8 +44,21 @@ HOOP_SPACING_BAR_DIAMETERS = 6.0
 BEAM_AXIAL_HOOP_FRACTION = 0.10               # 18.14.3.2(a): Pu > Ag f'c / 10 asks for hoops
 HIGH_AXIAL_FRACTION_OF_PO = 0.35              # 18.14.3.2(c)
 HIGH_AXIAL_ASH_FRACTION = 0.5                 # half of Table 18.7.5.4 (a) and (b)
-JOINT_RULE = {BRANCH_WITHIN_STRENGTH: "ACI 318-19 Chapter 15 (15.3 ties, 15.4 joint shear)",
-              BRANCH_YIELDING: "intermediate-frame joint shear (318-25 18.4.4.1; 318-19 18.4.4.1)"}
+JOINT_RULE = {BRANCH_WITHIN_STRENGTH: "ACI 318-19 Chapter 15 (15.3 ties, 15.4 joint shear) (18.14.3.2(d))",
+              BRANCH_YIELDING: ("ACI 318-19 18.4.4.1 joint detailing (18.14.3.3(d)); the joint shear strength of a gravity "
+                                "direction by the Chapter 15 rule (15.4.2, Table 15.4.2.3)")}
+# The joint references of the earlier rules (before the 2026-11-14 edition reconciliation), kept so a record saved under
+# the earlier design basis replays with its own evidence (column_requirements / beam_requirements, reconciled=False).
+JOINT_RULE_EARLIER = {BRANCH_WITHIN_STRENGTH: "ACI 318-19 Chapter 15 (15.3 ties, 15.4 joint shear)",
+                      BRANCH_YIELDING: "intermediate-frame joint shear (318-25 18.4.4.1; 318-19 18.4.4.1)"}
+# ACI 318-19 18.7.4.3 (column bars developed within the clear height) by branch (2026-11-14 edition reconciliation).
+BOND_CHECK_ID = "column.bar_bond_development"
+BOND_BASIS = {BRANCH_WITHIN_STRENGTH: ("not required by ACI 318-19 18.14.3.2(b), which names 18.7.4.1 and 18.7.6 only; "
+                                       "every column group is held to 18.7.4.3 by column.bar_bond_development all the same"),
+              BRANCH_YIELDING: ("required: ACI 318-19 18.14.3.3(c), 18.7.4 in full (the 18.7.4.3 exception of ACI 318-25 "
+                                "18.14.3.3(c) is not used); checked by column.bar_bond_development")}
+# 18.7.5.5 beyond l0 (and 18.7.5.3 within it): 5 db of the smallest longitudinal bar for Grade 80, 6 db for Grade 60.
+GRADE_80_HOOP_BAR_DIAMETERS = 5.0
 
 
 def _number(value, name, minimum=None, positive=False):
@@ -110,9 +128,10 @@ def induced_branch(induced, strengths=None):
                                 calculated=calculated)
 
 
-def hoop_spacing_limit_in(smallest_bar_db_in):
-    """The lesser of 6 db of the smallest enclosed longitudinal bar and 6 in (18.14.3.2(a), (b))."""
-    return min(HOOP_SPACING_BAR_DIAMETERS * _number(smallest_bar_db_in, "smallest_bar_db_in", positive=True),
+def hoop_spacing_limit_in(smallest_bar_db_in, bar_diameters=HOOP_SPACING_BAR_DIAMETERS):
+    """The lesser of ``bar_diameters`` (6 by default) db of the smallest enclosed longitudinal bar and 6 in
+    (18.14.3.2(a), (b); 18.7.5.5 with 5 for Grade 80 bars)."""
+    return min(bar_diameters * _number(smallest_bar_db_in, "smallest_bar_db_in", positive=True),
                HOOP_SPACING_ABSOLUTE_MAX_IN)
 
 
@@ -121,7 +140,7 @@ STIRRUP_SPACING_HIGH_SHEAR_MAX_IN = 12.0      # Table 9.7.6.2.2: d/4 and 12 in a
 
 
 def beam_requirements(branch, d_in, smallest_bar_db_in, pu_kip=0.0, ag_in2=None, fc_ksi=None,
-                      vs_required_kip=None, vs_four_root_fc_kip=None):
+                      vs_required_kip=None, vs_four_root_fc_kip=None, reconciled=True):
     """What 18.14.3 asks of a gravity beam in ``branch``: transverse kind and spacing, the provisions that apply.
 
     ``vs_required_kip`` and ``vs_four_root_fc_kip`` (4 sqrt(f'c) bw d) select the Table 9.7.6.2.2 row: d/2 and
@@ -152,21 +171,25 @@ def beam_requirements(branch, d_in, smallest_bar_db_in, pu_kip=0.0, ag_in2=None,
                        "18.2.5 to 18.2.8 materials and splices (18.14.3.3(a))"]
     return {"branch": branch, "transverse": transverse, "axial_hoops": axial_hoops,
             "axial_threshold_kip": axial_threshold, "capacity_shear_required": branch == BRANCH_YIELDING,
-            "provisions": provisions, "joints": JOINT_RULE[branch]}
+            "provisions": provisions, "joints": (JOINT_RULE if reconciled else JOINT_RULE_EARLIER)[branch]}
 
 
-def column_requirements(branch, smallest_bar_db_in, pu_kip, po_kip, ash_ratio_table_18_7_5_4=None):
+def column_requirements(branch, smallest_bar_db_in, pu_kip, po_kip, ash_ratio_table_18_7_5_4=None, fy_ksi=None,
+                        reconciled=True):
     """What 18.14.3 asks of a gravity column in ``branch``.
 
     ``ash_ratio_table_18_7_5_4`` is the greater of Table 18.7.5.4 (a) and (b) as Ash / (s bc); the 18.14.3.2(c)
-    column provides half of it over l0, the 18.14.3.3 column all of it (18.7.5).
+    column provides half of it over l0, the 18.14.3.3 column all of it (18.7.5). ``fy_ksi`` of the longitudinal bars
+    sets the 18.7.5.5 spacing of an 18.14.3.3 column (5 db for Grade 80); without it 6 db is used.
     """
     if branch not in BRANCHES:
         raise ValueError(f"branch must be one of {BRANCHES}, got {branch!r}.")
     pu = abs(_number(pu_kip, "pu_kip"))
     po = _number(po_kip, "po_kip", positive=True)
     high_axial = pu > HIGH_AXIAL_FRACTION_OF_PO * po
-    spacing = hoop_spacing_limit_in(smallest_bar_db_in)
+    grade_80 = reconciled and fy_ksi is not None and _number(fy_ksi, "fy_ksi", positive=True) >= 80.0 - 1e-9
+    diameters = GRADE_80_HOOP_BAR_DIAMETERS if (branch == BRANCH_YIELDING and grade_80) else HOOP_SPACING_BAR_DIAMETERS
+    spacing = hoop_spacing_limit_in(smallest_bar_db_in, diameters)
     if branch == BRANCH_YIELDING:
         ash_fraction = 1.0
         confinement = "18.7.5 in full over l0 (18.14.3.3(c))"
@@ -181,16 +204,28 @@ def column_requirements(branch, smallest_bar_db_in, pu_kip, po_kip, ash_ratio_ta
         ash_required = ash_fraction * _number(ash_ratio_table_18_7_5_4, "ash_ratio_table_18_7_5_4", minimum=0.0)
     provisions = ["18.7.4.1 longitudinal ratio 1 to 6 percent", "18.7.6 design shear from the probable moments",
                   "hoops per 25.7.4 over the full length (18.14.3.2(b))", confinement]
+    if not reconciled:
+        # The earlier rules' requirements, exactly as records saved under the earlier design basis hold them.
+        if branch == BRANCH_YIELDING:
+            provisions += ["18.7.4 in full except 18.7.4.3 (18.14.3.3(c))", "18.2.5 to 18.2.8 materials and splices (18.14.3.3(a))"]
+        return {"branch": branch, "high_axial": high_axial, "axial_ratio_to_po": pu / po,
+                "hoop_spacing_full_length_max_in": spacing, "confinement_zone": "l0 from each joint face (18.7.5.1)",
+                "ash_fraction_of_table_18_7_5_4": ash_fraction, "ash_ratio_required": ash_required,
+                "bond_18_7_4_3_required": False, "provisions": provisions, "joints": JOINT_RULE_EARLIER[branch]}
     if branch == BRANCH_YIELDING:
-        provisions += ["18.7.4 in full except 18.7.4.3 (18.14.3.3(c))", "18.2.5 to 18.2.8 materials and splices (18.14.3.3(a))"]
+        provisions += ["18.7.4 in full, the 18.7.4.3 bond rule included (ACI 318-19 18.14.3.3(c))",
+                       "hoops beyond l0 per 18.7.5.5 (5 db for Grade 80 bars)",
+                       "18.2.5 to 18.2.8 materials and splices (18.14.3.3(a))"]
     return {"branch": branch, "high_axial": high_axial, "axial_ratio_to_po": pu / po,
-            "hoop_spacing_full_length_max_in": spacing, "confinement_zone": "l0 from each joint face (18.7.5.1)",
+            "hoop_spacing_full_length_max_in": spacing, "hoop_spacing_bar_diameters": diameters,
+            "confinement_zone": "l0 from each joint face (18.7.5.1)",
             "ash_fraction_of_table_18_7_5_4": ash_fraction, "ash_ratio_required": ash_required,
-            "bond_18_7_4_3_required": False, "provisions": provisions, "joints": JOINT_RULE[branch]}
+            "bond_18_7_4_3_required": branch == BRANCH_YIELDING, "bond_18_7_4_3_basis": BOND_BASIS[branch],
+            "bond_check": BOND_CHECK_ID, "provisions": provisions, "joints": JOINT_RULE[branch]}
 
 
 # ---- checks -----------------------------------------------------------------------------------------------
-def evaluate_gravity_beam(location, induced, strengths, section, detailing):
+def evaluate_gravity_beam(location, induced, strengths, section, detailing, reconciled=True):
     """Checks of one gravity beam group.
 
     ``induced``: {"mu_kip_in", "vu_kip", "calculated": bool} or the ratio form {"moment_ratio", "shear_ratio"} of
@@ -204,7 +239,8 @@ def evaluate_gravity_beam(location, induced, strengths, section, detailing):
         branch = induced_branch(induced, strengths)
         need = beam_requirements(branch["branch"], section["d_in"], detailing["smallest_bar_db_in"],
                                  pu_kip=section.get("pu_kip", 0.0), ag_in2=section.get("ag_in2"), fc_ksi=section.get("fc_ksi"),
-                                 vs_required_kip=strengths.get("vs_required_kip"), vs_four_root_fc_kip=strengths.get("vs_four_root_fc_kip"))
+                                 vs_required_kip=strengths.get("vs_required_kip"), vs_four_root_fc_kip=strengths.get("vs_four_root_fc_kip"),
+                                 reconciled=reconciled)
     except (KeyError, TypeError, ValueError) as exc:
         return [not_evaluated("gravity.beam_compatibility_branch", "ACI 318-19 18.14.3.1", str(exc), location)]
     checks.append(make_check("gravity.beam_compatibility_branch", "ACI 318-19 18.14.3.1 / 18.14.2.1", 1, 1, "==", location=location,
@@ -219,7 +255,9 @@ def evaluate_gravity_beam(location, induced, strengths, section, detailing):
     # 18.6.3.1 longitudinal limits on each face
     try:
         b, d, fc, fy = (float(section[k]) for k in ("b_in", "d_in", "fc_ksi", "fy_ksi"))
-        as_min = max(3.0 * math.sqrt(fc * 1000.0) / (fy * 1000.0), 200.0 / (fy * 1000.0)) * b * d
+        import Structure_Parameters as sp
+        # 9.6.1.2 plus the declared margin, as for the frame beams (0.0 = the code minimum; 2026-11-11).
+        as_min = sp.beam_rho_min(fc, fy) * b * d
         for face in ("top", "bottom"):
             area = float(section[f"as_{face[:3]}_in2"])
             checks.append(make_check("gravity.beam_minimum_steel", "ACI 318-19 18.6.3.1 / 9.6.1.2 (18.14.3.2(a))", area, as_min, ">=", "in2",
@@ -239,7 +277,7 @@ def evaluate_gravity_beam(location, induced, strengths, section, detailing):
     return checks
 
 
-def evaluate_gravity_column(location, induced, strengths, section, detailing):
+def evaluate_gravity_column(location, induced, strengths, section, detailing, reconciled=True):
     """Checks of one gravity column group.
 
     ``induced``: {"mu_kip_in", "vu_kip", "calculated"} or the ratio form {"moment_ratio", "shear_ratio"};
@@ -254,7 +292,8 @@ def evaluate_gravity_column(location, induced, strengths, section, detailing):
         branch = induced_branch(induced, strengths)
         po = nominal_axial_strength_kip(section["ag_in2"], section["ast_in2"], section["fc_ksi"], section["fy_ksi"])
         need = column_requirements(branch["branch"], detailing["smallest_bar_db_in"], section.get("pu_kip", 0.0), po,
-                                   ash_ratio_table_18_7_5_4=detailing.get("ash_ratio_table_18_7_5_4"))
+                                   ash_ratio_table_18_7_5_4=detailing.get("ash_ratio_table_18_7_5_4"),
+                                   fy_ksi=section.get("fy_ksi"), reconciled=reconciled)
     except (KeyError, TypeError, ValueError) as exc:
         return [not_evaluated("gravity.column_compatibility_branch", "ACI 318-19 18.14.3.1", str(exc), location)]
     checks.append(make_check("gravity.column_compatibility_branch", "ACI 318-19 18.14.3.1 / 18.14.2.1", 1, 1, "==", location=location,
@@ -262,9 +301,12 @@ def evaluate_gravity_column(location, induced, strengths, section, detailing):
     rho = float(section["ast_in2"]) / float(section["ag_in2"])
     checks.append(make_check("gravity.column_minimum_rho", "ACI 318-19 18.7.4.1 (18.14.3.2(b))", rho, 0.01, ">=", "ratio", location))
     checks.append(make_check("gravity.column_maximum_rho", "ACI 318-19 18.7.4.1 (18.14.3.2(b))", rho, 0.06, "<=", "ratio", location))
-    checks.append(make_check("gravity.column_hoop_spacing_full_length", "ACI 318-19 18.14.3.2(b)", detailing.get("hoop_spacing_in"),
+    diameters = need.get("hoop_spacing_bar_diameters", HOOP_SPACING_BAR_DIAMETERS)
+    spacing_clause = ("ACI 318-19 18.14.3.2(b)" if diameters == HOOP_SPACING_BAR_DIAMETERS
+                      else "ACI 318-19 18.14.3.2(b) with 18.7.5.5 (18.14.3.3(c), Grade 80 bars)")
+    checks.append(make_check("gravity.column_hoop_spacing_full_length", spacing_clause, detailing.get("hoop_spacing_in"),
                              need["hoop_spacing_full_length_max_in"], "<=", "in", location,
-                             details={"basis": "hoops per 25.7.4 over the full length, the lesser of 6 db and 6 in"}))
+                             details={"basis": f"hoops per 25.7.4 over the full length, the lesser of {diameters:g} db and 6 in"}))
     checks.append(make_check("gravity.column_hoop_configuration_lo", "ACI 318-19 18.7.5.2(a)-(e) over l0 (18.14.3.2(b))",
                              int(bool(detailing.get("configuration_18_7_5_2_ok"))), 1, "==", location=location))
     if need["ash_ratio_required"] is None:

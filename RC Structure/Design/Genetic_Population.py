@@ -32,6 +32,17 @@ rows the router's first gates keep from every operator: evidence that did not au
 reason, incomplete trigger dependencies; later abstentions such as no legal move are counted in the run's
 abstentions instead), quarantined identities with contradictory observations and descriptor collisions. Qualification and
 nonlinear statuses are carried unchanged.
+
+seisframe_ga_selection_v3 (2026-11-08, declared by GenerationConfig.selection_policy; v2 stays the default): the
+comparison signature is replaced, within one case and evaluation basis, by the record's failure families (the
+contract family and check id, PROGRESS_FAMILY_RULE). ``quality`` = (failing categorical families, largest numeric
+family exceedance, sum of the numeric families' largest exceedances); a family with a row that is not known is
+incomplete and its values are lower bounds, so a record with an incomplete family dominates nothing by quality
+(missing evidence is never a zero violation); a family a record does not carry is not applicable to it. Dominance:
+tier, coverage within one unresolved inventory as in v2, then Pareto order on quality from a record without an
+incomplete family. The best complete record (tier at most check_failed) is kept as an elite, and the parents are
+drawn with linear rank weights (elite first, then front, tier, quality, observation order). Acceptance and the
+archive are unchanged; survival is not acceptance.
 """
 from __future__ import annotations
 
@@ -39,6 +50,11 @@ from Design import Code_Check_Contract as contract
 from Design.Genetic_Diagnostics import RULES, STRENGTH_SOURCE, digest, finite
 
 SELECTION_POLICY = "seisframe_ga_selection_v2"
+SELECTION_POLICY_V3 = "seisframe_ga_selection_v3"
+SELECTION_POLICIES = (SELECTION_POLICY, SELECTION_POLICY_V3)
+QUALITY_RULE_V3 = "family_lower_bound_quality_v1"
+PARENT_RULE_V2 = "uniform_v1"
+PARENT_RULE_V3 = "linear_rank_v1"
 PROGRESS_FAMILY_RULE = "contract_family_and_check_id_v1"
 DESCRIPTOR = "section_grade_fixed_catalog_range_v1"
 TIERS = {"accepted": 0, "check_failed": 1, "unresolved": 2}
@@ -187,6 +203,30 @@ def features(genes, genome):
     return values, weights
 
 
+def family_profile(checks):
+    """(v3) The search quality of one record's normalized checks by family (contract family and check id).
+
+    ``quality`` = (failing categorical families, largest numeric family exceedance, sum of the numeric families'
+    largest exceedances): a failed row with a utilization is numeric (its exceedance is the contract's
+    demand / capacity - 1), one without (an unmet equality or predicate) categorical. ``incomplete`` lists the
+    families with a row that is not known (unknown, review, invalid, missing): their values are lower bounds."""
+    families = {}
+    for key, entry in checks.items():
+        family = "|".join(key.split("|", 2)[:2])
+        slot = families.setdefault(family, {"numeric": 0.0, "categorical": False, "complete": True})
+        if entry["s"] not in KNOWN:
+            slot["complete"] = False
+        elif entry["s"] == "fail":
+            if finite(entry.get("u")):
+                slot["numeric"] = max(slot["numeric"], entry["v"])
+            else:
+                slot["categorical"] = True
+    numeric = [slot["numeric"] for slot in families.values()]
+    return {"quality": [sum(1 for slot in families.values() if slot["categorical"]), max(numeric, default=0.0),
+                        sum(numeric)],
+            "incomplete": sorted(f for f, slot in families.items() if not slot["complete"])}
+
+
 def distance(a, b, weights):
     total = sum(weights)
     return sum(w * abs(x - y) for w, x, y in zip(weights, a["features"], b["features"])) / total if total else 0.0
@@ -226,6 +266,7 @@ def audit(record, run):
     signature = digest({"inventory": record.get("inventory_id"),
                         "known": sorted((key, e["b"]) for key, e in known.items())})
     eligible = record.get("numerical_complete") is True and (classification == "accepted" or failures > 0)
+    profile = family_profile(checks)
     if record.get("numerical_complete") is not True:
         reason = "analysis_recovery_required"
     elif not eligible:
@@ -234,11 +275,17 @@ def audit(record, run):
         reason = "search_parent"
     return {"classification": classification, "eligible": eligible, "reason": reason, "tier": TIERS.get(classification),
             "inventory_id": record.get("inventory_id"), "known_items": record.get("known_items"),
-            "known_failures": failures, "signature": signature, "progress": progress, "family_maxima": families}
+            "known_failures": failures, "signature": signature, "progress": progress, "family_maxima": families,
+            "policy": run.get("selection_policy", SELECTION_POLICY), "quality": profile["quality"],
+            "incomplete_families": profile["incomplete"]}
 
 
 def dominates(a, b):
-    """The selection order between two eligible audits (a strict partial order)."""
+    """The selection order between two eligible audits (a strict partial order) under their policy."""
+    if a.get("policy") == SELECTION_POLICY_V3 or b.get("policy") == SELECTION_POLICY_V3:
+        if a.get("policy") != b.get("policy"):
+            raise ValueError("two audits of different selection policies are not comparable")
+        return _dominates_v3(a, b)
     if a["tier"] != b["tier"]:
         return a["tier"] < b["tier"]
     if a["tier"] == TIERS["unresolved"] and a["inventory_id"] == b["inventory_id"] and a["known_items"] != b["known_items"]:
@@ -247,6 +294,29 @@ def dominates(a, b):
         return False
     x, y = a["progress"], b["progress"]
     return all(i <= j for i, j in zip(x, y)) and any(i < j for i, j in zip(x, y))
+
+
+def _dominates_v3(a, b):
+    """v3: tier, coverage within one unresolved inventory, then Pareto order on quality from a record without an
+    incomplete family (its exact values against the other's values, exact or lower bounds)."""
+    if a["tier"] != b["tier"]:
+        return a["tier"] < b["tier"]
+    if a["tier"] == TIERS["accepted"]:
+        return False
+    if a["tier"] == TIERS["unresolved"] and a["inventory_id"] == b["inventory_id"] and a["known_items"] != b["known_items"]:
+        return a["known_items"] > b["known_items"]
+    if a["incomplete_families"]:
+        return False
+    x, y = a["quality"], b["quality"]
+    return all(i <= j for i, j in zip(x, y)) and any(i < j for i, j in zip(x, y))
+
+
+def rank_key(audit_row, record_id):
+    """(v3) The order of one eligible audit: tier, complete before incomplete, the quality of a complete record, then
+    observation order. An incomplete record's quality is a lower bound and does not order it."""
+    incomplete = bool(audit_row["incomplete_families"])
+    return (audit_row["tier"], incomplete, [] if incomplete else list(audit_row["quality"]),
+            observation_order(record_id))
 
 
 def spread(candidates, count, weights, seed, anchors=()):
@@ -356,11 +426,38 @@ def select(records, count, run, seed, generation=0, history=None):
     weights = run["feature_weights"]
     selected, fronts, pool = [], [], list(eligible)
     tie_seed = [seed, generation]
+    policy = run.get("selection_policy", SELECTION_POLICY)
+    if policy not in SELECTION_POLICIES:
+        raise ValueError(f"unknown selection policy {policy!r}")
+    elite, front_of = None, {}
+    if policy == SELECTION_POLICY_V3 and eligible:
+        # The elite comes from the lowest tier present: an accepted record (review rows do not change its status) or,
+        # without one, a complete check_failed record; never a record a surviving one dominates by tier.
+        lowest = min(audits[r["id"]]["tier"] for r in eligible)
+        complete = [r for r in eligible if audits[r["id"]]["tier"] == lowest <= TIERS["check_failed"]
+                    and (lowest == TIERS["accepted"] or not audits[r["id"]]["incomplete_families"])]
+        if complete:
+            # The elite: the best complete record, kept whatever the diversity thinning of its front would do.
+            elite = min(complete, key=lambda r: rank_key(audits[r["id"]], r["id"]))
+            selected.append(elite)
+            pool = [r for r in pool if r is not elite]
     while pool and len(selected) < count:
-        front = [c for c in pool if not any(dominates(audits[d["id"]], audits[c["id"]]) for d in pool if d is not c)]
-        chosen = spread(front, count - len(selected), weights, tie_seed, selected)
-        fronts.append({"ids": sorted(c["id"] for c in front), "selected": sorted(c["id"] for c in chosen),
-                       "tiers": sorted({audits[c["id"]]["tier"] for c in front})})
+        # The elite (v3) dominates in the first front's test like any member of it: a record only it dominates is in
+        # a later front.
+        first = elite is not None and not fronts
+        dominators = pool + ([elite] if first else [])
+        front = [c for c in pool if not any(dominates(audits[d["id"]], audits[c["id"]]) for d in dominators
+                                            if d is not c)]
+        if not front and not first:
+            raise RuntimeError("the selection order has a cycle: no nondominated candidate")
+        # When the elite dominates every other candidate, the first front is the elite alone.
+        chosen = spread(front, count - len(selected), weights, tie_seed, selected) if front else []
+        listed = front + ([elite] if first else [])
+        fronts.append({"ids": sorted(c["id"] for c in listed),
+                       "selected": sorted(c["id"] for c in chosen + ([elite] if first else [])),
+                       "tiers": sorted({audits[c["id"]]["tier"] for c in listed})})
+        for c in chosen:
+            front_of[c["id"]] = len(fronts)
         selected.extend(chosen)
         ids = {c["id"] for c in front}
         pool = [c for c in pool if c["id"] not in ids]
@@ -377,8 +474,18 @@ def select(records, count, run, seed, generation=0, history=None):
     queues += [{"id": r["id"], "reason": audit(r, run)["reason"]} for r in records if not r.get("realized_identity")]
     queues += [{"id": i, "reason": "quarantined_conflicting_evidence"}
                for i in sorted(candidate_ids & quarantined, key=observation_order)]
-    return {"policy": SELECTION_POLICY, "generation": generation, "requested": count,
+    parents = {"rule": PARENT_RULE_V2, "order": None, "weights": None}
+    if policy == SELECTION_POLICY_V3:
+        # Linear rank weights n, n - 1, ..., 1: the elite first, then front, tier, quality and observation order.
+        order = sorted(selected, key=lambda r: (0 if r is elite else front_of.get(r["id"], len(fronts) + 1),
+                                                 rank_key(audits[r["id"]], r["id"])))
+        parents = {"rule": PARENT_RULE_V3, "order": [r["id"] for r in order],
+                   "weights": {r["id"]: len(order) - i for i, r in enumerate(order)}}
+    return {"policy": policy, "generation": generation, "requested": count,
             "selected_ids": [c["id"] for c in selected], "fronts": fronts,
+            "elite": None if elite is None else elite["id"], "quality_rule": (QUALITY_RULE_V3 if policy ==
+                                                                             SELECTION_POLICY_V3 else None),
+            "parents": parents,
             "audits": {k: {key: v for key, v in a.items() if key != "family_maxima"} for k, a in audits.items()},
             "queues": queues, "duplicates": duplicates, "conflicts": conflicts, "regression_witnesses": witnesses,
             "underfilled": len(selected) < count, "eligible": len(eligible),

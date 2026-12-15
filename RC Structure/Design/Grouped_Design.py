@@ -78,7 +78,7 @@ SCHEMA = "rc_smrf_grouped_candidate_v1"
 # v4 (2026-11-01, closure review): a proven reinforcement cycle is resolved only on verification (resolve_cycle) and
 # recorded either way (constraints.reinforcement_resolution); the seed arrangement outcome attributes the slab mats by
 # an audit with the mats masked and keeps its declared call site.
-EVALUATION_VERSION = "grouped_candidate_evaluation_v7_computed_common_actions"
+EVALUATION_VERSION = "grouped_candidate_evaluation_v11_drift_force_basis"
 CYCLE_RESOLUTION_ID = "reinforcement_cycle_verified_resolution_v1"
 CYCLE_RESOLUTION_MAX_CANDIDATES = 4   # distinct states of a cycle tried, in _cycle_candidates order
 STEEL_UNIT_WEIGHT_LB_PER_IN3 = 490.0 / 1728.0
@@ -575,6 +575,18 @@ def _finite_positive(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0.0
 
 
+def drift_run_forces(drift_screen, elf):
+    """The ELF story forces the drift runs of ``drift_screen`` applied: ``elf`` (the strength-level forces) unless
+    the screen declares drift forces of ASCE 7-22 12.8.6, which it then carries itself (2026-11-13). The story
+    stiffness of the vertical regularity is formed from these, so shear and drift belong to the same run."""
+    assumptions = (drift_screen or {}).get("assumptions") if isinstance(drift_screen, dict) else None
+    if not isinstance(assumptions, dict) or assumptions.get("drift_force_basis") is None:
+        return elf
+    return {**{key: (elf or {}).get(key) for key in ("cs_basic",) if key in (elf or {})},
+            "story_forces_kip": assumptions.get("drift_force_story_forces_kip"),
+            "base_shear_kip": assumptions.get("drift_force_base_shear_kip")}
+
+
 def story_evidence(drift_screen, elf, num_floor):
     """The drift rows and ELF story shears the stiffness ratios are formed from, validated.
 
@@ -637,7 +649,7 @@ def vertical_regularity(drift_screen, elf, strength, ledger):
     member-resolved story weights and their ratios are recorded without a threshold or a check.
     """
     nf = sp.NUM_FLOOR
-    rows, shear, problems = story_evidence(drift_screen, elf, nf)
+    rows, shear, problems = story_evidence(drift_screen, drift_run_forces(drift_screen, elf), nf)
     limits = VERTICAL_THRESHOLDS
     stiffness, exception_rows, soft, extreme_soft = [], [], [], []
     if not problems:
@@ -1082,6 +1094,13 @@ def scwb_constraint(joint_checks, capacity):
     return {**summary, "ratio_required": sp.SCWB_RATIO_MIN}
 
 
+def _torsion_side_bars():
+    """The side bars of the torsion design in force, by beam group, as a hashable key part."""
+    designs = getattr(sp, "BEAM_TORSION_DESIGN", None) or {}
+    return json.dumps({gid: (design or {}).get("side_bars") for gid, design in sorted(designs.items())},
+                      sort_keys=True, default=str)
+
+
 def _cycle_candidates(window):
     """The distinct states of a proven cycle in a fixed order: the most column steel first (the strong-column side of
     the alternation), then the most steel, then the state identity. The order favours strength, not the selection
@@ -1139,7 +1158,60 @@ def resolve_cycle(window, actions, expected_ids, cfg, transfers, scwb_margin, re
             return record, state, capacity, verification
     record["reason"] = ("no state of the cycle meets the selection's rules with fixed hoops and an accepted capacity "
                         "design; the passes stay unsettled")
+    record["diagnosis"] = cycle_diagnosis(window, record)
     return record, None, None, None
+
+
+CYCLE_DIAGNOSIS_ID = "reinforcement_cycle_diagnosis_v1"
+HOOP_FIELDS = ("stirrup_bar_size", "stirrup_legs", "stirrup_spacing_in", "stirrup_legs_by_direction")
+# A verification that stopped before it reached the members (rows that do not fit), and one that stopped after the
+# beam units, at the strong-column sums (its beam rules are evidence, its column rules are not).
+ROW_STOP_RULES = frozenset(("rows", "rows_unsettled", "rows_malformed"))
+SUMS_STOP_RULE = "strong_column_sums"
+EARLY_STOP_RULES = ROW_STOP_RULES | {SUMS_STOP_RULE}
+
+
+def cycle_diagnosis(window, record):
+    """What an unresolved cycle says (2026-11-08): the groups whose designs differ between its distinct states and the
+    fields that differ, the selection rules every tried state leaves unmet (``invariant``: the alternation is not
+    their cause) and those only some do (``varying``), and the classification: invariant_shortfall when some rule is
+    unmet in every tried state (a section, material or catalog shortfall of the named units), else alternation_only.
+    A record of the cycle, never a resolution."""
+    from dataclasses import asdict, is_dataclass
+    states = list({state.identity(): state for state in window}.values())
+
+    def fields(design):
+        return asdict(design) if is_dataclass(design) else dict(vars(design))
+    alternating = {}
+    for gid in sorted(set().union(*(state.designs for state in states))):
+        rows = [fields(state.designs[gid]) for state in states if gid in state.designs]
+        names = sorted(k for k in set().union(*rows) if len({json.dumps(r.get(k), sort_keys=True, default=str)
+                                                             for r in rows}) > 1)
+        if names:
+            alternating[gid] = {"fields": names, "hoops_only": all(n in HOOP_FIELDS for n in names)}
+    verified = [set(row["unmet_rules"]) for row in record["candidates"] if isinstance(row.get("unmet_rules"), list)]
+    errored = sum(1 for row in record["candidates"] if not isinstance(row.get("unmet_rules"), list))
+    reached = [rules for rules in verified if not rules & ROW_STOP_RULES]          # every beam unit checked
+    complete = [rules for rules in reached if SUMS_STOP_RULE not in rules]      # the column units checked too
+
+    def shared(states, keep):
+        sets = [{rule for rule in rules if keep(rule)} for rules in states]
+        return set.intersection(*sets) if sets else set()
+    beam = shared(reached, lambda rule: rule.startswith("beam:"))
+    other = shared(complete, lambda rule: not rule.startswith("beam:") and rule not in EARLY_STOP_RULES)
+    invariant = sorted(beam | other)
+    varying = sorted(set().union(*reached) - set(invariant) - EARLY_STOP_RULES) if reached else []
+    tried = reached
+    units = sorted({rule.split(":")[1] for rule in invariant if rule.count(":") >= 2})
+    return {"rules": CYCLE_DIAGNOSIS_ID, "distinct_states": len(states), "tried_with_rules": len(tried),
+            "tried_incomplete": len(verified) - len(complete), "tried_error": errored,
+            "not_tried": record.get("not_tried", 0), "alternating_groups": alternating,
+            "alternation_hoops_only": bool(alternating) and all(a["hoops_only"] for a in alternating.values()),
+            "invariant_unmet_rules": invariant, "varying_unmet_rules": varying, "invariant_units": units,
+            "classification": ("not_established" if not reached else
+                               "invariant_shortfall" if invariant else "alternation_only"),
+            "basis": ("rules unmet in every tried state of the cycle are not caused by its alternation: they name the "
+                      "units whose section, material or catalog leaves them unmet; the design stays unsettled")}
 
 
 def reinforcement_pass(state, actions, expected_ids, cfg, transfers, max_passes=10, scwb_margins=(1.0, 1.03, 1.06),
@@ -1173,7 +1245,9 @@ def reinforcement_pass(state, actions, expected_ids, cfg, transfers, max_passes=
         settled, evidence_rebuilt, stop, cycle, inputs = False, False, "pass_budget", None, {}
         visited, resolved = [], False                 # the input of every pass, and whether a cycle was resolved
         for index in range(max_passes):
-            key = (state.identity(), tuple(sorted(reserve)))
+            # The selection reads the torsion design in force (its side bars enter the strong-column requirement,
+            # 2026-11-08): a pass's input is the state, the reserved cores and those side bars.
+            key = (state.identity(), tuple(sorted(reserve)), _torsion_side_bars())
             if key in inputs:
                 stop, cycle = "cycle", {"scwb_margin": margin, "pass": index + 1, "repeats_pass": inputs[key],
                                         "detail": "the reinforcement pass would start again from the input of an "
@@ -1379,6 +1453,15 @@ def candidate_code_checks(state, cfg, *, strengths, capacity, joint_checks, drif
                                                                                 or story_mechanism_valid(strength or {}))))
     if cfg.demands.accidental_torsion_ratio:
         add("torsion", [torsional_amplification_check(demand_basis), *torsional_classification_review(demand_basis)])
+    from Design.SMRF_Demands import (redundancy_basis_id, redundancy_demonstration_check,
+                                     REDUNDANCY_BASIS_CONSERVATIVE)
+    if redundancy_basis_id(cfg.demands) != REDUNDANCY_BASIS_CONSERVATIVE:
+        # rho = 1.0 is a claim each design demonstrates (ASCE 7-22 12.3.4.1; 12.3.4.2 condition 2; 2026-11-10).
+        label = (((demand_basis or {}).get("torsion") or {}).get("classification") or {}).get("label")
+        add("regularity", [redundancy_demonstration_check(sdc, redundancy_basis_id(cfg.demands),
+                                                          (demand_basis or {}).get("redundancy_factor"),
+                                                          drift_screen.get("assumptions") or {}, sp.NUM_BAY_X, sp.NUM_BAY_Y,
+                                                          label)])
     if cfg.floor_analysis.transfer_to_frame:
         add("slab", slab_code_checks(slab, eligibility, cfg))
         from Design import SMRF_Computed_Coordination as common_coordination
@@ -1418,6 +1501,24 @@ def evaluate_candidate(state, cfg, context=None, label="candidate", keep_actions
     from Design import SMRF_Computed_Coordination as common_coordination
     from Design import SMRF_Conventional_Detail as conventional_detail
     computed_common=common_coordination.active(cfg)
+    from Design.SMRF_Demands import redundancy_basis_id, REDUNDANCY_BASIS_CONSERVATIVE
+    if computed_common and redundancy_basis_id(cfg.demands) != REDUNDANCY_BASIS_CONSERVATIVE:
+        raise ValueError("the computed common-action route carries rho = 1.3 throughout; it does not implement the "
+                         f"{redundancy_basis_id(cfg.demands)} redundancy basis")
+    from Design.SMRF_Demands import stability_beta_basis_id, STABILITY_BETA_UNITY
+    if computed_common and stability_beta_basis_id(cfg.demands) != STABILITY_BETA_UNITY:
+        raise ValueError("the computed common-action route takes beta of ASCE 7-22 12.8.7 as 1.0; it does not implement "
+                         f"the {stability_beta_basis_id(cfg.demands)} stability basis")
+    from Design.SMRF_Demands import drift_force_basis_id, drift_period_factor, DRIFT_FORCES_STRENGTH_LEVEL
+    drift_period_factor(cfg.demands)                  # an undeclared or contradictory factor stops here
+    if computed_common and drift_force_basis_id(cfg.demands) != DRIFT_FORCES_STRENGTH_LEVEL:
+        raise ValueError("the computed common-action route applies the strength-level forces to its drift runs; it does "
+                         f"not implement the {drift_force_basis_id(cfg.demands)} drift force basis")
+    # The lateral design model of the run's basis for every solve of this evaluation (2026-11-14).
+    lateral_model = systems.apply_lateral_design_basis(cfg)
+    if computed_common and lateral_model != systems.RELEASED_MODEL:
+        raise ValueError("the computed common-action route builds its primary frame with continuous interior columns; it "
+                         "does not implement the perimeter_leaning_gravity_v1 lateral design basis")
     declared=getattr(cfg.floor_analysis,"detail_basis",conventional_detail.BASIS)
     if declared not in (conventional_detail.BASIS,conventional_detail.PHYSICAL_BASIS):
         raise ValueError(f"unknown detailing basis {declared!r}")
@@ -1459,7 +1560,8 @@ def evaluate_candidate(state, cfg, context=None, label="candidate", keep_actions
             transfers = validate_floor_transfers_by_floor(slab["transfer"], driver._slab_geometry(), slab["description"],
                                                           sp.SLAB_THICKNESS_IN, plate_dead_kip, plate_live_kip)
         kept["transfers"] = transfers
-        from Design.SMRF_Demands import REDUNDANCY_FACTOR_STRENGTH, live_load_patterns, strength_load_combinations
+        from Design.SMRF_Demands import live_load_patterns, redundancy_strength_factor, strength_load_combinations
+        drift_forces = None             # the strength-level ELF forces serve the drift runs unless the policy says otherwise
         try:
             # The period is the entire structure's under every policy (the continuous frame). Torsion assessment,
             # strength combinations and drift on the design model of the installed policy: the continuous frame
@@ -1477,13 +1579,19 @@ def evaluate_candidate(state, cfg, context=None, label="candidate", keep_actions
                 compatibility=common_actions['compatibility_actions'];transfers=common_actions['capacity_gravity_transfer']
                 common_coordination.refresh_slab(state,slab,cfg,common_actions)
             else:
+                if drift_force_basis_id(cfg.demands) != DRIFT_FORCES_STRENGTH_LEVEL:
+                    # The drift forces of ASCE 7-22 12.8.6 on the computed period of the lateral design model
+                    # (2026-11-13): the drift screen and the design displacement of the compatibility run use them.
+                    drift_forces = systems.design_model_drift_forces(period, cfg, state)
+                    solves["frame"] += drift_forces["solves"]
                 strength = story_strength_distribution(cfg)
                 torsion = systems.torsion_assessment(period, cfg, strength, state) if cfg.demands.accidental_torsion_ratio else None
                 solves["frame"] += 4 if torsion is not None else 0
                 patterns = (live_load_patterns(sp.NUM_BAY_X, sp.NUM_BAY_Y)
                             if cfg.demands.live_load_patterning and sp.FLOOR_TRANSFER is not None else ())
-                combinations = strength_load_combinations(sp.ASCE_SDS, redundancy_factor=REDUNDANCY_FACTOR_STRENGTH,
-                                                          live_patterns=patterns)
+                combinations = strength_load_combinations(
+                    sp.ASCE_SDS, redundancy_factor=redundancy_strength_factor(redundancy_basis_id(cfg.demands)),
+                    live_patterns=patterns)
                 expected_ids = [c["id"] for c in combinations]
                 actions, elf_used = [], None
                 solver = systems.CombinationSolver(period, torsion, state)
@@ -1496,7 +1604,8 @@ def evaluate_candidate(state, cfg, context=None, label="candidate", keep_actions
                 solves["frame"] += solver.solves
                 from Design.SMRF_Conventional_Floor import attach_floor_actions
                 attach_floor_actions(actions, state, transfers, elf_used, cfg)
-                compatibility = systems.compatibility_run(period, torsion, cfg, state)
+                compatibility = (systems.compatibility_run(period, torsion, cfg, state) if drift_forces is None
+                                 else systems.compatibility_run(period, torsion, cfg, state, drift_forces=drift_forces))
                 solves["frame"] += compatibility["solves"] if compatibility else 0
             kept.update(period=period, torsion=torsion, elf=elf_used, actions=actions, expected_ids=expected_ids,
                         compatibility=compatibility)
@@ -1505,7 +1614,12 @@ def evaluate_candidate(state, cfg, context=None, label="candidate", keep_actions
                 raise
             raise CandidateInfeasible("gravity_analysis", str(exc)) from exc
         record["stages"]["demands"] = {"model_period_sec": period, "combinations": len(actions),
-                                       "base_shear_kip": (elf_used or {}).get("base_shear_kip")}
+                                       "base_shear_kip": (elf_used or {}).get("base_shear_kip"),
+                                       **({"drift_force_period_sec": drift_forces["elf"]["design_period_sec"],
+                                           "drift_force_computed_period_sec": drift_forces["elf"]["model_period_sec"],
+                                           "drift_force_period_model": drift_forces["elf"]["period_model"],
+                                           "drift_force_base_shear_kip": drift_forces["elf"]["base_shear_kip"]}
+                                          if drift_forces is not None else {})}
         try:
             if computed_common:
                 coordinated=common_coordination.coordinate(state,cfg,context,slab,period,common_actions)
@@ -1577,7 +1691,23 @@ def evaluate_candidate(state, cfg, context=None, label="candidate", keep_actions
             record["stages"]["slab"]["capacity_rebuilt_on_final_slab_evidence"] = True
         slab_current = eligibility.get("context_current") is not False
         strengths = checks.strength_checks(actions, cfg, state)
-        drift_screen = common_actions['drift_screen'] if computed_common else systems.drift_screen(period, torsion, cfg, state)
+        # Under the story-strength stability basis (2026-11-12) the story shear strengths of the final design are formed
+        # before the drift screen, which needs them for beta of ASCE 7-22 12.8.7. They are the result the vertical
+        # regularity reads below, calculated once.
+        early_story_gravity = early_strength = stability = None
+        if not computed_common and stability_beta_basis_id(cfg.demands) != STABILITY_BETA_UNITY:
+            from Design.SMRF_Demands import story_shear_capacities
+            from Design.SMRF_Story_Adapter import collect_gravity_cases
+            early_story_gravity = collect_gravity_cases(actions, solver)
+            early_strength = story_strength_distribution(cfg, actions=actions, expected_ids=expected_ids,
+                                                         transfers=transfers, capacity=capacity, state=state,
+                                                         gravity_actions=early_story_gravity)
+            story_capacities, capacity_problem = story_shear_capacities(early_strength)
+            stability = {"capacity_kip": story_capacities, "source": early_strength.get("method"),
+                         "problem": capacity_problem}
+        drift_screen = (common_actions['drift_screen'] if computed_common
+                        else systems.drift_screen(period, torsion, cfg, state, stability=stability,
+                                                  **({"drift_forces": drift_forces} if drift_forces is not None else {})))
         solves["frame"] += 0 if computed_common else 2
         induced = systems.gravity_induced_from_capacity(capacity)      # the gravity groups' branches on the final cages
         record["stages"]["compatibility"] = systems.compatibility_stage(compatibility, induced)
@@ -1590,9 +1720,11 @@ def evaluate_candidate(state, cfg, context=None, label="candidate", keep_actions
             vertical=final_regularity['vertical'];demand_basis=final_regularity['demand_basis']
         else:
             from Design.SMRF_Story_Adapter import collect_gravity_cases
-            story_gravity_actions=collect_gravity_cases(actions,solver)
-            strength = story_strength_distribution(cfg, actions=actions, expected_ids=expected_ids, transfers=transfers,
-                                                   capacity=capacity, state=state,gravity_actions=story_gravity_actions)
+            story_gravity_actions=(early_story_gravity if early_strength is not None
+                                   else collect_gravity_cases(actions,solver))
+            strength = early_strength if early_strength is not None else story_strength_distribution(
+                cfg, actions=actions, expected_ids=expected_ids, transfers=transfers,
+                capacity=capacity, state=state,gravity_actions=story_gravity_actions)
             vertical = vertical_regularity(drift_screen, elf_used, strength, ledger)
             demand_basis = driver._demand_basis(cfg, torsion, elf_used, drift_screen, strength,grouped_regularity(strength, vertical))
         scwb = scwb_constraint(joint_checks, capacity)
@@ -1845,7 +1977,7 @@ def _require_family_grades(state, policy=None):
     """One grade per grade family over the full height, the gravity families on their own ladder
     (Design.Concrete_Grades; a saved record names the policy it was written under, the legacy rule when none)."""
     from Design import Concrete_Grades as cg
-    cg.require(state, cg.POLICY_ID if policy is None else policy)
+    cg.require(state, policy)
 
 
 def _section_table(state):

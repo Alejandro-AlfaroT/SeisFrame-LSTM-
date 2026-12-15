@@ -68,7 +68,8 @@ NOMINAL_BEAM_CAGE = {"bar_size": 8, "top_bars": 3, "bot_bars": 3, "side_bars": 0
 _STATE_KEYS = ("SLAB_THICKNESS_IN", "FLOOR_SUPERIMPOSED_DEAD_LOAD_KSF", "SEISMIC_LIVE_LOAD_FRACTION", "AGGREGATE_MAX_SIZE_IN",
                "REINFORCEMENT_SPECIFICATION", "MATERIAL_EXPOSURE", "FLOOR_TRANSFER", "SLAB_REINFORCEMENT", "SLAB_ACTIONS",
                "BEAM_BAR_STACKING", "BEAM_BAR_MAX_LAYERS", "BEAM_BAR_LAYER_ORDER", "JOINT_SHEAR_CATEGORIES",
-               "BEAM_CLEAR_COVER_IN", "COL_CLEAR_COVER_IN", "FY_KSI", "DETAIL_BASIS", "BEAM_TORSION_DESIGN")
+               "BEAM_CLEAR_COVER_IN", "COL_CLEAR_COVER_IN", "FY_KSI", "DETAIL_BASIS", "BEAM_TORSION_DESIGN",
+               "CONCRETE_GRADE_POLICY")
 LIMITATIONS = (
     "Column transitions follow the declared rules of Design.SMRF_Transitions (" + transition_rules.RULES_ID + "): a limited "
     "supported scope, not a statement that no other detail can be built. Actual offset bends, hoop/crosstie engagement, "
@@ -82,7 +83,8 @@ LIMITATIONS = (
     "(ACI 318-19 18.14.3.2(a), Table 9.7.6.2.2) sized for the 18.6.5 shear, and the gravity columns keep 18.7.5 in full "
     "(18.14.3.3(c)); the 18.6.4 hinge-zone and 18.6.3.2 strength-balance rules are not applied to gravity beams; the "
     "Chapter 15 joint strength of a joint direction outside the SFRS uses the Table 18.8.4.3 row of the same joint (at or "
-    "below the Table 15.4.2.3 value).",
+    "below the Table 15.4.2.3 value) unless the run declares the Chapter 15 table itself, which the capacity design then "
+    "states (gravity_joint_strength_basis).",
     "Concrete grades are one per grade family over the full height (Design.Concrete_Grades, " + cg.POLICY_ID + "): under "
     "the two-system policies the special-frame columns (6-10 ksi), the gravity columns (5-7 ksi from 5 ksi, "
     + cg.DECISION_ID + ") and the beams; gravity beams share the special-frame beam grade until a slab, pour-boundary and "
@@ -160,27 +162,78 @@ def _require_seed_sections(column, beam):
 def _seed_grades(state):
     """The grade families of a seed at their starting grades (Design.Concrete_Grades.seeded) and their description."""
     state = cg.seeded(state)
-    return state, {"policy": cg.POLICY_ID,
+    return state, {"policy": cg.active_policy_id(),
                    "families": {family: cg.grade(state, family) for family in cg.families(state.policy_id)},
                    "rule": ("a family with a declared start (the gravity ladder, 5 ksi) starts there whatever grade the "
                             "seed sections carry; the other families start at the seed's grade")}
 
 
-def seed_from_sections(column, beam, policy_id=mg.POLICY_ID):
+# The seeds made of explicit sections; the layout ladder re-seeds from either. A system seed (2026-11-14) is one whose
+# gravity system starts on its own sections.
+SEED_KIND_UNIFORM = "explicit_uniform_sections"
+SEED_KIND_SYSTEM = "explicit_system_sections"
+SEED_SECTION_KINDS = (SEED_KIND_UNIFORM, SEED_KIND_SYSTEM)
+
+
+def _gravity_seed_sections(column, beam, gravity_column, gravity_beam, policy_id):
+    """{tie kind: (b_in, h_in)} of the gravity system's own starting sections; empty when none is given.
+
+    A gravity start exists only under a two-system policy and is a size only (the gravity grades start on their own
+    ladder, Design.Concrete_Grades). It never exceeds the frame's starting section, the rule every later state keeps
+    (Design.Grouped_Search.system_coupling_problem: the gravity sections never exceed the perimeter-frame sections)."""
+    given = {kind: values for kind, values in (("gravity_column", gravity_column), ("gravity_beam", gravity_beam))
+             if values is not None}
+    if not given:
+        return {}
+    if not mg.is_system_policy(policy_id):
+        raise ValueError(f"A gravity starting section needs a two-system grouping policy; {policy_id!r} has no gravity "
+                         "system.")
+    result = {}
+    for kind, values in given.items():
+        values = tuple(values)
+        if len(values) != 2 or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0
+                                   for v in values):
+            raise ValueError(f"The seed {kind} section is (b_in, h_in), finite and positive; got {values!r}.")
+        b, h = float(values[0]), float(values[1])
+        if kind == "gravity_column" and b != h:
+            raise ValueError(f"The grouped search keeps square columns; the seed gravity column is {b:g} x {h:g}.")
+        frame = column if kind == "gravity_column" else beam
+        if b > frame[0] + 1e-9 or h > frame[1] + 1e-9:
+            raise ValueError(f"The seed {kind} section {b:g} x {h:g} in exceeds the frame's {frame[0]:g} x {frame[1]:g} in; "
+                             "the gravity sections never exceed the perimeter-frame sections.")
+        result[kind] = (b, h)
+    return result
+
+
+def seed_from_sections(column, beam, policy_id=mg.POLICY_ID, gravity_column=None, gravity_beam=None):
     """(GroupedDesign, description): every group starts on one column and one beam section (b, h, fc), under the
     grouping policy ``policy_id`` (the band policy, or the two-system policy of 2026-10-16). The seed's grades are the
     special-frame grades; the gravity columns of a two-system policy start at the gravity ladder's 5 ksi
-    (Design.Concrete_Grades), so a column the policy's layout brings into the SFRS takes the special-frame grade."""
+    (Design.Concrete_Grades), so a column the policy's layout brings into the SFRS takes the special-frame grade.
+
+    ``gravity_column`` / ``gravity_beam`` (b, h), 2026-11-14: under a two-system policy the gravity ties start on these
+    sections instead of the frame's (``_gravity_seed_sections``). Without them the seed and its description are the
+    earlier ones."""
     column, beam = tuple(float(v) for v in column), tuple(float(v) for v in beam)
     _require_seed_sections(column, beam)
+    gravity = _gravity_seed_sections(column, beam, gravity_column, gravity_beam, policy_id)
     state = mg.GroupedDesign.uniform(sp.NUM_BAY_X, sp.NUM_BAY_Y, sp.NUM_FLOOR,
                                      mg.MemberDesign("column", *column, **NOMINAL_COLUMN_CAGE),
                                      mg.MemberDesign("beam_x", *beam, **NOMINAL_BEAM_CAGE), policy_id=policy_id)
+    if gravity:
+        state = state.with_tied_designs({
+            tie: replace(design, b_in=gravity[mg.tie_kind(tie)][0], h_in=gravity[mg.tie_kind(tie)][1])
+            for tie, design in state.tie_designs().items() if mg.tie_kind(tie) in gravity})
     state, grades = _seed_grades(state)
-    return state, {"kind": "explicit_uniform_sections", "column": list(column), "beam": list(beam), "grouping_policy": policy_id,
+    description = {"kind": SEED_KIND_UNIFORM, "column": list(column), "beam": list(beam), "grouping_policy": policy_id,
                    "concrete_grades": grades,
                    "note": ("where the search starts, not a lower or upper bound on any group; the cages are placeholders "
                             "and every group's reinforcement is selected by the first evaluation")}
+    if gravity:
+        description["kind"] = SEED_KIND_SYSTEM
+        for kind, size in sorted(gravity.items()):
+            description[kind] = list(size)
+    return state, description
 
 
 def seed_from_uniform_record(record, policy_id=mg.POLICY_ID):
@@ -251,7 +304,7 @@ def _materials(cfg, state):
     # the gravity beams' shared grade lies on the gravity ladder) are in concrete_grades. Nothing picks a first grade.
     grades = {kind: sorted({state.designs[g["group_id"]].fc_ksi for g in state.groups.values()
                             if (g["member_type"] == "column") == (kind == "column")}) for kind in ("column", "beam")}
-    return {"concrete_grade_policy": cg.POLICY_ID, "concrete_grades": cg.describe(state),
+    return {"concrete_grade_policy": cg.active_policy_id(), "concrete_grades": cg.describe(state),
             "fy_ksi": sp.FY_KSI, "fyt_ksi": sp.FYT_KSI, "es_ksi": sp.ES_KSI,
             "transverse_specification": sp.TRANSVERSE_SPECIFICATION,
             "slab_fy_ksi": sp.SLAB_FY_KSI, "slab_reinforcement_specification": sp.SLAB_REINFORCEMENT_SPECIFICATION,
@@ -344,8 +397,10 @@ def systems_block(state, evidence, capacity):
         "scwb_not_required": gd.joint_check_inputs(capacity, state)["scwb_not_required"],
         "drift_model": ((evidence.get("drift_screen") or {}).get("assumptions") or {}).get("model"),
         "basis": ("perimeter special moment frames as the seismic force-resisting system and an interior gravity system "
-                  "(user decision 2026-10-16): one design per tie; the torsion, strength and drift solves on the released "
-                  "frame, the period on the entire structure (Design_Driver.PERIOD_MODEL, user decision 2026-10-24), the "
+                  "(user decision 2026-10-16): one design per tie; the torsion, strength and drift solves on the lateral "
+                  "design model (lateral_design_model: perimeter_sfrs releases the interior beams; perimeter_leaning, "
+                  "2026-11-14, releases the interior columns too), the period on the entire structure "
+                  "(Design_Driver.PERIOD_MODEL, user decision 2026-10-24), the "
                   "gravity members read from the continuous frame and checked for deformation compatibility (ACI 318-19 "
                   "18.14.2.1, ASCE 7-22 12.12.5); Design.Perimeter_Systems"),
         "period_model": driver.PERIOD_MODEL,
@@ -448,7 +503,7 @@ def build_record(search, cfg, seed, identity=None, verbose=True):
                    "candidates": search["log"], "tradeoffs": search["tradeoffs"],
                    "interpretation": search["interpretation"]},
         "legacy_uniform_summary": _legacy_summary(state),
-        "limitations": list(LIMITATIONS),
+        "limitations": list(LIMITATIONS) + cg.limitation_notes(),
     }
     if identity is not None:
         record["request_identity"] = identity
@@ -552,7 +607,7 @@ def _check_record_grades(record, state):
         raise ValueError(f"The grouped record's concrete grades cannot be read: {problem}.")
     policy = cg.policy_of_record(record)
     gd._require_family_grades(state, policy)
-    if policy == cg.POLICY_ID:
+    if policy in cg.KNOWN_POLICIES:
         saved = cg.structural((record.get("materials") or {}).get("concrete_grades") or {})
         found = differences(saved, cg.structural(_canonical(cg.describe(state))), path="materials.concrete_grades")
         if found:
@@ -598,6 +653,9 @@ def apply_grouped_design(record):
         sp.apply_reinforcement_grade(fy_ksi=selected_grade)
         slab = _validated_slab(record)
         mg.install(state)
+        if cg.policy_of_record(record) in cg.KNOWN_POLICIES:
+            # A saved record is read under the grade policy it names, which becomes the one in force (2026-11-14).
+            cg.apply_policy(cg.policy_of_record(record))
         _check_record_grades(record, state)
         driver._apply_slab(slab)
         sp.AGGREGATE_MAX_SIZE_IN = aggregate
@@ -755,8 +813,11 @@ def _common_action_checks(record, state):
 def _cfg_view(record):
     """The two policy blocks the recomputation reads, from the record's own request identity."""
     policy = (record.get("request_identity") or {}).get("policy") or {}
+    # The lateral design basis decides which gravity-rule strings the capacity design carries (2026-11-14,
+    # Design.Perimeter_Systems.reconciled_gravity_rules); a record saved before the basis existed has none.
+    demands = types.SimpleNamespace(lateral_design_basis=(policy.get("demands") or {}).get("lateral_design_basis"))
     return types.SimpleNamespace(capacity=types.SimpleNamespace(**(policy.get("capacity") or {})),
-                                 dcr=types.SimpleNamespace(**(policy.get("dcr") or {})))
+                                 dcr=types.SimpleNamespace(**(policy.get("dcr") or {})), demands=demands)
 
 
 def group_detailing_checks(record, state, capacity):
@@ -1219,6 +1280,16 @@ def qualify_grouped_design(record):
     from Design.SMRF_Qualification import _apply_verification_assertions
     base = {"schema_version": QUALIFICATION_VERSION, "implementation_stage": "partial_not_release_ready",
             "scope": grouped_scope(record)}
+    # The beam minimum steel margin the record was designed with (2026-11-11; absent in earlier records = 0.0) must be
+    # the one in force: the minimum-steel rows are recomputed, and another margin would qualify another rule.
+    recorded_margin = float((((record.get("request_identity") or {}).get("policy") or {}).get("rebar") or {})
+                            .get("rho_beam_min_margin") or 0.0)
+    if abs(recorded_margin - float(sp.BEAM_MIN_RHO_MARGIN)) > 1e-12:
+        checks = [make_check("grouped.beam_minimum_steel_basis", "Evidence integrity", float(sp.BEAM_MIN_RHO_MARGIN),
+                             recorded_margin, "==", details={"error": "the record was designed with another beam minimum "
+                                                              "steel margin than the one in force; configure the run "
+                                                              "as the record was (the runner's --beam-min-rho-margin)"})]
+        return {**base, "checks": checks, **summarize_checks(checks)}
     with scratch_state():
         try:
             apply_grouped_design(record)
@@ -1439,7 +1510,21 @@ def _qualification_checks(record, state):
             rebuilt = reconstruct_drift_checks(drift, geometry["num_floor"], geometry["story_h_in"],
                                                geometry.get("num_bay_x"), geometry.get("num_bay_y"),
                                                declared=(record.get("demand_basis") or {}).get("drift") or {},
-                                               risk_category=(record.get("seismic") or {}).get("risk_category"))
+                                               risk_category=(record.get("seismic") or {}).get("risk_category"),
+                                               redundancy_basis=(((record.get("request_identity") or {}).get("policy") or {})
+                                                                 .get("demands") or (record.get("demand_basis") or {})
+                                                                 .get("policy") or {}).get("redundancy_basis"),
+                                               # Read only for a screen made under the story-strength stability basis.
+                                               story_strength=(((record.get("demand_basis") or {}).get("torsion") or {})
+                                                               .get("strength_distribution")),
+                                               # Read for the drift force basis (2026-11-13): the policy that must name
+                                               # what the screen declares, the strength-level story forces beta keeps,
+                                               # and the site values Cs of the drift forces is formed from again.
+                                               drift_force_policy=(((record.get("request_identity") or {}).get("policy") or {})
+                                                                   .get("demands") or (record.get("demand_basis") or {})
+                                                                   .get("policy") or None),
+                                               strength_story_forces=(record.get("demand") or {}).get("story_forces_kip"),
+                                               seismic=record.get("seismic"))
             checks.append(rebuilt["integrity"])
             checks.extend(rebuilt["checks"])
         except Exception as exc:                      # noqa: BLE001 -- an unreadable saved screen is a finding, not a pass
@@ -1664,7 +1749,7 @@ def _search_with_layout_ladder(cfg, seed_state, seed, policy, log_path, verbose,
         if not policy.sfrs_layout_ladder_on_no_design:
             decision["stop"] = "ladder disabled by the search policy"
             break
-        if (seed or {}).get("kind") != "explicit_uniform_sections":
+        if (seed or {}).get("kind") not in SEED_SECTION_KINDS:
             decision["stop"] = "the ladder needs an explicit-section seed"
             break
         nxt = mg.layout_ladder_next(state.policy_id)
@@ -1683,7 +1768,9 @@ def _search_with_layout_ladder(cfg, seed_state, seed, policy, log_path, verbose,
         with scratch_state():
             mg.clear()
             sp.FLOOR_TRANSFER = sp.SLAB_REINFORCEMENT = sp.SLAB_ACTIONS = None
-            state, _description = seed_from_sections(seed["column"], seed["beam"], policy_id=nxt)
+            state, _description = seed_from_sections(seed["column"], seed["beam"], policy_id=nxt,
+                                                     gravity_column=seed.get("gravity_column"),
+                                                     gravity_beam=seed.get("gravity_beam"))
             result, cfg_out = run(state, retry_path)
         decision["attempts"].append(attempt(result, nxt, retry_path))
         logs.append([{**e, "grouping_policy": nxt} for e in result["log"]])

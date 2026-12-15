@@ -1,0 +1,8 @@
+# The capstone run records SHA-256 over the checked-out bytes of these seven files.
+train_hinge_study.py text eol=crlf
+rc_hybrid_surrogate/hinge_data.py text eol=lf
+rc_hybrid_surrogate/hinge_evaluation.py text eol=crlf
+rc_hybrid_surrogate/hinge_model.py text eol=lf
+rc_hybrid_surrogate/hinge_sample.py text eol=lf
+rc_hybrid_surrogate/hinge_study.py text eol=lf
+rc_hybrid_surrogate/hinge_training.py text eol=lf

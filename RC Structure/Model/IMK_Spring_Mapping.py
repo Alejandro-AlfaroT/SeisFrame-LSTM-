@@ -54,10 +54,18 @@ from dataclasses import asdict, dataclass
 FROZEN_V2 = "seisframe_imk_v2_frozen_20261029"
 RESEARCH_EQUIVALENT = "v2_imk_half_member_reference_research_20261028"
 LEGACY_REPLAY = "legacy_direct_interval_nominal_energy_66f964c1"
-CALIBRATIONS = (FROZEN_V2, LEGACY_REPLAY)
+# Successor candidate from the beam component study of 2026-11-26 (owner authorization the same day: a new identity
+# beside the frozen one, the frozen one stays the default). It keeps the half-member conversion of the frozen
+# calibration and changes four rules for the vertical bending of BEAMS only; columns and a beam's lateral axis keep
+# the frozen rules. See BEAM_CANDIDATE_RECORD.
+BEAM_CANDIDATE = "seisframe_imk_v3_beam_candidate_20261126"
+CALIBRATIONS = (FROZEN_V2, LEGACY_REPLAY, BEAM_CANDIDATE)
+# The calibrations that convert member intervals on the nominal half-member reference.
+HALF_MEMBER_CALIBRATIONS = (FROZEN_V2, BEAM_CANDIDATE)
 
 FROZEN_STATUS = "frozen_v2_modelling_choice_not_experimentally_validated"
 LEGACY_STATUS = "historical_replay_of_the_pre_freeze_rule"
+BEAM_CANDIDATE_STATUS = "beam_component_tested_candidate_not_approved_for_generation"
 
 # The frozen constants. They are part of the calibration identity: a build that configures other values is refused,
 # never mixed (configuration_problems).
@@ -100,17 +108,99 @@ APPROVED_SCOPE = {"JOINT_MODEL": "rigid_centerline", "BEAM_STIFFNESS_MODIFIER": 
 DU_POLICY = ("retained native cutoff: member theta_p + member theta_pc + legacy padding, installed unchanged; independent of "
              "the energy yield rotation; provisional numerical cutoff, not a collapse rotation")
 
+# ---- the beam candidate (2026-11-26) ---------------------------------------------------------------------------------
+# Constants of the candidate identity. They apply to the vertical bending of beams only.
+CANDIDATE_BEAM_STIFFNESS_FRACTION = 0.30      # effective Iy = 0.30 Ig of the rectangular web (ASCE 41-17 Table 10-5)
+CANDIDATE_ENERGY_MULTIPLE = 4.0               # Eref_S = Eref_C = 4 lambda_H My_canonical^2 / K_E
+# Lower bound of the installed sagging yield of a beam with a compression flange, as a fraction of its section-function
+# sagging strength (owner decision 2026-11-26, after the frame-level check of that day: in a building the steel couple
+# fell to 0.55-0.83 of that strength, below the two test beams, which yielded at 0.745 and 0.821 of it). A provisional
+# guard that keeps the rule inside its tested range; it is not evidence about beams below the bound.
+CANDIDATE_SAGGING_YIELD_FLOOR = 0.74
+HASELTON_EIY_BOUNDS = (0.2, 0.6)              # PEER 2007/03 Eq. 3.1 bounds on EIy / EIg
+KSI_TO_MPA = 6.894757
+BEAM_CANDIDATE_RECORD = {
+    "calibration_id": BEAM_CANDIDATE,
+    # The identity string is kept; the revision tells apart outputs made before and after a rule change.
+    "revision": 2,
+    "revisions": {
+        "1": "2026-11-26: the four beam rules as first implemented; sagging yield at the steel couple without a bound",
+        "2": ("2026-11-26: sagging yield not below 0.74 of the section-function sagging strength (owner decision after "
+              "the frame-level check on sfp1000b_case_0037_o0001)"),
+    },
+    "authorized_on": "2026-11-26",
+    "authorized_by": "principal researcher",
+    "authorization": ("implement the beam rules of the 2026-11-26 component study as a new calibration identity beside "
+                      "the frozen V2 calibration; the frozen calibration stays the default; columns keep the frozen rules"),
+    "rules": {
+        "beam_vertical_stiffness": "effective Iy = 0.30 Ig of the rectangular web (no flange), for the hinge member model",
+        "peak_to_yield": "Mc/My = 1.25 (0.89)^nu (0.91)^(0.01 f'c MPa), Haselton et al. (2008) Eq. 3.17, at nu = 0",
+        "sagging_with_compression_flange": ("My = steel couple (bottom bars at yield times the distance to the "
+                                            "yield-force centroid of the top-face steel), not below 0.74 of the "
+                                            "section-function sagging strength (provisional bound of the tested "
+                                            "range); Mc = Eq. 3.17 ratio times the section-function sagging strength"),
+        "energy": ("Eref_S = Eref_C = 4 lambda_H My_canonical^2 / K_E, K_E = 3 (EIy/EIg) Ec Ig,web / Ls with EIy/EIg of "
+                   "Eq. 3.1 at nu = 0 and Ls = L/2; A and K suppressed as in the frozen calibration"),
+        "unchanged": ("half-member conversion (n = 20, interior factor 1.05), Eq. 3.10 and 3.16 intervals, Mr/My = 0.20, "
+                      "the retained du, peak-oriented reloading; every column spring and a beam's lateral-axis spring"),
+    },
+    "evidence": ("Ma, Bertero and Popov (1976) UCB/EERC-76/2: first-loading branches of R-4 and T-2, cyclic replays of "
+                 "R-3, T-1 and T-3 (research/imk_haselton_audit_20261126, notes of 2026-11-26)"),
+    "experimental_validation": "component level, five half-scale cantilever beams of one laboratory",
+    "production_generation_authorized": False,
+    "statement": ("A candidate, not an approved calibration. Not validated for columns, for members under axial load, at "
+                  "frame level or against another test program. The energy value is a lower bound from the beam tests. "
+                  "Bar buckling is not represented. The beam stiffness applies to the hinge member model only; the "
+                  "design's elastic model is unchanged."),
+}
+
 
 def active_calibration():
     import Structure_Parameters as sp
     return getattr(sp, "IMK_MEMBER_SPRING_CALIBRATION", FROZEN_V2)
 
 
-def is_frozen(calibration=None):
+def _known(calibration):
     calibration = calibration or active_calibration()
     if calibration not in CALIBRATIONS:
         raise ValueError(f"Unknown IMK member spring calibration {calibration!r}; known: {list(CALIBRATIONS)}")
-    return calibration == FROZEN_V2
+    return calibration
+
+
+def is_frozen(calibration=None):
+    """True for the frozen V2 calibration only (not for the beam candidate)."""
+    return _known(calibration) == FROZEN_V2
+
+
+def is_beam_candidate(calibration=None):
+    return _known(calibration) == BEAM_CANDIDATE
+
+
+def uses_half_member(calibration=None):
+    """True for the calibrations that convert member intervals on the half-member reference (frozen V2, beam candidate)."""
+    return _known(calibration) in HALF_MEMBER_CALIBRATIONS
+
+
+def haselton_peak_ratio(nu, fc_ksi):
+    """Mc/My of Haselton et al. (2008) Eq. 3.17: 1.25 (0.89)^nu (0.91)^(0.01 f'c[MPa])."""
+    if not (math.isfinite(nu) and nu >= 0.0 and math.isfinite(fc_ksi) and fc_ksi > 0.0):
+        raise ValueError(f"Eq. 3.17 needs a non-negative axial ratio and a positive concrete strength; got {nu!r}, {fc_ksi!r}")
+    return 1.25 * 0.89 ** nu * 0.91 ** (0.01 * fc_ksi * KSI_TO_MPA)
+
+
+def haselton_yield_stiffness_fraction(nu, shear_span_in, depth_in):
+    """EIy/EIg of Haselton et al. (2008) Eq. 3.1: -0.07 + 0.59 nu + 0.07 Ls/H, bounded to 0.2-0.6."""
+    low, high = HASELTON_EIY_BOUNDS
+    return min(high, max(low, -0.07 + 0.59 * nu + 0.07 * shear_span_in / depth_in))
+
+
+def candidate_energy_stiffness(ec_ksi, web_inertia_in4, length_in, depth_in):
+    """K_E of the candidate's energy rule for a beam: 3 (EIy/EIg) Ec Ig,web / Ls on the half-member Ls = L/2."""
+    shear_span = 0.5 * length_in
+    fraction = haselton_yield_stiffness_fraction(0.0, shear_span, depth_in)
+    return {"K_E_kip_in_per_rad": 3.0 * fraction * ec_ksi * web_inertia_in4 / shear_span,
+            "EIy_over_EIg": fraction, "shear_span_in": shear_span, "depth_in": depth_in,
+            "Ec_ksi": ec_ksi, "web_inertia_in4": web_inertia_in4}
 
 
 def legacy_cutoff_padding(member_type, calibration=None):
@@ -120,7 +210,7 @@ def legacy_cutoff_padding(member_type, calibration=None):
     replay it is the nominal IMK_*_THETA_Y the pre-freeze rule added (same numbers by default), read as before.
     """
     kind = "column" if member_type == "column" else "beam"
-    if is_frozen(calibration):
+    if uses_half_member(calibration):
         return LEGACY_CUTOFF_PADDING_RAD[kind]
     import Structure_Parameters as sp
     return sp.IMK_COLUMN_THETA_Y if kind == "column" else sp.IMK_BEAM_THETA_Y
@@ -138,8 +228,10 @@ def configuration_problems(calibration=None):
     calibration = calibration or active_calibration()
     if calibration not in CALIBRATIONS:
         return [f"IMK_MEMBER_SPRING_CALIBRATION {calibration!r} is not one of {list(CALIBRATIONS)}"]
-    if calibration != FROZEN_V2:
+    if calibration not in HALF_MEMBER_CALIBRATIONS:
         return []
+    # The beam candidate requires the same configured state: the configured Mc/My = 1.10 is the ratio of its column
+    # springs and of a beam's lateral-axis spring; its beam ratios come from its own rules.
     required = {"IMK_MATERIAL_TYPE": "IMKPeakOriented", "IMK_USE_CALIBRATED_BACKBONE": True,
                 "IMK_DETERIORATION_MODE": "haselton_2008", "IMK_ENERGY_MAPPING_MODE": CANONICAL_BASELINE_VERSION,
                 "IMK_ENERGY_CONVENTION": ENERGY_CONVENTION, "IMK_HINGE_STIFFNESS_MODE": "member_stiffness_factor",
@@ -147,10 +239,10 @@ def configuration_problems(calibration=None):
                 "IMK_FMAXFY_POS": MC_OVER_MY, "IMK_FMAXFY_NEG": MC_OVER_MY,
                 "IMK_FRESFY_POS": MR_OVER_MY, "IMK_FRESFY_NEG": MR_OVER_MY,
                 "IMK_C_S": 1.0, "IMK_C_C": 1.0, "IMK_C_A": 1.0, "IMK_C_K": 1.0, "IMK_D_POS": 1.0, "IMK_D_NEG": 1.0}
-    problems = [f"{key} is {getattr(sp, key, None)!r}; {FROZEN_V2} requires {want!r}"
+    problems = [f"{key} is {getattr(sp, key, None)!r}; {calibration} requires {want!r}"
                 for key, want in required.items() if getattr(sp, key, None) != want]
     if getattr(sp, "IMK_MEMBER_ENERGY_CALIBRATIONS", None):
-        problems.append(f"IMK_MEMBER_ENERGY_CALIBRATIONS supplies explicit member energies; {FROZEN_V2} derives its own")
+        problems.append(f"IMK_MEMBER_ENERGY_CALIBRATIONS supplies explicit member energies; {calibration} derives its own")
     return problems
 
 
@@ -239,8 +331,12 @@ def half_member_reference(kh, *, context=None, k0_from_section=None, element_fac
     return HalfMemberReference(kh=kh, k0=k0, kb=kb, n=SPLIT_N, interior_factor=INTERIOR_FACTOR)
 
 
-def native_branch(branch, reference, *, input_sign, context=None):
-    """(native RotationalBackbone, record) for one physical member branch on the half-member reference."""
+def native_branch(branch, reference, *, input_sign, context=None, calibration=FROZEN_V2):
+    """(native RotationalBackbone, record) for one physical member branch on the half-member reference.
+
+    Under the frozen calibration (the default) the strength ratios must be the frozen constants. Under the beam
+    candidate the peak ratio is the branch's own (Eq. 3.17, or the steel-couple rule in sagging) and only the residual
+    ratio is fixed."""
     from Model.IMK_Materials import RotationalBackbone
     if not isinstance(branch, MemberBranch):
         raise TypeError(f"{_context_label(context)}: native_branch converts a MemberBranch (member intervals) only; got "
@@ -248,7 +344,11 @@ def native_branch(branch, reference, *, input_sign, context=None):
     label = f"{branch.physical_direction} branch ({input_sign} input)"
     for name in ("my", "theta_p", "theta_pc", "du", "fmax_fy"):
         _finite_positive(f"{label} {name}", getattr(branch, name), context)
-    if branch.fmax_fy != MC_OVER_MY or branch.fres_fy != MR_OVER_MY:
+    if calibration == BEAM_CANDIDATE:
+        if branch.fmax_fy < 1.0 or branch.fres_fy != MR_OVER_MY:
+            raise ValueError(f"{_context_label(context)}: {label} strength ratios {branch.fmax_fy!r}/{branch.fres_fy!r} "
+                             f"are outside {BEAM_CANDIDATE}: Mc/My at least 1 and Mr/My = {MR_OVER_MY}")
+    elif branch.fmax_fy != MC_OVER_MY or branch.fres_fy != MR_OVER_MY:
         raise ValueError(f"{_context_label(context)}: {label} strength ratios {branch.fmax_fy!r}/{branch.fres_fy!r} are "
                          f"not the frozen Mc/My = {MC_OVER_MY} and Mr/My = {MR_OVER_MY}")
     fy, k0, kb, kh = branch.my, reference.k0, reference.kb, reference.kh
@@ -295,6 +395,32 @@ def frozen_energies(lambda_haselton, my_canonical, reference, modes, *, context=
               "suppressed_modes": [m for m in modes if m not in ("S", "C")],
               "equations": ["theta_y_ref,E = My_canonical / K0",
                             "Eref_S = Eref_C = lambda_H * My_canonical * theta_y_ref,E",
+                            "Eref_A = Eref_K = 1e12 * My_canonical",
+                            "Lambda_native,m = Eref_m / My_native_positive"]}
+    return energies, record
+
+
+def candidate_energies(lambda_haselton, my_canonical, energy_stiffness, modes, *, context=None):
+    """Physical reference energies {mode: Eref} of the beam candidate's rule for a beam's vertical-bending spring.
+
+    ``energy_stiffness`` is candidate_energy_stiffness(...): the yield rotation of the energy is My_canonical / K_E with
+    Haselton's yield stiffness, not the member stiffness of the model, and the capacity is CANDIDATE_ENERGY_MULTIPLE
+    times lambda_H My_canonical theta_y,E."""
+    lam = _finite_positive("lambda_H", lambda_haselton, context)
+    mref = _finite_positive("My_canonical", my_canonical, context)
+    k_e = _finite_positive("K_E", energy_stiffness["K_E_kip_in_per_rad"], context)
+    theta_ref = mref / k_e
+    active = CANDIDATE_ENERGY_MULTIPLE * lam * mref * theta_ref
+    energies = {mode: active if mode in ("S", "C") else SUPPRESSED_MODE_LAMDA * mref for mode in modes}
+    record = {"lambda_haselton_dimensionless": lam, "My_canonical_kip_in": mref,
+              "energy_reference_theta_y_rad": theta_ref, "energy_multiple": CANDIDATE_ENERGY_MULTIPLE,
+              "energy_stiffness": dict(energy_stiffness),
+              "reference_energies_kip_in_rad": dict(energies),
+              "active_modes": [m for m in modes if m in ("S", "C")],
+              "suppressed_modes": [m for m in modes if m not in ("S", "C")],
+              "equations": ["K_E = 3 (EIy/EIg) Ec Ig,web / Ls, EIy/EIg = -0.07 + 0.07 Ls/H bounded to 0.2-0.6 (Eq. 3.1, nu = 0)",
+                            "theta_y,E = My_canonical / K_E",
+                            "Eref_S = Eref_C = 4 lambda_H * My_canonical * theta_y,E",
                             "Eref_A = Eref_K = 1e12 * My_canonical",
                             "Lambda_native,m = Eref_m / My_native_positive"]}
     return energies, record
@@ -418,40 +544,59 @@ def hinge_end_demand(points_by_axis, peaks_by_axis):
 
 def define_frozen_member_imk(material_type, mat_tag, kh, positive, negative, *, lambda_haselton, c_s, c_c, c_a, c_k,
                              d_pos, d_neg, reverse, physical_directions, provenance, context=None, length_in=None,
-                             k0_from_section=None, element_factor=None):
-    """Install one member-end spring on the frozen calibration.
+                             k0_from_section=None, element_factor=None, calibration=FROZEN_V2, beam_rules=None):
+    """Install one member-end spring on a half-member calibration (the frozen V2 one unless ``calibration`` says otherwise).
 
     ``positive`` and ``negative`` are the PHYSICAL member branches (MemberBranch), ``positive`` the canonical one;
     ``reverse`` places the physical negative branch on the native positive input (a beam's end j), exactly as the
     canonical baseline does. Every branch is converted once, the physical energies are computed from the canonical
     branch, and the native command is installed through Model.IMK_Materials' physical-energy mapping.
+
+    Under the beam candidate (``calibration`` = BEAM_CANDIDATE) ``beam_rules`` carries, for a beam's vertical-bending
+    spring, the energy stiffness of its energy rule and the record of its branch rules; the branches already hold
+    their own peak ratios. A spring without ``beam_rules`` (every column spring, a beam's lateral axis) is installed
+    with the frozen rules under the candidate's identity.
     """
     from Model import IMK_Materials as mm
+    if calibration not in HALF_MEMBER_CALIBRATIONS:
+        raise ValueError(f"{_context_label(context)}: {calibration!r} is not a half-member calibration")
+    if beam_rules is not None and calibration != BEAM_CANDIDATE:
+        raise ValueError(f"{_context_label(context)}: beam rules belong to {BEAM_CANDIDATE}, not to {calibration}")
+    candidate = calibration == BEAM_CANDIDATE
+    status = BEAM_CANDIDATE_STATUS if candidate else FROZEN_STATUS
     if getattr(mm, "_research_half_member_installed", False):
         raise RuntimeError("A process-local research half-member adapter is installed; it would map the frozen native "
                            "parameters a second time. Build in a clean process.")
     if material_type != "IMKPeakOriented":
-        raise ValueError(f"{_context_label(context)}: {FROZEN_V2} installs IMKPeakOriented only, not {material_type!r}")
+        raise ValueError(f"{_context_label(context)}: {calibration} installs IMKPeakOriented only, not {material_type!r}")
     if "member_spring_calibration" in provenance:
         raise ValueError(f"{_context_label(context)}: the provenance already records a member-to-native mapping")
     reference = half_member_reference(kh, context=context, k0_from_section=k0_from_section,
                                       element_factor=element_factor)
+    # A spring without beam rules converts under the frozen checks, whatever identity it is recorded under.
+    branch_calibration = BEAM_CANDIDATE if beam_rules is not None else FROZEN_V2
     native_pos, record_pos = native_branch(positive, reference, input_sign="negative" if reverse else "positive",
-                                           context=context)
+                                           context=context, calibration=branch_calibration)
     native_neg, record_neg = native_branch(negative, reference, input_sign="positive" if reverse else "negative",
-                                           context=context)
+                                           context=context, calibration=branch_calibration)
     modes = mm.active_energy_modes(material_type)
-    energies, energy_record = frozen_energies(lambda_haselton, positive.my, reference, modes, context=context)
-    # Lamda relative to the canonical branch (lambda_H theta_y_ref,E for S/C, the suppression value for A/K);
-    # _install_physical_energies re-derives the native Lamda_m = Eref_m / My of whichever branch is the native
-    # positive input from the energies themselves.
-    base = {mode: (energy_record["lambda_haselton_dimensionless"] * energy_record["energy_reference_theta_y_rad"]
-                   if mode in ("S", "C") else SUPPRESSED_MODE_LAMDA) for mode in modes}
+    if beam_rules is not None:
+        energies, energy_record = candidate_energies(lambda_haselton, positive.my, beam_rules["energy_stiffness"], modes,
+                                                     context=context)
+        base = {mode: (energies[mode] / positive.my if mode in ("S", "C") else SUPPRESSED_MODE_LAMDA) for mode in modes}
+    else:
+        energies, energy_record = frozen_energies(lambda_haselton, positive.my, reference, modes, context=context)
+        # Lamda relative to the canonical branch (lambda_H theta_y_ref,E for S/C, the suppression value for A/K);
+        # _install_physical_energies re-derives the native Lamda_m = Eref_m / My of whichever branch is the native
+        # positive input from the energies themselves.
+        base = {mode: (energy_record["lambda_haselton_dimensionless"] * energy_record["energy_reference_theta_y_rad"]
+                       if mode in ("S", "C") else SUPPRESSED_MODE_LAMDA) for mode in modes}
     cyclic = mm.CyclicParameters(lamda_s=base["S"], lamda_c=base["C"], lamda_k=base["K"], lamda_a=base.get("A"),
                                  c_s=c_s, c_c=c_c, c_k=c_k, c_a=c_a, d_pos=d_pos, d_neg=d_neg)
     mapping_record = {
-        "calibration_id": FROZEN_V2, "status": FROZEN_STATUS, "approval": APPROVAL,
-        "numerically_equivalent_to": RESEARCH_EQUIVALENT,
+        "calibration_id": calibration, "status": status,
+        "approval": BEAM_CANDIDATE_RECORD if candidate else APPROVAL,
+        "numerically_equivalent_to": None if candidate else RESEARCH_EQUIVALENT,
         "reference": reference.record(length_in, k0_from_section),
         "branches": {"physical_positive": record_pos, "physical_negative": record_neg},
         "energy": energy_record,
@@ -459,19 +604,24 @@ def define_frozen_member_imk(material_type, mat_tag, kh, positive, negative, *, 
         "retained_assumptions": RETAINED_ASSUMPTIONS,
         "scope": scope_record(),
     }
-    mapping = {"version": FROZEN_V2, "status": FROZEN_STATUS,
+    if candidate:
+        mapping_record["beam_rules"] = (beam_rules or {}).get("record") or {
+            "applied": False, "reason": "column spring or a beam's lateral axis: frozen rules under the candidate identity"}
+    mapping = {"version": calibration, "status": status,
                "orientation_convention": mm.CANONICAL_BASELINE_VERSION,
                "reference_direction": mm.CANONICAL_REFERENCE_DIRECTION,
                "canonical_physical_direction": physical_directions[0],
                "reference_moment_kip_in": positive.my, "base_lamda_rad": base,
                "reference_energies_kip_in_rad": energies,
                "equations": energy_record["equations"],
-               "limits": ("frozen V2 modelling choice (2026-10-29), numerically equivalent to the approved research "
-                          "profile; not an experimental calibration of the energy magnitude")}
+               "limits": (("beam candidate of 2026-11-26: component tested on five half-scale beams; a lower bound on "
+                           "the energy magnitude, not a calibration of it") if candidate else
+                          ("frozen V2 modelling choice (2026-10-29), numerically equivalent to the approved research "
+                           "profile; not an experimental calibration of the energy magnitude"))}
     installed = mm._install_physical_energies(
         material_type, mat_tag, reference.kh, native_pos, native_neg, cyclic, energies, reverse=reverse,
         physical_directions=physical_directions,
-        provenance={**provenance, "calibration_id": FROZEN_V2, "status": FROZEN_STATUS,
-                    "energy_mapping_status": FROZEN_V2, "member_spring_calibration": mapping_record},
+        provenance={**provenance, "calibration_id": calibration, "status": status,
+                    "energy_mapping_status": calibration, "member_spring_calibration": mapping_record},
         mapping=mapping)
     return installed

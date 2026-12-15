@@ -1,0 +1,2 @@
+# Preserve the upstream script checksums documented in README.md.
+*.js -text

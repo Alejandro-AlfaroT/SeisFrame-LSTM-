@@ -221,11 +221,14 @@ def _apply_floor_transfer(k, beams, bending_couples, columns, node_moments):
     for (axis, line_index, span_index), loads in beams.items():
         tag = _beam_element_tag(k, axis, line_index, span_index)
         length = sp.BAY_X if axis == "x" else sp.BAY_Y
-        for x_fraction in sorted(loads):
-            ops.eleLoad("-ele", tag, "-type", "-beamPoint", 0.0, -loads[x_fraction], x_fraction)
+        rows = [(x_fraction, -loads[x_fraction]) for x_fraction in sorted(loads)]
         for x_fraction, couple in sorted(bending_couples.get((axis, line_index, span_index), {}).items()):
-            for fraction, force in _bending_couple_pair(x_fraction, couple, length):
-                ops.eleLoad("-ele", tag, "-type", "-beamPoint", 0.0, force, fraction)
+            rows.extend(_bending_couple_pair(x_fraction, couple, length))
+        if _simple_span_transfer(tag, axis):
+            _apply_simple_span_reactions(k, axis, line_index, span_index, rows)
+            continue
+        for fraction, force in rows:
+            ops.eleLoad("-ele", tag, "-type", "-beamPoint", 0.0, force, fraction)
     for (i, j), load in columns.items():
         mx, my = node_moments.get((i, j), (0.0, 0.0))
         if load or mx or my:
@@ -233,6 +236,28 @@ def _apply_floor_transfer(k, beams, bending_couples, columns, node_moments):
     for (i, j), (mx, my) in node_moments.items():
         if (i, j) not in columns and (mx or my):
             ops.load(node_tag(k, i, j), 0.0, 0.0, 0.0, mx, my, 0.0)
+
+
+def _simple_span_transfer(tag, axis):
+    """Whether a transfer beam's point loads go to its end joints as simple-span reactions: a released beam of the
+    perimeter-leaning design model (2026-11-14). An element released in bending still passes the fixed-end moments of
+    its -beamPoint loads to its joints (measured on OpenSeesPy 3.8.0), so the pinned span is loaded at its ends; the
+    vertical load reaching each joint is the same, the spurious joint moments are gone."""
+    if getattr(sp, "LATERAL_DESIGN_MODEL", "all_frames") != "perimeter_leaning":
+        return False
+    from Model.IMK_Hinges import gravity_beam_released
+    return gravity_beam_released(tag, "beam_x" if axis == "x" else "beam_y")
+
+
+def _apply_simple_span_reactions(k, axis, line_index, span_index, rows):
+    """The vertical reactions of a simply supported span under local-z point loads (``rows`` of (fraction x of the
+    length, force; local z is global z for a beam)): (1 - x) of each force to the i joint, x to the j joint."""
+    end_i = (span_index, line_index) if axis == "x" else (line_index, span_index)
+    end_j = (span_index + 1, line_index) if axis == "x" else (line_index, span_index + 1)
+    fz_i = sum(force * (1.0 - fraction) for fraction, force in rows)
+    fz_j = sum(force * fraction for fraction, force in rows)
+    ops.load(node_tag(k, *end_i), 0.0, 0.0, fz_i, 0.0, 0.0, 0.0)
+    ops.load(node_tag(k, *end_j), 0.0, 0.0, fz_j, 0.0, 0.0, 0.0)
 
 
 # Half-separation of the force pair that carries an interior bending couple.

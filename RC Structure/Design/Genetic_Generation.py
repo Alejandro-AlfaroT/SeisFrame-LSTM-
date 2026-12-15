@@ -64,6 +64,38 @@ v11) is part of the configuration and, when declared, of the proposal policy; se
 wherever v1 is. A stiffness-sized step is not a local step in the jump draw counts, drift_sized_proposals_drawn and
 drift_sized_only_drawn count its draws, and the child-versus-parent record keeps the step's estimate beside the
 evaluated drift.
+
+v3_9 (2026-11-08): the survival and parent rule is declared (GenerationConfig.selection_policy):
+seisframe_ga_selection_v2 (the default: signature-gated progress, parents drawn uniformly, one rng.choice) or
+seisframe_ga_selection_v3 (Genetic_Population: family quality with lower bounds for incomplete families, an elite,
+parents drawn by the linear rank weights the last selection recorded, one rng.random() per draw). Progress for the
+stagnation bound uses the same order as the selection.
+
+v3_9 also keeps an unresolved reinforcement cycle's diagnosis on its observation (reinforcement_cycle) and declares
+the cycle repair policy (GenerationConfig.cycle_repair_policy): none (the default) or invariant_shortfall_v1, under
+which a generation may spend one draw on one repair child of a cycle record whose every tried state leaves the same
+selection rules unmet: single-gene proposals built from those rules (Genetic_Operators.cycle_repair_alternatives),
+one drawn uniformly (cycle_repair_uniform_v1) and evaluated completely. Each record is repaired once at most, one
+repair per generation; the record stays unresolved, is never accepted and never joins the working population by
+this route. The joint route (GenerationConfig.joint_route_policy: core_only, the default, or
+core_and_column_above_v1) declares H4's column-above step.
+
+v3_10 (2026-11-11): the drift step policy accepts stiffness_sized_v3 (Genetic_Operators v13: the concrete grades
+are held back on a drift or stability route while the route has a larger section left), and the companion policy is declared
+(GenerationConfig.beam_companion_policy: none, the default, or scwb_sized_v1: a guided beam size step of a frame beam
+short in flexure takes the columns of its joints with it). A declared companion policy is part of the proposal
+policy; a proposal's companions are kept on its record and on the observation's intervention (companions), apart from
+the requested change and the profile repair's induced changes.
+
+v3_11 (2026-11-14): the joint route accepts column_step_removed_v1 (Genetic_Operators v14: at a joint shear failure
+under a smaller column, the column above takes the size of the joint core and the core's own size step is withheld).
+
+v3_12 (2026-11-14): the column order is declared (GenerationConfig.column_order_policy: both_offered_v1, the default,
+or grade_first_v1, Genetic_Operators v15: a failing column's size step is withheld while its family has a higher
+concrete grade left; the drift and stability route is untouched). A declared order is part of the proposal policy.
+
+v3_13 (2026-11-14): the column order accepts grade_first_v2 (Genetic_Operators v16: grade_first_v1, and a threading
+blockage at a column short of its own strength raises that column's grade before it grows).
 """
 from __future__ import annotations
 
@@ -93,8 +125,15 @@ from Design.Config import BEAM_PRACTICAL_RATIO_AUTHORIZED_MAX, validate_beam_pra
 from Design.Verification_Integrity import exclusive_lease
 from Model import Member_Groups as mg
 
-VERSION = "seisframe_ga_generation_v3_8"
+VERSION = "seisframe_ga_generation_v3_13"
 INITIALIZATION_POLICIES = ("seed_only_v1", "seed_r1_neighbors_v1", "uniform_then_repair_v1", "constructive_profiles_v1")
+CYCLE_REPAIR_NONE = "none"
+CYCLE_REPAIR = "invariant_shortfall_v1"
+CYCLE_REPAIR_POLICIES = (CYCLE_REPAIR_NONE, CYCLE_REPAIR)
+CYCLE_REPAIR_DRAW = "cycle_repair_uniform_v1"
+# A cycle repair parent is incomplete only because its reinforcement passes did not settle.
+CYCLE_REPAIR_FLAGS = frozenset(("reinforcement_settled is false", "longitudinal_selection_settled is false",
+                                "hoops_settled is false"))
 ENVIRONMENT_KEYS = ("SLAB_THICKNESS_IN", "FLOOR_SUPERIMPOSED_DEAD_LOAD_KSF", "SEISMIC_LIVE_LOAD_FRACTION",
                     "FLOOR_TRANSFER", "SLAB_ACTIONS", "SLAB_REINFORCEMENT")
 CAGE_FIELDS = ("bar_size", "top_bars", "bot_bars", "side_bars", "stirrup_bar_size", "stirrup_legs", "stirrup_spacing_in",
@@ -162,6 +201,18 @@ class GenerationConfig:
     preferred_share: float = 0.80
     # H5 drift steps (Genetic_Operators v11): none (the one-step H5) or stiffness_sized_v1 (2026-11-08).
     drift_jump_policy: str = operators.DRIFT_NONE
+    # Survival and parent rule (Genetic_Population): seisframe_ga_selection_v2 (the earlier rule) or _v3 (2026-11-08).
+    selection_policy: str = population.SELECTION_POLICY
+    # Repair children of unresolved reinforcement cycles (2026-11-08): none or invariant_shortfall_v1.
+    cycle_repair_policy: str = CYCLE_REPAIR_NONE
+    # H4 at a column reduction: core_only (the earlier rule), core_and_column_above_v1 (Genetic_Operators v12) or
+    # column_step_removed_v1 (v14, 2026-11-14).
+    joint_route_policy: str = operators.JOINT_ROUTE_CORE
+    # Companion columns of a guided beam step (Genetic_Operators v13, 2026-11-11): none or scwb_sized_v1.
+    beam_companion_policy: str = operators.COMPANION_NONE
+    # A failing column's own levers (Genetic_Operators v15, 2026-11-14): both_offered_v1, grade_first_v1 or (v16)
+    # grade_first_v2.
+    column_order_policy: str = operators.COLUMN_ORDER_BOTH
 
     def validate(self):
         for name in ("population_size", "offspring_per_generation", "max_generations", "max_evaluations",
@@ -195,6 +246,16 @@ class GenerationConfig:
             raise ValueError(f"beam_jump_policy must be one of {jumps.POLICIES}")
         if self.drift_jump_policy not in operators.DRIFT_POLICIES:
             raise ValueError(f"drift_jump_policy must be one of {operators.DRIFT_POLICIES}")
+        if self.selection_policy not in population.SELECTION_POLICIES:
+            raise ValueError(f"selection_policy must be one of {population.SELECTION_POLICIES}")
+        if self.cycle_repair_policy not in CYCLE_REPAIR_POLICIES:
+            raise ValueError(f"cycle_repair_policy must be one of {CYCLE_REPAIR_POLICIES}")
+        if self.joint_route_policy not in operators.JOINT_ROUTE_POLICIES:
+            raise ValueError(f"joint_route_policy must be one of {operators.JOINT_ROUTE_POLICIES}")
+        if self.beam_companion_policy not in operators.COMPANION_POLICIES:
+            raise ValueError(f"beam_companion_policy must be one of {operators.COMPANION_POLICIES}")
+        if self.column_order_policy not in operators.COLUMN_ORDER_POLICIES:
+            raise ValueError(f"column_order_policy must be one of {operators.COLUMN_ORDER_POLICIES}")
         # (name, lower bound, whether it may equal the bound, upper bound inclusive)
         for name, low, closed, high in (("severity_floor", 0.0, False, 1.0), ("severity_cap", 0.0, False, None),
                                         ("categorical_weight", 0.0, False, 1.0), ("beam_jump_target_dcr", 0.0, False, 1.0),
@@ -225,6 +286,31 @@ class GenerationConfig:
                                  "its unit's deficit)")
             if not self.preferred_share < 1:
                 raise ValueError("preferred_share must be below 1: the normal branch keeps every eligible route")
+
+
+def _cycle_summary(raw):
+    """The diagnosis of an unresolved reinforcement cycle of one evaluation (Grouped_Design.cycle_diagnosis), or None."""
+    stage = ((raw or {}).get("stages") or {}).get("reinforcement") or {}
+    if stage.get("resolution") != "cycle_unresolved":
+        return None
+    diagnosis = ((stage.get("cycle") or {}).get("resolution") or {}).get("diagnosis") or {}
+    return {"resolution": "cycle_unresolved", **{k: diagnosis.get(k) for k in (
+        "classification", "invariant_unmet_rules", "varying_unmet_rules", "invariant_units", "alternating_groups",
+        "alternation_hoops_only", "distinct_states", "not_tried", "tried_with_rules", "tried_incomplete",
+        "tried_error")}}
+
+
+def _cycle_repair_parent(record, cycle, run):
+    """Whether an observation may parent a cycle repair: bound to the run, a valid realized design with a topology and
+    a known failure, an unresolved reinforcement cycle whose tried states share an unmet rule, and incomplete only
+    because the passes did not settle. Such a record stays unresolved; it is never a population member."""
+    flags = set(record.get("incomplete_flags") or [])
+    return (record.get("case_id") == run["case_id"] and record.get("basis_id") == run["basis_id"]
+            and record.get("valid") is True and bool(record.get("realized_identity"))
+            and bool(record.get("topology_sha256")) and record.get("classification") == "unresolved"
+            and cycle.get("resolution") == "cycle_unresolved" and cycle.get("classification") == "invariant_shortfall"
+            and bool(flags) and flags <= CYCLE_REPAIR_FLAGS
+            and any(isinstance(e, dict) and e.get("s") == "fail" for e in (record.get("checks") or {}).values()))
 
 
 DRIFT_ROW = "drift|demands.story_drift|"
@@ -287,7 +373,23 @@ def proposal_policy(config, cfg=None):
              {"drift_jump": {"policy": config.drift_jump_policy, "version": operators.VERSION,
                             "trigger_utilization": operators.DRIFT_SIZED_TRIGGER,
                             "reach": operators.DRIFT_SIZED_REACH, "target_utilization": operators.DRIFT_TARGET}})
-    return {"guided_selection": selection, "beam_jump": jump, **drift,
+    # The cycle repair route only when it is declared (2026-11-08), like the drift step rule.
+    repair = ({} if config.cycle_repair_policy == CYCLE_REPAIR_NONE else
+              {"cycle_repair": {"policy": config.cycle_repair_policy, "per_generation": 1, "per_record": 1,
+                                "draw": CYCLE_REPAIR_DRAW, "levers": operators.CYCLE_REPAIR_LEVERS,
+                                "version": operators.VERSION}})
+    joint = ({} if config.joint_route_policy == operators.JOINT_ROUTE_CORE else
+             {"joint_route": {"policy": config.joint_route_policy, "version": operators.VERSION}})
+    # The companion rule only when it is declared (2026-11-11), like the other routes.
+    companion = ({} if config.beam_companion_policy == operators.COMPANION_NONE else
+                 {"beam_companion": {"policy": config.beam_companion_policy, "version": operators.VERSION,
+                                     "reasons": list(operators.COMPANION_REASONS),
+                                     "levers": list(operators.COMPANION_LEVERS),
+                                     "strength": operators.COMPANION_STRENGTH}})
+    # The column order only when it is declared (2026-11-14), like the other routes.
+    order = ({} if config.column_order_policy == operators.COLUMN_ORDER_BOTH else
+             {"column_order": {"policy": config.column_order_policy, "version": operators.VERSION}})
+    return {"guided_selection": selection, "beam_jump": jump, **drift, **repair, **joint, **companion, **order,
             "beam_steel_ratio": None if cfg is None else jumps.ratio_ceiling(cfg),
             "authorized_beam_practical_max": BEAM_PRACTICAL_RATIO_AUTHORIZED_MAX}
 
@@ -514,7 +616,8 @@ class GenerationRun:
         self.groups = diagnostics.group_rows(seed_state)
         weights = population.features(self.genes, self.space.initial)[1]
         self.run_ctx = {"case_id": case_id, "basis_id": self.basis_id, "feature_weights": weights,
-                        "gene_kinds": [g["kind"] for g in self.genes]}
+                        "gene_kinds": [g["kind"] for g in self.genes],
+                        "selection_policy": config.selection_policy}
         self.blocks = (constructive_blocks(self.space, seed_state)
                        if config.initialization_policy == "constructive_profiles_v1" else None)
         self.steel_grade = sp.FY_KSI
@@ -1059,7 +1162,10 @@ class GenerationRun:
                 "genome": list(record["genome"]), "groups": self.groups, "joints": topology["joints"],
                 "joint_types": topology["joint_types"], "num_floor": int(self.seed_state.counts["num_floor"]),
                 "guided_policy": {"beam_jump": self.config.beam_jump_policy,
-                                  "drift_jump": self.config.drift_jump_policy}}
+                                  "drift_jump": self.config.drift_jump_policy,
+                                  "joint_route": self.config.joint_route_policy,
+                                  "beam_companion": self.config.beam_companion_policy,
+                                  "column_order": self.config.column_order_policy}}
 
     def _load_topology(self, sha):
         value = json.loads(self._path(f"topology/{sha}.json").read_text(encoding="utf-8"))
@@ -1136,7 +1242,9 @@ class GenerationRun:
             self._stop("waiting_on_dependencies", self._waiting_detail())
             return
         c = self.state["counters"]
-        parent = self.by_id[self.rng.choice(sorted(self.state["population"]))]
+        if config.cycle_repair_policy == CYCLE_REPAIR and self._cycle_repair():
+            return
+        parent = self.by_id[self._draw_parent()]
         ctx = self._parent_context(parent)
         proposal = None
         if self.rng.random() < config.guided_probability:
@@ -1216,6 +1324,77 @@ class GenerationRun:
             missed = c["preferred_selection"]["not_evaluated"]
             missed[changed] = missed.get(changed, 0) + 1
 
+    def _cycle_repair(self):
+        """One repair child of an unresolved reinforcement cycle (invariant_shortfall_v1): the earliest observation not
+        yet repaired that _cycle_repair_parent admits and no observation contradicts. Single-gene proposals are built
+        from its invariant unmet rules (Genetic_Operators.cycle_repair_alternatives), one is drawn uniformly
+        (CYCLE_REPAIR_DRAW, one rng.choice) and evaluated as any child. At most one per generation and one per record;
+        the record keeps its classification and never joins the population by this route. The outcome (the evaluated
+        child, or why there is none) is kept in the checkpoint (cycle_repairs) and the counters (cycle_repair).
+        Returns whether a proposal was made."""
+        repairs = self.state.setdefault("cycle_repairs", {})
+        if self.state.get("cycle_repair_generation") == self.state["generation"]:
+            return False
+        c = self.state["counters"].setdefault("cycle_repair", {"proposed": 0, "evaluated": 0, "not_evaluated": 0,
+                                                              "no_route": 0})
+        quarantined = {i for conflict in population.deduplicate(self._records())[2] for i in conflict["ids"]}
+        for record in sorted(self.history, key=lambda r: population.observation_order(r["id"])):
+            cycle = record.get("reinforcement_cycle") or {}
+            if record["id"] in repairs or record["id"] in quarantined or not _cycle_repair_parent(record, cycle,
+                                                                                                 self.run_ctx):
+                continue
+            rules = list(cycle.get("invariant_unmet_rules") or [])
+            ctx = self._parent_context(record)
+            alternatives = operators.cycle_repair_alternatives(ctx, rules)
+            entry = repairs[record["id"]] = {"generation": self.state["generation"], "rules": rules,
+                                               "unmatched": alternatives["unmatched"],
+                                               "proposals": len(alternatives["proposals"])}
+            self.state["cycle_repair_generation"] = self.state["generation"]
+            if not alternatives["proposals"]:
+                entry["outcome"] = "no_route"
+                c["no_route"] += 1
+                return False
+            proposal = copy.deepcopy(self.rng.choice(alternatives["proposals"]))
+            proposal["selection"] = {"policy": CYCLE_REPAIR_DRAW,
+                                     "proposal_probability": 1.0 / len(alternatives["proposals"])}
+            proposal["parent_observation"] = record["id"]
+            proposal["cycle_repair"] = {"policy": CYCLE_REPAIR, "record": record["id"], "invariant_unmet_rules": rules}
+            c["proposed"] += 1
+            # The outcome of an evaluated child is settled where the evaluation is absorbed (also on resume).
+            entry.update(requested_gene=proposal.get("requested_gene"), to=proposal.get("to"), outcome="pending")
+            counts = self.state["counters"]
+            before = {key: counts[key] for key in ("evaluations", "noop", "repair_refused", "cache_hits",
+                                                   "duplicates_within_generation")}
+            rejected = sum(counts["rejected"].values())
+            self._propose(proposal, phase="generation", ctx=ctx, parent=record)
+            if counts["evaluations"] == before["evaluations"]:
+                reason = next((key for key in ("noop", "repair_refused", "cache_hits", "duplicates_within_generation")
+                               if counts[key] != before[key]),
+                              "rejected" if sum(counts["rejected"].values()) != rejected else "other")
+                entry.update(outcome="not_evaluated", not_evaluated_reason=reason,
+                             existing_observation=(self.state["pool"][-1] if reason == "cache_hits"
+                                                   and self.state["pool"] else None))
+                c["not_evaluated"] += 1
+            return True
+        return False
+
+    def _draw_parent(self):
+        """The next child's parent: uniformly over the working population (seisframe_ga_selection_v2, one rng.choice),
+        or by the linear rank weights of the last selection (v3, one rng.random() over the sorted members)."""
+        members = sorted(self.state["population"])
+        weights = self.state.get("parent_weights") or {}
+        if self.config.selection_policy != population.SELECTION_POLICY_V3:
+            return self.rng.choice(members)
+        if any(m not in weights for m in members):
+            raise RuntimeError("the working population has a member without a parent weight")
+        total = sum(weights[m] for m in members)
+        draw = self.rng.random() * total
+        for member in members:
+            draw -= weights[member]
+            if draw < 0:
+                return member
+        return members[-1]
+
     def _waiting_detail(self):
         records = self._records()
         queue = population.evidence_queue(records, self.run_ctx)
@@ -1241,6 +1420,10 @@ class GenerationRun:
         if proposal.get("selection") is not None:
             record["selection"] = proposal["selection"]           # the guided draw: key, severity, weight, probability
             record["parent_identity"] = proposal.get("parent_identity")
+        if proposal.get("cycle_repair") is not None:
+            record["cycle_repair"] = proposal["cycle_repair"]     # a repair child of an unresolved cycle (2026-11-08)
+        if proposal.get("companions"):
+            record["companions"] = proposal["companions"]         # the columns a beam step takes with it (2026-11-11)
         try:
             repaired, trial, repair_log = self.space.repair(tuple(proposal["requested_genome"]))
         except (ValueError, mg.GroupedStateError) as exc:
@@ -1294,6 +1477,8 @@ class GenerationRun:
         intervention = {"requested": final.get("requested_change"), "induced": final.get("induced_changes", []),
                         "repair_log": repair_log, "affected_groups": final.get("affected_groups", []),
                         "affected_member_tags": len(final.get("affected_member_tags", []))}
+        if final.get("companion_changes"):
+            intervention["companions"] = final["companion_changes"]
         c["affected_groups_total"] += len(intervention["affected_groups"])
         self.state["pending"] = {"id": f"o{index:04d}", "phase": phase, "generation": self.state["generation"],
                                  "input_identity": input_identity, "genome": list(repaired), "proposal": record,
@@ -1396,7 +1581,8 @@ class GenerationRun:
                   "quantities": {k: v["value"] if v["available"] else None
                                  for k, v in (assessed.get("objectives") or {}).items()},
                   "solves": _json_safe(raw.get("solves") or {}), "evaluator_seconds": raw.get("elapsed_seconds"),
-                  "failed_stage": raw.get("failed_stage"), "stop_reason": raw.get("reason")}
+                  "failed_stage": raw.get("failed_stage"), "stop_reason": raw.get("reason"),
+                  "reinforcement_cycle": _cycle_summary(raw)}
         if raw.get("status") == "evaluated" and assessed["valid"] and state is not None:
             realized = raw["code_checks"]["realized_identity"]
             evidence = raw.get("evidence") or {}
@@ -1451,7 +1637,18 @@ class GenerationRun:
             entry = {"diagnostic_id": did, "reason": origin.get("reason"), "operator": origin.get("operator"),
                      "parent": {"status": old.get("status"), "demand": old.get("demand"), "capacity": old.get("capacity"),
                                 "comparison": old.get("comparison"), "units": old.get("units")}}
-            if component and (family, check_id) == diagnostics.EXHAUSTION_SOURCE:
+            if did.startswith("cycle:"):
+                # A cycle repair target (a selection rule): whether the child's passes settled, and whether its own
+                # unresolved cycle still names the rule (2026-11-08). A settled child carries the member checks.
+                rule = did.split(":", 1)[1]
+                cycle = child.get("reinforcement_cycle") or {}
+                unsettled = any(flag in CYCLE_REPAIR_FLAGS for flag in child.get("incomplete_flags") or [])
+                named = rule in (cycle.get("invariant_unmet_rules") or []) + (cycle.get("varying_unmet_rules") or [])
+                entry["child"] = {"status": ("unsettled_rule_named" if named else "unsettled") if unsettled
+                                  else "settled", "reinforcement_cycle": cycle.get("classification")}
+                entry["improved"] = not unsettled
+                entry["resolved"] = False if named else None
+            elif component and (family, check_id) == diagnostics.EXHAUSTION_SOURCE:
                 # An exhausted column line is resolved when the child's own diagnosis no longer names that line,
                 # whatever else keeps the row failing (its beams, another line) (2026-11-08 review).
                 child_diag = child.get("diagnostics") or {}
@@ -1494,7 +1691,7 @@ class GenerationRun:
                                                                       "estimated_utilization", "target_utilization",
                                                                       "from", "to", "rank_in_direction",
                                                                       "options_in_direction", "outcome", "basis")}
-            entry["resolved"] = entry["child"]["status"] == "pass"
+            entry.setdefault("resolved", entry["child"]["status"] == "pass")
             targets.append(entry)
         gained = sorted(k for k, e in child["checks"].items() if e["s"] in population.KNOWN
                         and ((parent.get("checks") or {}).get(k) or {}).get("s") not in population.KNOWN)
@@ -1545,6 +1742,14 @@ class GenerationRun:
         """Bookkeeping after an observation is in the history (also on resume when a pending one is adopted)."""
         c = self.state["counters"]
         c["evaluations"] += 1
+        repair = (record.get("proposal") or {}).get("cycle_repair")
+        if isinstance(repair, dict):
+            # A cycle repair child: its outcome, whichever process evaluated it (2026-11-08).
+            entry = self.state.setdefault("cycle_repairs", {}).get(repair.get("record"))
+            if entry is not None:
+                entry.update(outcome="evaluated", child=record["id"])
+            counts = c.setdefault("cycle_repair", {"proposed": 0, "evaluated": 0, "not_evaluated": 0, "no_route": 0})
+            counts["evaluated"] += 1
         phase = record["phase"]
         c["evaluations_by_phase"][phase] = c["evaluations_by_phase"].get(phase, 0) + 1
         outcome = "error" if record["outcome"] == "error" else \
@@ -1606,6 +1811,8 @@ class GenerationRun:
         decision = population.select([records[i] for i in ids], self.config.population_size, self.run_ctx,
                                      self.config.random_seed, self.state["generation"], history=history)
         self.state["population"] = decision["selected_ids"]
+        if self.config.selection_policy == population.SELECTION_POLICY_V3:
+            self.state["parent_weights"] = dict(decision["parents"]["weights"] or {})
         new_evaluations = self.state["new_in_generation"]
         changed = sorted(decision["selected_ids"]) != before
         # Progress is new information: a new realized design evaluated in this generation entered the population and

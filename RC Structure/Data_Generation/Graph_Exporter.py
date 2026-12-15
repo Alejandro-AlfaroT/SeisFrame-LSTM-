@@ -602,7 +602,7 @@ def installed_deterioration_policy():
     if mode == "direct":
         return {"mode": "direct", "basis": "IMK_LAMBDA_* constants passed unchanged (E_ref = Lamda * My)",
                 "lamda": {m: getattr(sp, f"IMK_LAMBDA_{m}") for m in modes}}
-    frozen = spring_mapping.is_frozen()
+    frozen = spring_mapping.uses_half_member()
     from Model import Member_Groups as mg
     state = mg.active()
     anchors = {}
@@ -658,6 +658,16 @@ def installed_deterioration_policy():
             "installed_values": ("per spring in the hinge registry: spring_points energy "
                                  "(energy_reference_theta_y_rad, reference_energies_kip_in_rad)"),
         }
+        if spring_mapping.is_beam_candidate():
+            # The beam candidate (2026-11-26): a beam's vertical-bending spring has its own energy rule; the rule
+            # above holds for every other spring.
+            policy["member_spring_calibration"] = spring_mapping.BEAM_CANDIDATE
+            policy["energy_rule"]["beam_vertical_bending"] = {
+                "equations": ["K_E = 3 (EIy/EIg) Ec Ig,web / Ls, EIy/EIg = -0.07 + 0.07 Ls/H bounded to 0.2-0.6",
+                              "theta_y,E = My_canonical / K_E",
+                              "Eref_S = Eref_C = 4 lambda_H * My_canonical * theta_y,E"],
+                "energy_multiple": spring_mapping.CANDIDATE_ENERGY_MULTIPLE,
+                "rules": spring_mapping.BEAM_CANDIDATE_RECORD["rules"]}
     return policy
 
 
