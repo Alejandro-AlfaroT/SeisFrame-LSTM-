@@ -35,5 +35,11 @@ RC Hybrid Surrogate Model/derived_features/
 /tmp/
 /tmp_pilot_preflight_tests/
 
-# IDE settings
+# Generated code map (rebuild with code_map/build_code_map.py)
+/code_map/CODE_MAP.md
+/code_map/code_map.json
+/code_map/code_map.html
+
+# IDE and local editor settings
 .idea/
+/.claude/launch.json

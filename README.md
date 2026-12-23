@@ -102,6 +102,7 @@ try { python -m pytest tests } finally { Pop-Location }
 python -m unittest discover -s "RC Hybrid Surrogate Model/tests"
 ```
 
-Run `python code_map/build_code_map.py` to refresh the [code map](code_map/CODE_MAP.md).
+Run `python code_map/build_code_map.py` to write `code_map/CODE_MAP.md`. The output
+is generated on your computer and is not stored in Git.
 It indexes imports and script references in both Python trees. Command-line
 tools can have no incoming imports and still be part of a workflow.
