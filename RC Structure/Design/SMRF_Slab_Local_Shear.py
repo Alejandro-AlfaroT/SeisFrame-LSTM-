@@ -1,4 +1,4 @@
-"""Actual rectangular slab critical cuts and ACI318-19 local shear checks.
+"""Actual rectangular slab critical cuts and edition-aware local shear checks.
 
 References: 8.4.4.1/.2 (printed107-108), 8.6.1.2 (111),
 22.6.2/.3/.4 (412), Table22.6.5.2 and22.6.5.3 (416).
@@ -11,9 +11,19 @@ from __future__ import annotations
 
 import math
 import numpy as np
+from Design import ACI_Edition as aci
+from Design.SMRF_Slab_Code import shear_size_factor
 from Design.SMRF_Physical_Floor_Cuts import slab_line_integral,slab_tensor,_bounds
 
 METHOD='actual_slab_critical_perimeter_aci31819_v2_code_field_and_peak_diagnostic'
+
+
+def _method():
+    return 'actual_slab_critical_perimeter_aci31825_v1' if aci.is_2025() else METHOD
+
+
+def _basis():
+    return 'ACI318-25' if aci.is_2025() else 'ACI318-19'
 
 
 def check_one_way_strength(*,fc_ksi,slab_thickness_in,cut_width_in,effective_depth_in,
@@ -33,13 +43,13 @@ def check_one_way_strength(*,fc_ksi,slab_thickness_in,cut_width_in,effective_dep
     if not all(math.isfinite(v) for v in (fc,h,b,d,area,n,q,ph,lam)) or min(fc,h,b,d,ph,lam)<=0 or area<0 or ph>1 or d>=h:
         raise ValueError('Finite physical slab dimensions, signed actions and nonnegative developed tension area required')
     if fc>10:raise ValueError('Unreinforced one-way slab shear requires fc<=10ksi under22.5.3.1')
-    rho=area/(b*d);ls=min(1.,math.sqrt(2/(1+d/10)))
+    rho=area/(b*d);ls=shear_size_factor(d)
     root=math.sqrt(1000*fc)/1000
     axial_raw=-n/(6*b*h);axial=min(axial_raw,.05*fc)
     base=8*ls*lam*rho**(1/3)*root
     upper=5*lam*root;vc=max(0.,min(base+axial,upper));capacity=ph*vc*b*d
-    return dict(method=METHOD+'/one_way_concurrent_N',status='pass' if abs(q)<=capacity else 'fail',
-        basis='ACI318-19 Table22.5.5.1(c);22.5.3.1;22.5.5.1.1-.3',
+    return dict(method=_method()+'/one_way_concurrent_N',status='pass' if abs(q)<=capacity else 'fail',
+        basis=_basis()+' Table22.5.5.1(c);22.5.3.1;22.5.5.1.1-.3',
         n_tension_kip=n,q_vertical_kip=q,rho_longitudinal=rho,lambda_s=ls,
         axial_stress_term_raw_ksi=axial_raw,axial_stress_term_ksi=axial,
         reinforcement_stress_term_ksi=base,vc_upper_limit_ksi=upper,vc_ksi=vc,
@@ -93,7 +103,7 @@ and are outside this uniform-slab geometry helper.
         vertices.extend([(midpoint-tangent*length/2).tolist(),(midpoint+tangent*length/2).tolist()])
     jc=cov+torsion
     if np.linalg.eigvalsh(jc).min()<=0:raise ValueError('Critical section has singular moment-transfer geometry')
-    return dict(method=METHOD,sides=sides,bounds_in=[x0,x1,y0,y1],effective_depth_in=d,
+    return dict(method=_method(),sides=sides,bounds_in=[x0,x1,y0,y1],effective_depth_in=d,
                 bo_in=bo,shear_area_in2=bo*d,centroid_in=center.tolist(),
                 covariance_in4=cov.tolist(),wall_torsion_in4=torsion.tolist(),Jc_in4=jc.tolist(),
                 vertices_in=vertices,column_dimensions_in=[h,b],column_center_in=[x,y],
@@ -133,7 +143,7 @@ Linear fields have their exact absolute maximum at each clipped segment end.
                 peaks.append(dict(element_id=element['id'],xy_in=[x,y],signed_shear_stress_ksi=float(value)))
                 maximum=max(maximum,abs(float(value)))
         sides.append(dict(**side,cut=cut,resultant_kip_kipin=[float(q),float(mx),float(my)]))
-    return dict(method=METHOD,trace=trace,perimeter=perimeter,sides=sides,
+    return dict(method=_method(),trace=trace,perimeter=perimeter,sides=sides,
                 slab_resultant_kip_kipin=total.tolist(),maximum_direct_slab_shear_ksi=maximum,
                 extrema=peaks,qualification_asserted=False)
 
@@ -151,12 +161,27 @@ point-stress limit. Its old conservative maximum/ratio remains explicit.
 The local check still requires model/mesh/development and gamma_f*Msc
 flexural checks under the production contract.
 """
-    fc,phi,lam,peak=map(float,(fc_ksi,phi,lambda_concrete,direct_shear_peak_ksi))
+    peak = float(direct_shear_peak_ksi)
+    if not math.isfinite(peak) or peak < 0:
+        raise ValueError('Finite nonnegative FE peak required')
+    field = critical_section_field(perimeter, fc_ksi=fc_ksi, slab_resultant_kip_kipin=slab_resultant_kip_kipin,
+                                   phi=phi, lambda_concrete=lambda_concrete)
+    governing = max(peak, field['code_peak_shear_ksi'])
+    capacity = field['phi_vc_ksi']
+    return dict(field, direct_peak_shear_ksi=peak, conservative_peak_envelope_ksi=governing,
+                conservative_peak_utilization=governing/capacity,
+                conservative_peak_status='pass' if governing<=capacity else 'fail',
+                direct_peak_role='unsmoothed physical FE stress trace; numerical refinement diagnostic')
+
+
+def critical_section_field(perimeter, *, fc_ksi, slab_resultant_kip_kipin, phi=.75, lambda_concrete=1.):
+    """Critical-section field alone, also usable with a signed free-body resultant."""
+    fc,phi,lam=map(float,(fc_ksi,phi,lambda_concrete))
     force=np.asarray(slab_resultant_kip_kipin,float)
-    if force.shape!=(3,) or not np.isfinite(force).all() or not all(math.isfinite(v) for v in (fc,phi,lam,peak)) or min(fc,phi,lam)<=0 or peak<0 or phi>1:
+    if force.shape!=(3,) or not np.isfinite(force).all() or not all(math.isfinite(v) for v in (fc,phi,lam)) or min(fc,phi,lam)<=0 or phi>1:
         raise ValueError('Finite actual signed slab V/Mx/My and material design factors required')
     d=perimeter['effective_depth_in'];bo=perimeter['bo_in'];h,b=perimeter['column_dimensions_in'];beta=max(h,b)/min(h,b)
-    ls=min(1.,math.sqrt(2/(1+d/10)));root=min(math.sqrt(fc*1000),100.)/1000
+    ls=shear_size_factor(d);root=min(math.sqrt(fc*1000),100.)/1000
     terms=[4*ls*lam*root,(2+4/beta)*ls*lam*root,(2+perimeter['alpha_s']*d/bo)*ls*lam*root]
     vc=min(terms);capacity=phi*vc
     x0,x1,y0,y1=perimeter['bounds_in'];bx,by=x1-x0,y1-y0
@@ -167,18 +192,15 @@ flexural checks under the production contract.
     gradient=np.linalg.solve(np.asarray(perimeter['Jc_in4']),demand)
     center=np.asarray(perimeter['centroid_in']);vuv=force[0]/(bo*d)
     stresses=[float(vuv+gradient@(np.array(p)-center)) for p in perimeter['vertices_in']]
-    code_peak=max(map(abs,stresses));governing=max(peak,code_peak)
-    return dict(method=METHOD,status='pass' if code_peak<=capacity else 'fail',phi=phi,
+    code_peak=max(map(abs,stresses))
+    return dict(method=_method(),status='pass' if code_peak<=capacity else 'fail',phi=phi,
                 concrete_strengths_ksi=terms,vc_ksi=vc,phi_vc_ksi=capacity,lambda_s=ls,
-                code_peak_shear_ksi=code_peak,direct_peak_shear_ksi=peak,governing_shear_ksi=code_peak,
+                code_peak_shear_ksi=code_peak,governing_shear_ksi=code_peak,
                 utilization=code_peak/capacity,vuv_ksi=abs(float(vuv)),
-                conservative_peak_envelope_ksi=governing,conservative_peak_utilization=governing/capacity,
-                conservative_peak_status='pass' if governing<=capacity else 'fail',
-                direct_peak_role='unsmoothed physical FE stress trace; numerical refinement diagnostic',
                 gamma_f={'x':gf_x,'y':gf_y},flexural_transfer_required_kipin={'x':gf_x*force[2],'y':gf_y*force[1]},
                 signed_vertex_shear_ksi=stresses,linear_shear_gradient_ksi_per_in=gradient.tolist(),
                 moment_transfer_residual_kipin=(np.asarray(perimeter['Jc_in4'])@gradient-demand).tolist(),
-                basis='ACI318-19 8.4.4.2;22.6.2.1;22.6.3.1;Table22.6.5.2',qualification_asserted=False)
+                basis=_basis()+' 8.4.4.2;22.6.2.1;22.6.3.1;Table22.6.5.2',qualification_asserted=False)
 
 
 def local_minimum_steel(perimeter,footprint,*,slab_thickness_in,fc_ksi,fy_ksi,vuv_ksi,
@@ -193,7 +215,7 @@ This function never assumes that a nominal spacing implies two integrity bars.
     h,fc,fy,vuv=map(float,(slab_thickness_in,fc_ksi,fy_ksi,vuv_ksi))
     if not all(math.isfinite(v) for v in (h,fc,fy,vuv,phi,lambda_concrete)) or min(h,fc,fy,phi,lambda_concrete)<=0 or vuv<0 or phi>1:
         raise ValueError('Actual finite local slab/material/shear inputs required')
-    d=perimeter['effective_depth_in'];ls=min(1.,math.sqrt(2/(1+d/10)))
+    d=perimeter['effective_depth_in'];ls=shear_size_factor(d)
     trigger=phi*2*ls*lambda_concrete*min(math.sqrt(fc*1000),100.)/1000
     cx,cy=perimeter['column_center_in'];hx,by=perimeter['column_dimensions_in']
     bands={'x':[max(footprint['y_min_in'],cy-by/2-1.5*h),min(footprint['y_max_in'],cy+by/2+1.5*h)],
@@ -210,6 +232,6 @@ This function never assumes that a nominal spacing implies two integrity bars.
                 if not math.isfinite(provided) or provided<0:raise ValueError('Developed physical steel area must be nonnegative finite or unknown')
                 status='pass' if provided>=required else 'fail'
             rows[name]=dict(status=status,band_in=bands[axis],bslab_in=bslab,required_in2=required,provided_in2=provided)
-    return dict(method=METHOD,trigger_shear_ksi=trigger,vuv_ksi=vuv,triggered=vuv>trigger,checks=rows,
+    return dict(method=_method(),trigger_shear_ksi=trigger,vuv_ksi=vuv,triggered=vuv>trigger,checks=rows,
                 status='unknown' if any(v['status']=='unknown' for v in rows.values()) else 'fail' if any(v['status']=='fail' for v in rows.values()) else 'pass',
-                basis='ACI318-19 8.6.1.2;Table8.4.2.2.3;22.6.5.3',qualification_asserted=False)
+                basis=_basis()+' 8.6.1.2;Table8.4.2.2.3;22.6.5.3',qualification_asserted=False)

@@ -85,6 +85,12 @@ PLAN_KEYS = ("case_id", "num_bay_x", "num_bay_y", "num_floor", "story_height_ft"
              "bay_x_width_ft", "bay_y_width_ft", "seismic_site")
 
 
+def _ground_text(case):
+    """The ground story of a case in a report line; nothing when every story is the same."""
+    ground = case.get("ground_story_height_ft")
+    return "" if ground is None or ground == case["story_height_ft"] else f" (ground {ground:g} ft)"
+
+
 class _ProgressLog:
     """Append-only attempt events and an atomic latest snapshot; never a restart checkpoint."""
 
@@ -309,9 +315,7 @@ def configure_case(case, profile_id=None, emit=False):
     """
     import Structure_Parameters as sp
     import Geometry_Overrides as go
-    overrides = {"NUM_BAY_X": case["num_bay_x"], "NUM_BAY_Y": case["num_bay_y"], "NUM_FLOOR": case["num_floor"],
-                 "STORY_H": 12.0 * case["story_height_ft"], "BAY_X": 12.0 * case["bay_x_width_ft"],
-                 "BAY_Y": 12.0 * case["bay_y_width_ft"]}
+    overrides = go.overrides_of_case(case)
     go.apply_geometry_overrides(overrides, variant_name=case["geometry_name"], emit=emit)
     sp.apply_seismic_site(case["seismic_site"])
     profile = None
@@ -687,7 +691,7 @@ def write_case_summary(row, case_dir):
     c = row["case"]
     lines = [f"# {c['case_id']} {c.get('label', '')}\n", f"{c.get('purpose', '')}\n",
              f"Geometry {c['num_bay_x']} x {c['num_bay_y']} bays, {c['num_floor']} stories; bays {c['bay_x_width_ft']} x "
-             f"{c['bay_y_width_ft']} ft; story {c['story_height_ft']} ft; site {c['seismic_site']}; name `{c.get('geometry_name')}`.",
+             f"{c['bay_y_width_ft']} ft; story {c['story_height_ft']} ft{_ground_text(c)}; site {c['seismic_site']}; name `{c.get('geometry_name')}`.",
              f"Status: {row.get('status')}; elapsed {_fmt(row.get('elapsed_s'), '{:.0f}')} s; host {row.get('host', '')}; "
              f"profile {row.get('profile_id')}; PROBE assertions {row.get('probe_assertions')}.\n"]
     if row.get("error"):
@@ -777,7 +781,7 @@ def summarize(results, root, probe, cases=None, probe_date=None, profile_id=None
     lines.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for r in rows:
         c = r["case"]
-        plan_text = f"{c['num_bay_x']}x{c['num_bay_y']}x{c['num_floor']} {c['bay_x_width_ft']:g}x{c['bay_y_width_ft']:g} ft / {c['story_height_ft']:g} ft"
+        plan_text = f"{c['num_bay_x']}x{c['num_bay_y']}x{c['num_floor']} {c['bay_x_width_ft']:g}x{c['bay_y_width_ft']:g} ft / {c['story_height_ft']:g} ft{_ground_text(c)}"
         if r.get("status") != "designed":
             lines.append(f"| {c['case_id']} | {plan_text} | {c['seismic_site']} | {str(r.get('status', '')).upper()} | | | | | | "
                          f"{str(r.get('error', ''))[:80]} | | | | | | | | {r.get('host', '')} |")

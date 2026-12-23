@@ -24,7 +24,7 @@ from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 
-from . import __version__, buildings, catalog, paths, projects, ranges, recorded, results
+from . import __version__, buildings, catalog, paths, projects, ranges, recorded, results, sections
 from .buildings import model_geometry
 
 paths.use_surrogate()
@@ -41,6 +41,7 @@ class State:
         self.jobs, self.order = {}, queue.Queue()
         self.designs, self.predictions = OrderedDict(), OrderedDict()
         self.recorded_runs, self.recorded_lock = OrderedDict(), threading.Lock()
+        self.record_rows, self.rows_lock = OrderedDict(), threading.Lock()
         self.videos = {}
         self.lock = threading.Lock()
         threading.Thread(target=self._run_jobs, name="studio-jobs", daemon=True).start()
@@ -155,6 +156,34 @@ class State:
             return json.loads(path.read_text(encoding="utf-8"))
         meta = json.loads((folder / "project.json").read_text(encoding="utf-8"))
         return buildings.library_tie_rows(meta.get("base_design_id") or meta["design_id"])
+
+    def section_layouts(self, project_id):
+        """The cross sections of a built project, laid out for drawing (sections.py). The beam bar rows are those its
+        build wrote down, else those in the saved record of its accepted design; an edited or typed building built
+        before the rows were written has none, and its beams are drawn by the rule."""
+        folder = projects.project_folder(project_id)
+        meta = json.loads((folder / "project.json").read_text(encoding="utf-8"))
+        saved, reason = None, None
+        if (folder / "design" / sections.FILE).exists():
+            saved = json.loads((folder / "design" / sections.FILE).read_text(encoding="utf-8"))
+        if saved is None or saved["rows"] is None:
+            if meta.get("spec"):
+                built = json.loads((folder / "build.json").read_text(encoding="utf-8")) if (folder / "build.json").exists() else {}
+                saved = {"slab_in": (built.get("slab") or {}).get("thickness_in"), "rows": None}
+            else:
+                saved = self.saved_rows(meta.get("base_design_id") or meta["design_id"])
+            if meta.get("spec") or meta.get("edits"):       # the record's rows are not those of the edited sections
+                saved, reason = {**saved, "rows": None}, "built before the bar rows were saved with a project"
+        return sections.of_building(self.design(project_id), self.ties(project_id), saved["rows"], saved["slab_in"], reason)
+
+    def saved_rows(self, design_id):
+        """Slab and bar rows from the saved record of an accepted design; the last few are held in memory."""
+        with self.rows_lock:
+            if design_id not in self.record_rows:
+                self.record_rows[design_id] = sections.read_record(buildings.record_path(design_id))
+                while len(self.record_rows) > 16:
+                    self.record_rows.popitem(last=False)
+            return self.record_rows[design_id]
 
     def nearest(self, query):
         """A typed geometry and site: the training building its sections start from, with that building's ties, and the
@@ -366,6 +395,8 @@ def make_handler(state):
                     return self._json(projects.list_projects())
                 if len(part) == 2 and part[0] == "project":
                     return self._json(state.project(part[1]))
+                if len(part) == 3 and part[0] == "project" and part[2] == "sections":
+                    return self._json(state.section_layouts(part[1]))
                 if len(part) == 3 and part[0] == "project" and part[2] == "recorded":
                     return self._json(state.recorded_cases(part[1]))
                 if len(part) == 4 and part[0] == "project" and part[2] == "run":
@@ -418,6 +449,8 @@ def make_handler(state):
                 if url.path == "/api/new":
                     job = state.new_building(body)
                     return self._json({"job": job["id"]})
+                if url.path == "/api/section":
+                    return self._json(sections.typed(body))
                 if url.path == "/api/edit":
                     job = state.edit(projects.safe(body["project_id"]), body.get("edits") or {})
                     return self._json({"job": job["id"]})

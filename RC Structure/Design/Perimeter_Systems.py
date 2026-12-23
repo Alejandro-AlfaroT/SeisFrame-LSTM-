@@ -47,6 +47,7 @@ import openseespy.opensees as ops
 
 import Structure_Parameters as sp
 from Analysis.Gravity import run_gravity_analysis
+from Design import ACI_Edition as aci
 from Design import Design_Driver as driver
 from Design import Gravity_Frame_Members as gravity_rules
 from Design import Group_Checks as checks
@@ -384,13 +385,13 @@ def compatibility_run(period, torsion, cfg, state=None, displacements=None, drif
                                   "analysis_models": {"all": CONTINUOUS_MODEL + " with imposed design displacement"},
                                   "members": checks.capture_member_actions(dead)})
     return {"design_displacements": displacements, "cases": cases, "solves": solves,
-            "basis": ("ACI 318-19 18.14.2.1: gravity load combinations of 5.3 including the vertical ground motion, "
+            "basis": (("ACI 318-25" if aci.is_2025() else "ACI 318-19") + " 18.14.2.1: gravity load combinations of 5.3 including the vertical ground motion, "
                       "(1.2 + 0.2 SDS) D + 1.0 L and (0.9 - 0.2 SDS) D, acting simultaneously with the design displacement "
                       "delta_u imposed at the diaphragm masters of the continuous frame (ASCE 7-22 12.12.4), each axis, "
                       "both signs; every member's induced actions are read as signed concurrent centerline actions")}
 
 
-def gravity_group_induced(compatibility, cfg, state=None):
+def gravity_group_induced(compatibility, cfg, state=None, *, capacity=None):
     """The induced-to-design-strength ratios and the 18.14.3 branch of every gravity group.
 
     The compatibility cases go through the group strength routines exactly as strength combinations do, so a
@@ -401,7 +402,7 @@ def gravity_group_induced(compatibility, cfg, state=None):
     state = mg.active() if state is None else state
     if compatibility is None or state is None:
         return {}
-    strengths = checks.strength_checks(compatibility["cases"], cfg, state)
+    strengths = checks.strength_checks(compatibility["cases"], cfg, state, capacity=capacity)
     result = {}
     for gid, row in strengths["groups"].items():
         if state.system_of(gid) != mg.SYSTEM_GRAVITY:
@@ -411,11 +412,16 @@ def gravity_group_induced(compatibility, cfg, state=None):
             governing = {"pm": {k: row["pm"].get(k) for k in ("member_tag", "combination", "axial_kip", "my_kip_in", "mz_kip_in",
                                                                "phi_mn_y_kip_in", "phi_mn_z_kip_in", "dcr", "basis")},
                          "shear": {k: row["shear"].get(k) for k in ("member_tag", "combination", "vu_kip", "phi_vn_kip", "dcr")}}
+            if aci.is_2025():
+                # A single directional Vu / phi Vn does not reproduce a governing interaction.
+                governing["shear"] = dict(row["shear"])
         else:
             positive, negative = row["flexure_positive"], row["flexure_negative"]
             moment_ratio, shear_ratio = max(positive["dcr"], negative["dcr"]), row["shear"]["dcr"]
             governing = {"flexure_positive": positive, "flexure_negative": negative,
                          "shear": {k: row["shear"].get(k) for k in ("member_tag", "combination", "vu_kip", "phi_vn_kip", "dcr")}}
+            if aci.is_2025():
+                governing["shear"] = dict(row["shear"])
         branch = gravity_rules.branch_from_ratios(moment_ratio, shear_ratio)
         result[gid] = {"member_type": row["member_type"], "tie": state.tie_of(gid), "moment_ratio": moment_ratio,
                        "shear_ratio": shear_ratio, "branch": branch["branch"], "reason": branch["reason"], "governing": governing,
@@ -457,7 +463,7 @@ def gravity_frame_evidence(compatibility, cfg, state, beams, columns, actions, e
     that branch on the hoops the capacity design selected (``beams``/``columns`` of
     Design.Group_Capacity.build_group_capacity_design). Without a compatibility run the effects of delta_u are
     not calculated and every gravity group is detailed to 18.14.3.3 (18.14.3.1)."""
-    induced = gravity_group_induced(compatibility, cfg, state)
+    induced = gravity_group_induced(compatibility, cfg, state, capacity={"beams": beams, "columns": columns})
     reconciled = reconciled_gravity_rules(cfg)
     groups, checks_out = {}, []
     for gid, group in sorted(state.groups.items()):
@@ -527,7 +533,7 @@ def gravity_frame_evidence(compatibility, cfg, state, beams, columns, actions, e
                        **({"bond_18_7_4_3": bond} if bond is not None else {})}
         checks_out.extend(checks_of)
     return {"groups": groups, "checks": checks_out, "compatibility_calculated": compatibility is not None,
-            "basis": ("ACI 318-19 18.14: each gravity group's branch (18.14.3.2 within the design strengths, 18.14.3.3 otherwise) "
+            "basis": (("ACI 318-25" if aci.is_2025() else "ACI 318-19") + " 18.14: each gravity group's branch (18.14.3.2 within the design strengths, 18.14.3.3 otherwise) "
                       "from the induced actions of the compatibility run through the group strength routines; the checks of "
                       "that branch are read on the transverse steel the capacity design selected: gravity beams carry closed "
                       "stirrups throughout at <= d/2 (18.14.3.2(a), Table 9.7.6.2.2) with the 18.6.5 shear (2026-10-18); gravity "
@@ -539,7 +545,7 @@ def reconciled_gravity_rules(cfg):
     (DemandPolicy.lateral_design_basis perimeter_leaning_gravity_v1). Under the earlier basis the earlier rules' strings
     and fields are kept, so a record saved under it replays with its own evidence; the checks are the same."""
     from Design.SMRF_Demands import LATERAL_BASIS_PERIMETER_LEANING, lateral_design_basis_id
-    return lateral_design_basis_id(getattr(cfg, "demands", None)) == LATERAL_BASIS_PERIMETER_LEANING
+    return aci.is_2025() or lateral_design_basis_id(getattr(cfg, "demands", None)) == LATERAL_BASIS_PERIMETER_LEANING
 
 
 def gravity_column_bond_evidence(bond, requirements):
@@ -547,6 +553,10 @@ def gravity_column_bond_evidence(bond, requirements):
     branch requires the bond rule (Design.Gravity_Frame_Members.column_requirements) and the result of the
     column.bar_bond_development check every column group carries (Design.Group_Capacity.column_group_bar_bond)."""
     requirements = requirements or {}
+    if aci.is_2025():
+        reason = requirements.get("bond_18_7_4_3_basis")
+        return {"required": False, "basis": reason, "check": gravity_rules.BOND_CHECK_ID,
+                "evaluated": False, "status": "not_applicable" if reason else "unknown"}
     row = {"required": bool(requirements.get("bond_18_7_4_3_required")), "basis": requirements.get("bond_18_7_4_3_basis"),
            "check": gravity_rules.BOND_CHECK_ID, "evaluated": bool(bond)}
     if bond:

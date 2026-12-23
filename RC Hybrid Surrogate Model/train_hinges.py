@@ -53,6 +53,9 @@ def parse(argv=None):
     parser.add_argument("--frame-hidden", type=int, default=128)
     parser.add_argument("--frame-layers", type=int, default=2)
     parser.add_argument("--hinge-hidden", type=int, default=64)
+    parser.add_argument("--role-split", action="store_true", help="use separate beam and column GRUs and output heads")
+    parser.add_argument("--film", action="store_true", help="modulate hinge cell inputs and outputs with the static embedding")
+    parser.add_argument("--story-context", action="store_true", help="condition hinges on motion from predicted floors")
     parser.add_argument("--dropout", type=float, default=0.0)
     for name, value in LOSS_WEIGHTS.items():
         parser.add_argument(f"--{name}-weight", type=float, default=value)
@@ -95,7 +98,8 @@ def main(argv=None):
                        spring_dim=first["spring_x"].shape[1], global_dim=first["global_x"].shape[0],
                        motion_dim=first["ground_motion"].shape[1], hidden=args.hidden, graph_layers=args.graph_layers,
                        frame_hidden=args.frame_hidden, frame_layers=args.frame_layers, hinge_hidden=args.hinge_hidden,
-                       dropout=args.dropout).to(args.device)
+                       dropout=args.dropout, role_split=args.role_split, film=args.film,
+                       story_context=args.story_context).to(args.device)
     weights = {name: getattr(args, f"{name}_weight") for name in LOSS_WEIGHTS}
     optimiser = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimiser, T_max=max(args.epochs, 1), eta_min=0.05 * args.lr)

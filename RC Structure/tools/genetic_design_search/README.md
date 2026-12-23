@@ -5,6 +5,138 @@
 - `--engine heuristic_v2` (the default, unchanged): population search, uniform crossover and failure-guided mutation (`Design/Genetic_Search.py`), described under "Search behavior" below.
 - `--engine generation_v3`: the bounded serial generation controller (`Design/Genetic_Generation.py`), described under "Generation controller (v3)".
 
+## Design objective
+
+`--design-objective staged_design_objective_v1` changes what a `generation_v3` run does once a design is
+accepted (`Design/Genetic_Objective.py`). Without it the search is unchanged. It needs
+`--grouping system_three_story_corner_v1`, the three-story grouping with the corner columns as their own
+family, and refuses an accepted-design target.
+
+1. The ordinary search runs until a design is code-accepted. That design is kept.
+2. Four screens are measured on it: the nominal strong-column ratio at noncorner joints (1.30 to 1.80) and at
+   corners (1.30 to `--objective-corner-cap`), and the factored axial ratios of the frame and gravity columns.
+   While no accepted design meets all four, the next children aim at the largest miss.
+3. Around each design that meets them the run tries a lighter cage, another arrangement and each smaller
+   section for every family and band. It ranks designs by form count, then the reinforcement preference,
+   then concrete and steel.
+
+The limits default to 128 evaluations, 42 generations and 86400 s. At `--objective-checkpoint` (96)
+`objective_at_0096.json` records the comparison. `result.json` holds the shortlist, the nearest design when
+none meets the targets, and a ledger of every planned move. A move is closed by a complete evaluation of the
+design it named or by a recorded exclusion. `local_sweep_complete` means every move is closed. It proves
+neither optimality nor qualification. The targets are research screens: missing one never changes a code
+result. The corner cap, the scope of the axial floors and the reinforcement bands are provisional.
+
+## Weak story below the top
+
+ASCE 7-22 12.3.3.1 does not permit a story below 80 percent of the strength of the story above it in Seismic
+Design Categories E and F. The story just below the top is the one at risk: the roof columns take the whole
+beam strength at the roof joint, while at a floor the columns above and below share it. The default search
+has no guided move for this failure.
+
+`--weak-story top_columns_down_v1` adds one to a `generation_v3` run. Where that story fails, it proposes the
+next two smaller sizes of the frame columns in the top three-story band, each as its own child. Every other
+check is read on the child as usual, so a column that becomes too small for the strong-column rule, drift or
+joint shear is refused there. A weak story lower in the building is reported and not acted on. In Categories
+C and D the row does not fail for this reason and the option changes nothing, apart from a story below
+65 percent, which Category D does not permit either.
+
+`--top-column-bars story_strength_v1` acts one step earlier, on either engine: it changes how the bars of the top
+frame columns are chosen inside every evaluation. By default that choice ranks the admissible bars by the use of
+their strength and by steel, and does not look at the story-strength ratio. With the option, the column lines that
+keep the ratio at 80 percent (65 percent in Category D) are tried first. It is a preference: no strength, splice or
+strong-column rule changes, bars that let the beam bars pass are never given up for it, and where no line keeps the
+ratio the choice is the ordinary one. The ratio used here is an estimate; the evaluation decides. The option is part
+of the evaluation identity, so a run with it needs a new output directory. It can be combined with `--weak-story`.
+
+## Concrete design basis
+
+Append `--aci-edition 318-25` to either engine's arguments for the conventional grouped redesign.
+Run with `--plan-only` first. Inspect `design_basis` in the request and evaluation policy,
+and in the generation basis for v3. The option selects the US January 2025 first printing,
+September 24, 2026 errata and ASCE 7-22. The default remains `318-19` for legacy experiments.
+Use a new output directory for a changed basis. A resume with another edition, method contract
+or edited request is refused. For Python callers, enclose preparation, evaluation and record
+replay in `with Design.ACI_Edition.use("318-25"):` after importing `Design.ACI_Edition`.
+
+The 2025 option applies to the conventional grouped frame and its optional plate transfer.
+The uniform driver and alternate computed common-action procedure are outside this implementation.
+System policies use Chapter 15 for gravity joints. The frame checks include revised beam width
+and projection, lap spacing, column development and confinement, joint faces and paired
+column shear demands at the same end in the same combination. A legacy Type 2 device
+listing cannot establish a new splice class.
+
+For 318-25, each beam and both directions of each column are screened under §21.2.4.1.
+The shared cage uses ϕ = 0.75 only if every member can develop nominal flexure before
+shear governs. The check also requires the section-size limit to clear that demand.
+Incomplete evidence or a failed comparison retains the conservative 0.60 factor.
+Beam checks reserve transverse steel for torsion and bound flexure under collector
+forces. Column checks maximize the nominal moment at each end over the earthquake
+axial range. Gravity members include imposed displacement cases. The Chapter 18
+probable-moment shear demand, joint factors and diaphragm checks remain separate.
+The `member.shear_phi` rows summarize the selected and installed cages. The detailed
+capacity record stores per-beam results in `phi_check.members` and per-column results
+under each story and direction in `phi_checks`.
+
+To use supplemental reinforcement, pass `--aci-edition 318-25 --slab-placement local_continuous_v1`
+with conventional floor transfer enabled. Omitting the placement option preserves the
+uniform mat search and the earlier request format. The new request records the placement
+policy and stores the selected paths' digest in the slab layout. Repricing checks for
+changed coordinates even when the nominal layer pitches stay the same.
+
+This option starts from strip and diaphragm requirements. It checks whole straight
+lines across all stories, first trying nominal grid offsets and supplemental bottom
+runs through deficient column lines. If no such grid fits, it redistributes runs
+without increasing the base pitch. It allows a tighter base pitch when necessary.
+The procedure uses full-length unspliced runs, common bar size, cover and perimeter
+hook geometry. It retains the base strip design for distributed slab checks. It
+counts installed bars in each effective beam flange, distinguishes physical joints,
+and prices whole bar cuts including hooks. Compare legacy weight estimates by
+recounting the legacy placement on the same cut-length basis.
+
+For floor transfers, the selector retries mat pitches with the installed bar placement.
+The independent integrity check requires two developed bottom bars on each axis at every support.
+The support screen sums the exported plate reactions and couples inside the critical perimeter
+and subtracts the applied pressure within the cut for each pattern. It uses the model's
+centerline plate rectangle and the vertical components of the frame combinations. It does
+not establish lateral slab transfer, local mesh convergence or the validity of the idealization.
+
+To stagger the beam laps along the span, add `--beam-laps staggered_beam_contact_laps_v1` to the
+318-25 arguments. Without it, the laps and the request keep their earlier form. The search places
+each lap between the 2h end zones, one length per face, and picks the closure corner of every hoop.
+It tries the lengths of Table 25.4.2.3 first. Five open code readings are off unless each is named with
+`--beam-lap-choice`:
+
+| Choice | What it allows |
+|---|---|
+| `count_hoops_in_lap_length` | Lap length by Eq. (25.4.2.4a) with Ktr of the installed hoops, when the table length has no layout |
+| `match_shorter_layer` | 25.2.2 met by lining up the layer with fewer bars |
+| `turn_hoop_closure` | The hoop closure corner changes along the beam |
+| `bend_inside_2h` | The offset bend beside a lap enters the 2h end zone; the lap does not |
+| `hoop_legs_from_outer_row` | Hoop legs counted on the bars closest to each face (18.6.4.2) |
+
+The request and the design record store the method and the named choices, and replay fails if they
+change. A failed layout lists the choices that would let it pass (`passes_with_choices`), except the
+hoop-leg one: there the check reports `legs_beyond_outer_row`. `capacity_design.beam_lap_policy` lists
+the groups that rely on each choice. These choices are not an approved design basis.
+
+With `--slab-placement local_continuous_v1` as well, the installed bars make room for the laps:
+
+- **Bottom bars:** where the second bar rows block the hoop hook at all four corners, the second bottom
+  row rises to the next 0.5 in step that clears it.
+- **Slab bars:** the slab placement keeps out of the lanes that the lapped bars need in parallel beams.
+
+Both are placement rules on the 0.5 in bar grid. The strength checks use the moved bars. The slab record
+stores the rule as `beam_lap_room`, and replay fails if it does not match the lap method.
+
+The slab uses normalweight concrete without openings or shear reinforcement. The screen
+keeps the direct-stress steel trigger separate from peak shear with moment transfer.
+A triggered steel check requires developed area by face and direction. Missing evidence for
+this check, collector confinement, high-axial gravity beam hoops or splice class blocks a pass.
+
+The reported result is a research candidate screen. A checked design still requires a
+separate engineering review. No saved 318-19 result is upgraded by selecting this option.
+
 ## Generation controller (v3)
 
 Modules:
@@ -142,7 +274,7 @@ python tools/genetic_design_search/run.py --manifest <screening_plan.json> --cas
 
 Choose sections on that case's declared ladders. `--plan-only` prints the configured inputs, source hashes and all genes without solving or writing files. Replace `--plan-only` with `--output-dir <new-directory>` to run. Existing output directories are refused. `--grouping` can select another existing grouping policy; `auto` resolves the starting layout and does not escalate layouts within this search.
 
-Alternatively use `--case-file <case.json>` with a JSON object containing `case_id`, `geometry_name`, `num_bay_x`, `num_bay_y`, `num_floor`, `story_height_ft`, `bay_x_width_ft`, `bay_y_width_ft` and `seismic_site`. `--profile` optionally selects an existing analysis profile. Without it, the configured model profile is retained and recorded.
+Alternatively use `--case-file <case.json>` with a JSON object containing `case_id`, `geometry_name`, `num_bay_x`, `num_bay_y`, `num_floor`, `story_height_ft`, `bay_x_width_ft`, `bay_y_width_ft` and `seismic_site`. `ground_story_height_ft` is optional: the height of the first story when it is taller than `story_height_ft` (a value equal to it is the same building). The evidence profiles of the common-action procedure and the uniform-section search refuse a taller ground story. `--profile` optionally selects an existing analysis profile. Without it, the configured model profile is retained and recorded.
 
 Outputs:
 

@@ -76,7 +76,8 @@ def diaphragm_inputs_from_state(elf, risk_category=None, policy=None):
     return {
         "code": "ACI 318-19 18.12 with ASCE 7-22 12.10.1.1 diaphragm forces",
         "geometry": {"num_bay_x": int(sp.NUM_BAY_X), "num_bay_y": int(sp.NUM_BAY_Y), "num_floor": int(sp.NUM_FLOOR),
-                     "bay_x_in": float(sp.BAY_X), "bay_y_in": float(sp.BAY_Y), "story_h_in": float(sp.STORY_H)},
+                     "bay_x_in": float(sp.BAY_X), "bay_y_in": float(sp.BAY_Y), "story_h_in": float(sp.STORY_H),
+                     **sp.ground_story_record()},
         "sections": {"b_beam_in": float(sp.B_BEAM), "h_beam_in": float(sp.H_BEAM),
                      "b_col_in": float(sp.B_COL), "h_col_in": float(sp.H_COL)},
         "slab": {"thickness_in": float(sp.SLAB_THICKNESS_IN), "fc_ksi": fc, "fy_ksi": float(sp.SLAB_FY_KSI),
@@ -329,7 +330,7 @@ def _input_consistency_problems(record, saved):
     problems = []
     g, slab_rec = record.get("geometry") or {}, record.get("slab") or {}
     inputs_g = saved.get("geometry") or {}
-    for key in ("num_bay_x", "num_bay_y", "num_floor", "bay_x_in", "bay_y_in", "story_h_in"):
+    for key in ("num_bay_x", "num_bay_y", "num_floor", "bay_x_in", "bay_y_in", "story_h_in", "ground_story_h_in"):
         if inputs_g.get(key) != g.get(key):
             problems.append(f"geometry.{key}")
     sections = record.get("sections") or {}

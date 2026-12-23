@@ -27,7 +27,8 @@ Category III to II) is the same model declared under Risk Category II. The risk 
 identity, so the two profiles never stand for each other.
 
 What the profile does NOT do: it does not create clear spans or rigid end offsets (``rigid_centerline``
-is a centerline idealisation: beams and columns meet at one node), it does not defer joint DESIGN (joint
+is a centerline idealisation: beams and columns meet at one node; the one exception is the profile with column joint
+zones, V2_FLEXURE_RESPONSE_STIFFNESS_COLUMN_ZONES, 2026-12-22), it does not defer joint DESIGN (joint
 shear, confinement, anchorage, bar fit and strong-column/weak-beam checks stay in the design loop), it
 does not establish experimental validation of the member calibration (the freeze is a modelling choice) and it
 does not release generation. The hinge rotation it produces is the total relative spring rotation of a member
@@ -218,6 +219,58 @@ PROFILES[V2_FLEXURE_BEAM_CANDIDATE] = {
 }
 
 
+# The Risk Category II model on the member stiffness decided for the next dataset (2026-12-07). Only the stiffness of the
+# hinge member model differs, so it reinstalls designs made for V2_FLEXURE_RISK_II (design_profile); its own identity
+# keeps its outputs apart from V2 outputs.
+RESPONSE_STIFFNESS_IMK = "seisframe_imk_v2_response_stiffness_20261207"   # Model/IMK_Spring_Mapping.RESPONSE_STIFFNESS
+V2_FLEXURE_RESPONSE_STIFFNESS = "v2_nonlinear_flexure_risk_ii_response_stiffness_20261207"
+PROFILES[V2_FLEXURE_RESPONSE_STIFFNESS] = {
+    "settings": {**PROFILES[V2_FLEXURE]["settings"], "IMK_MEMBER_SPRING_CALIBRATION": RESPONSE_STIFFNESS_IMK},
+    "required_state": {"IMK_ENERGY_MAPPING_MODE": "canonical_physical_orientation_baseline_v1",
+                       "ASCE_RISK_CATEGORY": "II"},
+    "design_profile": V2_FLEXURE_RISK_II,
+    "explicit_face_slip_interfaces": False,
+    "joint_springs": False,
+    "declarations": {
+        **PROFILES[V2_FLEXURE_RISK_II]["declarations"],
+        "scope": ("nonlinear member-flexure model of the next dataset, on designs made for the Risk Category II V2 model; "
+                  "diagnostic, not production acceptance"),
+        "member_energy": ("the frozen V2 rule lambda_H * My_canonical^2 / K0 on the canonical_physical_orientation_baseline_v1 "
+                          "orientation, with K0 from the member stiffness below, so a softer member carries a larger S and C "
+                          "energy; A and K suppressed; a modelling choice, not an experimental calibration"),
+        "member_spring_calibration": (
+            "seisframe_imk_v2_response_stiffness_20261207: every rule of the frozen V2 calibration on another member "
+            "stiffness (decided 2026-12-07 by the principal researcher). Not experimentally validated; no column test has "
+            "been replayed; not a dataset-release certification"),
+        "member_stiffness": ("columns 0.30 Ig at a gravity axial ratio up to 0.1, rising linearly to 0.70 Ig at 0.5 (ACI "
+                             "318-25 Table A.8.4); beams 0.30 Ig of the web. The design's elastic model keeps 0.70 Ig and "
+                             "0.35 Ig of the T/L section; periods and drifts of the two models differ"),
+    },
+}
+
+# The same with rigid joint zones in the columns (decided 2026-12-22; Model/Column_Joint_Zones). A separate identity, so
+# that the member stiffness of 2026-12-07 on the centerline frame stays available for comparison.
+COLUMN_ZONES_IMK = "seisframe_imk_v2_response_stiffness_column_zones_20261222"   # IMK_Spring_Mapping, same name
+V2_FLEXURE_RESPONSE_STIFFNESS_COLUMN_ZONES = "v2_nonlinear_flexure_risk_ii_response_stiffness_column_zones_20261222"
+PROFILES[V2_FLEXURE_RESPONSE_STIFFNESS_COLUMN_ZONES] = {
+    **PROFILES[V2_FLEXURE_RESPONSE_STIFFNESS],
+    "settings": {**PROFILES[V2_FLEXURE_RESPONSE_STIFFNESS]["settings"], "IMK_MEMBER_SPRING_CALIBRATION": COLUMN_ZONES_IMK},
+    "declarations": {
+        **PROFILES[V2_FLEXURE_RESPONSE_STIFFNESS]["declarations"],
+        "joint_idealisation": ("rigid joints: a column is rigid from the joint center to the face of the deepest beam there, "
+                               "with its hinges at the beam faces and no zone at the base; beams reach the joint center "
+                               "(PEER/ATC-72-1, 3.4.3). No joint spring, no elastic panel model"),
+        "member_spring_calibration": (
+            "seisframe_imk_v2_response_stiffness_column_zones_20261222: the member stiffness decided on 2026-12-07 with the "
+            "column joint zones decided on 2026-12-22 by the principal researcher; the half-member of a column is taken on "
+            "its clear height. Not experimentally validated; no column test has been replayed; no history has been run; not a "
+            "dataset-release certification"),
+        "member_stiffness": (PROFILES[V2_FLEXURE_RESPONSE_STIFFNESS]["declarations"]["member_stiffness"]
+                             + ". The design's elastic model has no joint zones"),
+    },
+}
+
+
 def _value(key):
     if key == "NTHA_HINGE_HISTORY_STRIDE":
         return int(getattr(sp, key, 8))
@@ -305,6 +358,7 @@ def installed_topology():
     import openseespy.opensees as ops
     from Model.IMK_Hinges import hinge_registry, hinge_element_tag
     from Model.Joint_Springs import joint_registry
+    from Model import Column_Joint_Zones as column_zones
     from Model import Deformation_Ownership as own
 
     try:
@@ -333,6 +387,8 @@ def installed_topology():
     slip_owners, panel_owners, slip_indicators, installed_material_types, energy_modes = {}, {}, {}, {}, {}
     spring_calibrations = {}
     members_framing_into_a_beam_core = 0
+    zone_columns = sum(1 for entry in registry.values() if entry.get("joint_zones"))
+    zone_elements = sum(1 for t in tags if column_zones.ZONE_TAG_BASE < t < (joint_base or hinge_base))
     for entry in registry.values():
         tally(energy_modes, entry.get("energy_mapping_mode"))
         # The calibration each installed material's own provenance records (a released end has none), so the
@@ -345,7 +401,8 @@ def installed_topology():
                 provenance = material.get("provenance") or {}
                 mapping = provenance.get("member_spring_calibration")
                 tally(spring_calibrations, mapping["calibration_id"] if mapping else LEGACY_IMK)
-        if entry.get("end_node_i") != entry.get("node_i") or entry.get("end_node_j") != entry.get("node_j"):
+        if not entry.get("joint_zones") and (entry.get("end_node_i") != entry.get("node_i")
+                                             or entry.get("end_node_j") != entry.get("node_j")):
             members_framing_into_a_beam_core += 1
         for end in ("i", "j"):
             owned = (entry.get("deformation_ownership") or {}).get(end) or {}
@@ -384,6 +441,9 @@ def installed_topology():
         "slip_domain": own.slip_domain(),
         "joint_model_configured": getattr(sp, "JOINT_MODEL", None),
         "joint_springs_installed": bool(joint_elements) or bool(joint_registry()) or bool(beam_core_nodes),
+        # Only where a build has them (the profile with column joint zones), so every other record reads as before.
+        **({"column_joint_zones": {"columns": zone_columns, "elements_in_domain": zone_elements}}
+           if zone_columns or zone_elements else {}),
     }
 
 
@@ -432,6 +492,12 @@ def verify_installed_domain(profile_id=None, *, raise_on_failure=False):
         if required_calibration and set(topology["installed_member_spring_calibrations"]) - {required_calibration}:
             problems.append(f"member spring calibrations installed: {topology['installed_member_spring_calibrations']}, "
                             f"the profile requires {required_calibration}")
+        if required_calibration == COLUMN_ZONES_IMK:
+            from Model import Column_Joint_Zones as column_zones
+            wrong = column_zones.installation_problems()
+            problems.extend(wrong[:5] + ([f"and {len(wrong) - 5} more column ends"] if len(wrong) > 5 else []))
+        elif topology.get("column_joint_zones"):
+            problems.append(f"column joint zones are installed ({topology['column_joint_zones']}); the profile has none")
         if not profile["joint_springs"] and topology["joint_springs_installed"]:
             problems.append(f"{topology['joint_spring_elements_in_domain']} joint spring elements / "
                             f"{topology['joint_registry_entries']} joint registry entries are installed; the profile installs none")

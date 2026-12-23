@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import math
 
+from Design.Section_Design import beam_geometry_clause, beam_minimum_width_in, centered_beam_projection_in
 from Design.SMRF_Common import make_check, not_evaluated
 from Design.SMRF_Beam_Slab_Strength import validate_bar_rows
 from Design.SMRF_Beam_Steel import beam_face_steel_limits
@@ -196,8 +197,8 @@ def evaluate_detailing(inputs):
     bar_factor = sp.hoop_spacing_bar_factor(material.get("fy_ksi") or 60)   # 18.6.4.4 / 18.7.5.3: 6 db (Grade 60), 5 db (Grade 80)
     try:
         b, h = _dimensions(beam)
-        check("beam.minimum_width", "ACI 318-19 18.6.2.1(b)", b, min(0.3 * h, 10), ">=")
-        # Proportioning rules of the design basis (2026-10-14), stricter than 18.6.2.1(b): the web is at
+        check("beam.minimum_width", beam_geometry_clause("b"), b, beam_minimum_width_in(h), ">=")
+        # Additional proportioning rules of the design basis (2026-10-14): the web is at
         # least BEAM_MIN_WIDTH_DEPTH_RATIO of the depth and the depth at least BEAM_MIN_DEPTH_WIDTH_RATIO
         # of the web (no square beams).
         from Design.Section_Design import BEAM_MIN_WIDTH_DEPTH_RATIO, BEAM_MIN_DEPTH_WIDTH_RATIO
@@ -214,11 +215,10 @@ def evaluate_detailing(inputs):
             raise ValueError("Beam effective depth must be positive.")
         for axis, column_depth, column_width in (("x", ch, cb), ("y", cb, ch)):
             span = _num(geo, f"span_{axis}_in", strictly_positive=True)
-            check("beam.clear_span", "ACI 318-19 18.6.2.1(a)", span - column_depth, 4 * d, ">=", axis)
+            check("beam.clear_span", beam_geometry_clause("a"), span - column_depth, 4 * d, ">=", axis)
             # Centered beam: projection measured separately on each side.
-            projection = max(0, (b - column_width) / 2)
-            check("beam.column_projection", "ACI 318-19 18.6.2.1(c)", projection,
-                  min(column_width, 0.75 * column_depth), location=axis)
+            projection, limit = centered_beam_projection_in(b, column_width, column_depth)
+            check("beam.column_projection", beam_geometry_clause("c"), projection, limit, location=axis)
     except (ValueError, TypeError, AttributeError) as exc:
         unknown("detailing.geometry_complete", "ACI 318-19 18.6.2; 18.7.2", exc)
 

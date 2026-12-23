@@ -12,23 +12,21 @@ import time
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
 
 from rc_hybrid_surrogate.data import (
-    HybridDataset,
     NormalizationStats,
-    collate_hybrid,
     discover_samples,
     grouped_split,
+    make_loader,
     move_batch,
     stratified_grouped_split,
     write_split_manifest,
 )
+from rc_hybrid_surrogate.features import load_configured_features, load_group_intensity_scores
 from rc_hybrid_surrogate.losses import masked_smooth_l1
 from rc_hybrid_surrogate.metrics import ResponseMetrics
-from rc_hybrid_surrogate.model import HybridGNNLSTM
+from rc_hybrid_surrogate.model import make_model
 from rc_hybrid_surrogate.plotting import LossPlotter
-from rc_hybrid_surrogate.features import EngineeredFeatureCache, load_group_intensity_scores
 
 
 MODEL_ROOT = Path(__file__).resolve().parent
@@ -83,38 +81,6 @@ def seed_everything(seed: int) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
-
-
-def make_model(config: dict) -> HybridGNNLSTM:
-    return HybridGNNLSTM(
-        graph_hidden_dim=int(config["graph_hidden_dim"]),
-        graph_layers=int(config["graph_layers"]),
-        condition_dim=int(config["condition_dim"]),
-        lstm_hidden_dim=int(config["lstm_hidden_dim"]),
-        lstm_layers=int(config["lstm_layers"]),
-        dropout=float(config["dropout"]),
-        engineered_dim=int(config.get("engineered_feature_dim", 0)),
-    )
-
-
-def make_loader(
-    records, stats, config, shuffle: bool, engineered_features=None
-) -> DataLoader:
-    dataset = HybridDataset(
-        records,
-        normalization=stats,
-        engineered_features=engineered_features,
-        sequence_stride=int(config["sequence_stride"]),
-        maximum_steps=config.get("maximum_steps"),
-    )
-    return DataLoader(
-        dataset,
-        batch_size=int(config["batch_size"]),
-        shuffle=shuffle,
-        num_workers=int(config["data_loader_workers"]),
-        collate_fn=collate_hybrid,
-        pin_memory=torch.cuda.is_available(),
-    )
 
 
 def _atomic_torch_save(payload: dict, path: Path) -> None:
@@ -277,18 +243,9 @@ def main():
     roots = args.dataset_root or [str(path) for path in DEFAULT_DATASET_ROOTS]
     records = discover_samples(roots)
     print(f"Discovered {len(records)} successful hybrid samples.")
-    engineered_features = None
-    engineered_dimension = int(config.get("engineered_feature_dim", 0))
-    if engineered_dimension > 0:
-        engineered_features = EngineeredFeatureCache.load(args.engineered_feature_cache)
+    engineered_features = load_configured_features(args.engineered_feature_cache, config)
+    if engineered_features is not None:
         selected_groups = config.get("engineered_feature_groups")
-        if selected_groups:
-            engineered_features = engineered_features.select_groups(selected_groups)
-        if engineered_features.dimension != engineered_dimension:
-            raise ValueError(
-                "Configured engineered_feature_dim does not match the feature cache: "
-                f"{engineered_dimension} != {engineered_features.dimension}."
-            )
         missing = [
             record.sample_id
             for record in records
@@ -315,25 +272,18 @@ def main():
 
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    split_options = {
+        "train_fraction": float(config["train_fraction"]),
+        "validation_fraction": float(config["validation_fraction"]),
+        "seed": int(config["seed"]),
+        "test_group_count": config.get("test_group_count"),
+    }
     group_scores = None
     if config.get("stratify_split", False):
         group_scores = load_group_intensity_scores(args.engineered_feature_cache)
-        splits = stratified_grouped_split(
-            records,
-            group_scores,
-            train_fraction=float(config["train_fraction"]),
-            validation_fraction=float(config["validation_fraction"]),
-            seed=int(config["seed"]),
-            test_group_count=config.get("test_group_count"),
-        )
+        splits = stratified_grouped_split(records, group_scores, **split_options)
     else:
-        splits = grouped_split(
-            records,
-            train_fraction=float(config["train_fraction"]),
-            validation_fraction=float(config["validation_fraction"]),
-            seed=int(config["seed"]),
-            test_group_count=config.get("test_group_count"),
-        )
+        splits = grouped_split(records, **split_options)
     write_split_manifest(output_dir / "splits.json", splits)
     print(
         "Split sizes: "

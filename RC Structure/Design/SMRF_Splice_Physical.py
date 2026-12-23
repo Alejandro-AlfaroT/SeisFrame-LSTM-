@@ -25,8 +25,10 @@ def group_beam_lanes(state=None):
     from Design.SMRF_Cage_Geometry import thread_bars,clear_spacing_limit
     from Design.SMRF_Transitions import bar_coordinates
     state=state or mg.active()
-    key=(state.identity(),sp.COL_CLEAR_COVER_IN,sp.BEAM_CLEAR_COVER_IN,sp.AGGREGATE_MAX_SIZE_IN,
-         sp.BAR_POSITION_GRID_IN,sp.BAR_LAYOUT_HOOP_DB_IN,sp.SLAB_THICKNESS_IN,sp.BAY_X,sp.BAY_Y,sp.STORY_H,sp.FY_KSI,
+    key=(state.identity(),sp.DETAIL_BASIS,sp.beam_bar_stacking_convention(),sp.BEAM_BAR_MAX_LAYERS,
+         sp.BEAM_BAR_STACKING_INTERLAYER_CLEAR_MIN_IN,sp.COVER,
+         sp.COL_CLEAR_COVER_IN,sp.BEAM_CLEAR_COVER_IN,sp.AGGREGATE_MAX_SIZE_IN,
+         sp.BAR_POSITION_GRID_IN,sp.BAR_LAYOUT_HOOP_DB_IN,sp.SLAB_THICKNESS_IN,sp.BAY_X,sp.BAY_Y,sp.STORY_H,sp.GROUND_STORY_H,sp.FY_KSI,
          sp.BEAM_BAR_LAYER_ORDER,json.dumps((sp.SLAB_REINFORCEMENT or {}).get("layout"),sort_keys=True))
     if key in _LANES:
         return _LANES[key]

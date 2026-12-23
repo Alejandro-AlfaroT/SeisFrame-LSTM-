@@ -57,7 +57,7 @@ Display plays the prediction as the building under the ground motion, with nothi
 | Hinge colour and size | The predicted plastic rotation (or M / My) of each member end, from the 0.1 s frames of the hinge arrays (the last frame at or before t). Hinges below 1 mrad are hidden in the plastic views. |
 | Exaggeration (Deformation x 1 to 50) | A display factor on all motion; x 1 is true scale. The factor is written on the view and on every video. |
 | Moving ground ("Ground moves", can be switched off) | Not a model output: the applied acceleration record high-pass filtered at 0.1 Hz and integrated twice (without the filter, double integration drifts). Drawn with the same factor as the building. |
-| Strips | Every recorded acceleration sample and every predicted roof-drift step; within each pixel column the line spans the smallest and largest sample, so no peak is hidden. |
+| Record (the navy band under the view) | Four rows on one time axis: the applied ground acceleration X and Y and the roof displacement X and Y. Every recorded acceleration sample and every predicted roof step is drawn; within each pixel column the line spans the smallest and largest sample, so no peak is hidden. The band is also the time control: click or drag on it, or use the arrow keys. The values at the time line are listed at its right end. |
 
 | Live hysteresis (a clicked hinge) | The selected hinge's loop drawn up to the current time while the simulation plays: the predicted total rotation run through the hinge's own IMKPeakOriented material, plastic rotation against M / My, at every 0.02 s step up to the last step at or before t; the axes are fixed to the whole record; a dot marks the current state. A column end shows both of its springs (bending about local y and local z), one loop under the other, each on its own axes. It is in recordings too. A click on empty space lets the hinge go. Results lists the most plastic ends of frame beams, frame columns, gravity beams and gravity columns separately; a row selects that end. |
 
@@ -81,14 +81,14 @@ To get one: Ground motion > the table "Recorded OpenSees cases of this building"
 
 | Shown | What it is |
 |---|---|
-| Response (tool bar, Display menu) | SeisFrame-LSTM, OpenSees (recorded), or Side by side: a second building drawn from the OpenSees run beside the prediction, with the same camera, exaggeration and hinge colour scale, each labelled. Side by side is the default when a stored run exists. The two buildings stand apart along X only so both can be seen at once (a display choice). |
+| Response (three-way switch on the 3D view, Display menu) | SeisFrame-LSTM, OpenSees (recorded), or Side by side: a second building drawn from the OpenSees run beside the prediction, with the same camera, exaggeration and hinge colour scale, each labelled. Side by side is the default when a stored run exists. The two buildings stand apart along X only so both can be seen at once (a display choice). |
 | Hinge colours | One plastic-rotation scale for both (the larger peak), so colours compare across the two buildings |
-| Strips | A third strip, the OpenSees roof displacement, on the same vertical scale as the predicted one; the count of member ends past 1 mrad for both |
-| Live hysteresis | The OpenSees loop as recorded (blue) under the IMK replay of the predicted rotation (orange), both to the current step |
+| Record | The OpenSees roof displacement (solid blue) drawn with the predicted one (dashed orange) in the same two roof rows, on one vertical scale; the values at the time line and the count of member ends past 1 mrad for both |
+| Live hysteresis | The OpenSees loop as recorded (solid blue) under the IMK replay of the predicted rotation (dashed orange), both to the current step |
 | Results | Peak story drift, governing story, peak roof displacement, largest plastic rotation and springs past 1 mrad, predicted against OpenSees; R2 of the story drift and roof histories and roof NRMSE; per class (frame beams, frame columns, gravity beams, gravity columns) the springs past 1 mrad and the plastic rotation NRMSE (median, 90th percentile), plastic R2 and M / My R2; story drift profiles (X and Y side by side) and roof histories (X above Y) with both; the most plastic ends with their OpenSees peaks |
 | Hinge | The OpenSees peak and residual plastic rotation, the plastic NRMSE and R2 of the spring, the loop and both histories with OpenSees |
 
-Plastic rotation NRMSE is Andro's measure of 2026-11-24: the RMSE of the predicted plastic rotation history over the spring's largest recorded |plastic rotation|, over the springs past 1 mrad in OpenSees (the same function as research/model_status_20261124/hysteresis/draw_imk_hysteresis.nrmse_peak). R2 by class is pooled over the springs of the class. Colours follow the figure bank: OpenSees solid blue (#1565C0), SeisFrame-LSTM dashed orange (#EF6C00); on the dark interface OpenSees text is a lighter blue, lines are unchanged.
+Plastic rotation NRMSE is Andro's measure of 2026-11-24: the RMSE of the predicted plastic rotation history over the spring's largest recorded |plastic rotation|, over the springs past 1 mrad in OpenSees (the same function as research/model_status_20261124/hysteresis/draw_imk_hysteresis.nrmse_peak). R2 by class is pooled over the springs of the class. Colours follow the figure bank: OpenSees solid blue (#1565C0), SeisFrame-LSTM dashed orange (#EF6C00); the dark interface and the navy band use lighter shades of the same two colours.
 
 Of the stored arrays, the floor displacement is blank at the gravity row (t = 0) in every stored run: drift and roof are compared over the recorded steps, and the OpenSees building is drawn at rest at that one step. Floor rotation about Z was not recorded, so neither building twists.
 
@@ -111,15 +111,48 @@ Define > Accepted design lists them with a TEST tag and a "test" choice in the s
 
 Checked on 2026-11-29 with the final model: the acceptance check passes on test building case_0699_o0001 / c1_peer22 (Kobe, MCER; report acceptance\20261129_sfp1000b_case_0699_o0001_c1_peer22): every graph array as stored, prediction to 1.4e-6 with the three noise columns as stored, 0.49 % (moment) / 0.39 % (plastic) as rebuilt. Predicted in the program under the stored scale (9.4 s) and matched to the stored run: peak story drift 0.97 / 1.69 % predicted against 0.97 / 1.89 % (X / Y), largest plastic rotation 14.2 against 15.7 mrad, frame-beam plastic NRMSE median 6.9 %, roof R2 0.94 / 0.90.
 
+**Look (2026-12-22)**
+
+The page was redrawn; what the program computes, reads and saves did not change. Every colour, the typeface and the spacing are set at the top of web/style.css.
+
+| Part | How it looks and why |
+|---|---|
+| Layout | The building stands on its record: the 3D view fills the middle and the ground motion and roof response run under it in a navy band, on the clock that plays the building. The five steps are on the left, the results on the right. |
+| Typeface | Franklin Gothic (Andro, 2026-12-21), which comes with Microsoft Office. A computer without it shows Segoe UI. |
+| Meaning of colour | Orange, dashed: SeisFrame-LSTM. Blue, solid: OpenSees. White or navy: the applied motion. The colour ramp: hinges only. Amber boxes: values outside the training data, and designs not checked. |
+| 3D view | Outlined members, shadows on the floor (off in plan view), and a floor with a mark every 10 ft for scale. The floor is a drawing aid, not part of the model. |
+| Results | One table, Peak response, lists prediction, OpenSees and difference; the charts come before the detailed tables. |
+| Range warnings | Values are shown to four significant digits; resting the mouse on one shows every digit. |
+
+**Cross sections (2026-12-22)**
+
+The sections of the members are drawn to scale with their bars, hoop and crossties. The drawings are for looking only: no model input or prediction uses them.
+
+| Where | What it shows |
+|---|---|
+| Properties | The section of the selected member with its dimensions, the depth of each beam bar row and the clear cover |
+| Hinge | A small section beside the name of the hinge; a click opens the large one |
+| Assign > Cross sections of the members | Every section of the building at one scale, by story band |
+| Assign > Sections and reinforcement, Define > New building on a grid | The section of the row in use, drawn again as values are typed |
+
+| Part of the drawing | Where its position comes from |
+|---|---|
+| Column bars, hoop and crossties | the structural code (Design/SMRF_Cage_Layout.column_cage) |
+| Beam bars per row and depth of each row | the saved record of an accepted design, or design/sections.json, which every build writes since 2026-12-22 |
+| Beam rows of a section being typed, and of edited or typed projects built before that date | the design code's lanes between the column bars and the least depth it allows; a note beside the drawing says so. A build can only move a row deeper. |
+| Beam crossties | bars of the outer row where it has enough of them, else the positions of the design's hoop table. A crosstie that meets no bar is dashed and a note says so. |
+
+Slab bars are not drawn, because their sideways position is not stored. For a column, h lies along X and b along Y. Code: seisframe_studio/sections.py; tests: tests/test_sections.py.
+
 **Side columns**
 
 The left column (the steps) and the right column (properties, results, hinge) fold away with the small handles on the left and right edges of the 3D view, with Display > Left panel / Right panel, or with the [ and ] keys; the view takes the room and the charts are fitted again when the right column comes back. Remembered in this browser.
 
 **Dark interface**
 
-Display > Dark interface, or the ☾ / ☀ button at the end of the tool bar, switches the panels, the dialogs, the 3D view, the strips, the live hysteresis, the charts and recordings between light and dark; the choice is remembered in this browser. The data colours (hinge colour ramps, X and Y series) are the same in both. The menu bar keeps its navy band in both.
+Display > Dark interface, or the Dark / Light button at the right end of the top bar, switches the whole page and recordings between light and dark; the choice is remembered in this browser. The hinge colour ramps are the same in both, and the band with the record is navy in both.
 
-Record plays the whole record at the chosen speed and records it at 1920 x 1080 with a title box, the strips and the legend. When it ends, a preview opens: nothing is written to disk unless Save MP4 is pressed. Save keeps ONE MP4 (H.264, made with the ffmpeg of imageio-ffmpeg) in the prediction's folder, about 4 MB for a 10 s video; Discard throws the recording away.
+Record plays the whole record at the chosen speed and records it at 1920 x 1080 with a title bar, the 3D view, the hinge colour scale, the plot of a selected hinge and the navy band with the record. Record is greyed while no prediction is open. When it ends, a preview opens: nothing is written to disk unless Save MP4 is pressed. Save keeps ONE MP4 (H.264, made with the ffmpeg of imageio-ffmpeg) in the prediction's folder, about 4 MB for a 10 s video; Discard throws the recording away.
 
 **What the surrogate gives**
 
@@ -154,8 +187,8 @@ Options: `--with-opensees` (also the stored histories), `--with-projects` (also 
 
 | Folder | Holds |
 |---|---|
-| seisframe_studio/ | the program: paths, checkpoint loader, catalogs, building build, motions, inference, results, stored OpenSees runs (recorded), worker, server |
-| web/ | the page (index.html, app.js, style.css) |
+| seisframe_studio/ | the program: paths, checkpoint loader, catalogs, building build, motions, inference, results, stored OpenSees runs (recorded), section layouts (sections), worker, server |
+| web/ | the page (index.html, app.js, style.css) and its two libraries (vendor/) |
 | tests/ | unit tests: `python -X utf8 -B -m unittest discover -s tests` |
 | acceptance/ | acceptance reports (kept) |
 | catalog/ | buildings, motions and training ranges of an inventory (made on first start; not in git) |

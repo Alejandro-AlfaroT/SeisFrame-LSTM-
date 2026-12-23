@@ -2,6 +2,7 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+.matplotlib/
 
 # Ignore installers
 Miniconda3-*.sh
@@ -26,8 +27,13 @@ RC Hybrid Surrogate Model/outputs/
 RC Hybrid Surrogate Model/checkpoints/
 RC Hybrid Surrogate Model/derived_features/
 
-# Local research runs and evidence (large; kept off GitHub)
+# Local research runs, generated reports and scratch work
 /research/
+/outputs/
+/output/figures/
+/output/study_packages/
+/tmp/
+/tmp_pilot_preflight_tests/
 
 # IDE settings
 .idea/

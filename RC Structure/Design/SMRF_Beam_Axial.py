@@ -62,13 +62,15 @@ def installed_member_sections(member, rows):
     resolved = mp.beam_strengths(member)
     family = resolved['family']
     layout = (sp.SLAB_REINFORCEMENT or {}).get('layout')
+    from Design.SMRF_Beam_Slab_Strength import local_continuous
+    unresolved = (local_continuous(layout) and (family.get('slab_physical_inventory') or {}).get('status') != 'pass')
     by_end = resolved['basis']['exterior_anchorage_by_end']
     axis = mp.beam_axis(member)
     return section_family(depth_in=design.h_in, web_width_in=design.b_in, fc_ksi=design.fc_ksi,
                           fy_ksi=sp.FY_KSI, beam_bar_area_in2=sp.rebar_area(design.bar_size),
                           bar_rows=family['bar_rows'], slab_thickness_in=sp.SLAB_THICKNESS_IN,
                           flange_width_in=family['effective_flange_width_in'],
-                          slab_layers=family['slab_layers_from_top'], slab_fy_ksi=sp.SLAB_FY_KSI,
+                          slab_layers=[] if unresolved else family['slab_layers_from_top'], slab_fy_ksi=sp.SLAB_FY_KSI,
                           slab_bar_areas={face: layout['layers'][f'{axis}_{face}']['bar_area_in2']
                                           for face in ('top', 'bottom')} if layout else None,
                           undeveloped_ends=[end for end, data in by_end.items() if not data['developed_both']])

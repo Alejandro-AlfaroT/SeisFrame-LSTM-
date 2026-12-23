@@ -22,6 +22,7 @@ import grouped_fixture as gf
 import Structure_Parameters as sp
 from Design import Code_Check_Contract as contract
 from Design import Genetic_Generation as gen
+from Design.Config import DesignConfig
 from Model import Member_Groups as mg
 
 DRIFT = ("drift", "demands.story_drift", "story:1/Qx/x")
@@ -112,6 +113,7 @@ class Controller(unittest.TestCase):
         self.fixture = gf.frame()
         self.fixture.__enter__()
         self.seed = gfx.seed_state()
+        self.cfg = DesignConfig()
         self.tmp = Path(tempfile.mkdtemp(prefix="ga_v3_"))
         self.environment = {key: getattr(sp, key) for key in gen.ENVIRONMENT_KEYS + ("FY_KSI",)}
 
@@ -121,7 +123,7 @@ class Controller(unittest.TestCase):
 
     def controller(self, out, evaluator, config=None, clock=None, case_id="fixture_case"):
         kwargs = {"clock": clock} if clock else {}
-        return gen.GenerationRun(self.seed, None, config or self.CONFIG, self.tmp / out, case_id=case_id,
+        return gen.GenerationRun(self.seed, self.cfg, config or self.CONFIG, self.tmp / out, case_id=case_id,
                                  basis={"fixture": "synthetic evaluator", "seed": self.seed.identity()},
                                  evaluator=evaluator, verbose=False, **kwargs)
 
@@ -167,12 +169,11 @@ class Controller(unittest.TestCase):
 
     def test_identities_are_separate_and_bound(self):
         self.run_new("a")
+        expected_basis = {"fixture": "synthetic evaluator", "seed": self.seed.identity(),
+                          "proposal_policy": gen.proposal_policy(self.CONFIG, self.cfg)}
         for o in observations(self.tmp / "a"):
             self.assertNotEqual(o["input_identity"], o["realized_identity"])
-            # The declared basis with the run's proposal policy (the selection and beam-jump rules) joined to it.
-            self.assertEqual(o["basis_id"], gen.diagnostics.digest({"fixture": "synthetic evaluator",
-                                                                     "seed": self.seed.identity(),
-                                                                     "proposal_policy": gen.proposal_policy(self.CONFIG)}))
+            self.assertEqual(o["basis_id"], gen.diagnostics.digest(expected_basis))
             for d in o["diagnostics"]["diagnostics"]:
                 self.assertEqual(d["parent_identity"], o["realized_identity"])
             if o["parent"]:
@@ -1068,7 +1069,6 @@ class Controller(unittest.TestCase):
                       controller._waiting_detail())
 
     def test_the_run_configuration_reaches_the_diagnostics(self):
-        from Design.Config import DesignConfig
         cfg, seen = DesignConfig(), []
         original = gen.diagnostics.diagnose
 
@@ -1499,6 +1499,7 @@ class RunnerControllerBoundary(unittest.TestCase):
         self.fixture = gf.frame()
         self.fixture.__enter__()
         self.seed = gfx.seed_state()
+        self.cfg = DesignConfig()
         self.tmp = Path(tempfile.mkdtemp(prefix="ga_v3_run_"))
         self.request = {"case": {"case_id": "fixture_case"}, "sha256": "fixture-request",
                         "basis": {"fixture": "synthetic evaluator", "seed": self.seed.identity()}}
@@ -1515,13 +1516,13 @@ class RunnerControllerBoundary(unittest.TestCase):
             return original(*args, evaluator=evaluator, verbose=False, **kwargs)
         args = argparse.Namespace(resume=resume, output_dir=out)
         with mock.patch.object(gen, "GenerationRun", build), mock.patch("builtins.print"):
-            return self.runner.run_v3(args, self.seed, None, config or Controller.CONFIG, self.request)
+            return self.runner.run_v3(args, self.seed, self.cfg, config or Controller.CONFIG, self.request)
 
     def test_a_refused_configuration_leaves_no_directory(self):
         out = self.tmp / "refused"
         with mock.patch.object(gen, "GenerationRun", side_effect=ValueError("refused configuration")):
             with self.assertRaises(ValueError):
-                self.runner.run_v3(__import__("argparse").Namespace(resume=False, output_dir=out), self.seed, None,
+                self.runner.run_v3(__import__("argparse").Namespace(resume=False, output_dir=out), self.seed, self.cfg,
                                    Controller.CONFIG, self.request)
         self.assertFalse(out.exists())
 
@@ -1615,7 +1616,7 @@ class RunnerControllerBoundary(unittest.TestCase):
             kind = real(path)
             if not state["claimed"]:
                 state["claimed"] = True
-                winner = controller_class(self.seed, None, Controller.CONFIG, raced, case_id="fixture_case",
+                winner = controller_class(self.seed, self.cfg, Controller.CONFIG, raced, case_id="fixture_case",
                                           basis=self.request["basis"], evaluator=RuleEvaluator(), verbose=False)
                 winner.start(request_text=other)
                 winner.close()

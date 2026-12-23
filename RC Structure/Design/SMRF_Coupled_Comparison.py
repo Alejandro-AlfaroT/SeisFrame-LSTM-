@@ -148,7 +148,8 @@ def compare_transfer_to_coupled(slab_record, tolerance=DEFAULT_TOLERANCE, mesh_p
     if sp.FLOOR_TRANSFER is None or sp.SLAB_THICKNESS_IN is None:
         raise ValueError("The coupled comparison needs the slab-aware state with a floor transfer.")
     geometry = {"num_bay_x": sp.NUM_BAY_X, "num_bay_y": sp.NUM_BAY_Y, "num_floor": sp.NUM_FLOOR,
-                "bay_x_in": sp.BAY_X, "bay_y_in": sp.BAY_Y, "story_h_in": sp.STORY_H}
+                "bay_x_in": sp.BAY_X, "bay_y_in": sp.BAY_Y, "story_h_in": sp.STORY_H,
+                **sp.ground_story_record()}
     from Model import Member_Groups as mg
     if mg.is_grouped():
         # The coupled reference resolves the installed members: every floor's own beam lines and the

@@ -8,6 +8,8 @@ from __future__ import annotations
 import math
 from datetime import date
 
+from Design import ACI_Edition as aci
+
 
 class SectionAxialDomainError(ValueError):
     """An axial load (or range) lies outside what a section can carry: the section has no strength there.
@@ -41,8 +43,15 @@ def _finite(value):
     return number if math.isfinite(number) else None
 
 
+def _check_identity(check_id, clause):
+    identity = {"id": check_id, "clause": clause}
+    if aci.is_2025():
+        identity.update(basis_id=aci.REDESIGN_ID, clause=aci.reference(identity))
+    return identity
+
+
 def not_evaluated(check_id, clause, reason, location=""):
-    return {"id": check_id, "clause": clause, "status": "not_evaluated",
+    return {**_check_identity(check_id, clause), "status": "not_evaluated",
             "demand": None, "capacity": None, "units": "", "location": location,
             "details": {"reason": reason}}
 
@@ -133,7 +142,7 @@ def make_check(check_id, clause, demand, capacity, comparison="<=", units="",
                                             (("demand", demand, a), ("capacity", capacity, b)) if parsed is None}
         return row
     passed = {"<=": a <= b, ">=": a >= b, "==": a == b}[comparison]
-    return {"id": check_id, "clause": clause, "status": "pass" if passed else "fail",
+    return {**_check_identity(check_id, clause), "status": "pass" if passed else "fail",
             "demand": a, "capacity": b, "comparison": comparison, "units": units,
             "location": location, "details": details or {}}
 
@@ -223,6 +232,38 @@ def action_inventory_problems(actions, expected_ids, member_tags=(), keys=("axia
     problems.extend(f"missing combination {cid}" for cid in expected if cid not in by_id
                     and not any(p.startswith(f"combination {cid}") for p in problems))
     return by_id, problems
+
+
+def member_shear_cases(actions, expected_ids, tags, *, compatibility=None, require_imposed=False):
+    """Verify the joint-face P inventory for the §21.2.4.1 comparison.
+
+    In a perimeter system gravity members also see P under imposed drift.
+    Reject a missing case rather than narrowing the range to the available rows.
+    """
+    solved, problems = action_inventory_problems(actions, expected_ids, tags)
+    if problems:
+        raise ValueError(problems[0])
+    seismic = []
+    for case in solved.values():
+        factors = (case.get("ex"), case.get("ey"))
+        if not all(isinstance(v, (int, float)) and _finite(v) is not None for v in factors):
+            raise ValueError("missing or invalid earthquake factors")
+        if any(factors):
+            seismic.append(case)
+        elif case["id"].startswith("seismic_"):
+            raise ValueError("seismic combination has no horizontal earthquake factors")
+    if not seismic:
+        raise ValueError("no combinations including E")
+    imposed = []
+    if require_imposed or compatibility is not None:
+        from Design.Perimeter_Systems import COMPATIBILITY_FAMILIES
+        names = [f"compatibility_{family}_{axis}{sign}" for family, *_ in COMPATIBILITY_FAMILIES
+                 for axis in ("x", "y") for sign in ("+", "-")]
+        verified, problems = action_inventory_problems((compatibility or {}).get("cases"), names, tags)
+        if problems:
+            raise ValueError("incomplete displacement compatibility inventory: " + problems[0])
+        imposed = list(verified.values())
+    return seismic, imposed
 
 
 def summarize_checks(checks):

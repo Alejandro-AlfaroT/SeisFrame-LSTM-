@@ -151,6 +151,10 @@ def analyze_coupled_gravity(slab_record, geometry, sections, floor_loadcases,
     options = _assembly_options(inplane_restraint, constraint_handler, penalty_alpha)
     nf = _integer(geometry.get("num_floor"), "num_floor")
     sh = _number(geometry.get("story_h_in"), "story_h_in")
+    # The height of every story and the elevation of every level; one height unless the geometry names a ground story.
+    ground = geometry.get("ground_story_h_in")
+    story_h = [sh if ground is None else _number(ground, "ground_story_h_in")] + [sh]*(nf-1)
+    level_z = [0.] + [k*sh+(story_h[0]-sh) for k in range(1, nf+1)]
     if not isinstance(include_member_weight, bool):
         raise ValueError("include_member_weight must be Boolean.")
     if not isinstance(floor_loadcases, list) or len(floor_loadcases) != nf:
@@ -296,7 +300,7 @@ def analyze_coupled_gravity(slab_record, geometry, sections, floor_loadcases,
         for k in range(1, nf+1):
             for j, y in ys.items():
                 for i, x in xs.items():
-                    n = node(x, y, k*sh)
+                    n = node(x, y, level_z[k])
                     floor_nodes[k, i, j] = n
                     if 0 <= i <= ex and 0 <= j <= ey and (i % mx == 0 or j % my == 0):
                         if by_member:
@@ -310,14 +314,14 @@ def analyze_coupled_gravity(slab_record, geometry, sections, floor_loadcases,
                                     for span in sorted(s for s in spans if 0 <= s < count):
                                         depth = web_of(k, axis, line, span)[1]
                                         if depth not in depths:
-                                            nw = node(x, y, k*sh+depth)
+                                            nw = node(x, y, level_z[k]+depth)
                                             depths[depth] = nw
                                             ops.rigidLink("beam", n, nw)
                                             links.append((n, nw))
                                             link_offset[nw] = depth
                                         web_nodes[k, i, j, axis, span] = depths[depth]
                             continue
-                        nw = node(x, y, k*sh+offset)
+                        nw = node(x, y, level_z[k]+offset)
                         web_nodes[k, i, j] = nw
                         # No constraint chains: shell node is retained only;
                         # the web node is constrained only, in one rigid link.
@@ -330,7 +334,7 @@ def analyze_coupled_gravity(slab_record, geometry, sections, floor_loadcases,
                 # DOFs are fixed because nothing else gives them stiffness. Declaring
                 # it after the links makes the chain explicit: the constrained slab
                 # nodes here are the retained nodes of the web links above.
-                master = node(nx*lx/2., ny*ly/2., k*sh)
+                master = node(nx*lx/2., ny*ly/2., level_z[k])
                 ops.fix(master, 0, 0, 1, 1, 1, 0)
                 if inplane_restraint == "rigid_joints":
                     tied = [floor_nodes[k, i*mx, j*my] for j in range(ny+1) for i in range(nx+1)]
@@ -404,8 +408,9 @@ def analyze_coupled_gravity(slab_record, geometry, sections, floor_loadcases,
                     cb, ch = bc, hc
                 outside = cb*ch-footprint.column_overlap_area_in2(physical[item["story"]-1], item["grid_i"]*lx,
                                                                   item["grid_j"]*ly, ch, cb)
-                p = factor*(cb*ch*(sh-hs)+outside*hs)*gamma
-                ops.eleLoad("-ele", item["tag"], "-type", "-beamUniform", 0., 0., -p/sh)
+                height = story_h[item["story"]-1]
+                p = factor*(cb*ch*(height-hs)+outside*hs)*gamma
+                ops.eleLoad("-ele", item["tag"], "-type", "-beamUniform", 0., 0., -p/height)
                 weight_ledger["column_weight_kip"] += p
                 gravity_resultant(p, item["grid_i"]*lx, item["grid_j"]*ly)
             for item in beams:
@@ -457,7 +462,7 @@ def analyze_coupled_gravity(slab_record, geometry, sections, floor_loadcases,
             rm[2] += r[5]+x*r[1]-y*r[0]
             reactions.append({"node": n, "grid_i": i, "grid_j": j, "force_moment": r})
         force_scale = max(1., abs(applied_force[2]))
-        moment_scale = force_scale*max(nx*lx, ny*ly, nf*sh)
+        moment_scale = force_scale*max(nx*lx, ny*ly, level_z[nf])
         force_error = max(abs(a+b) for a, b in zip(rf, applied_force))/force_scale
         moment_error = max(abs(a+b) for a, b in zip(rm, applied_moment))/moment_scale
         disps = {n: _vector(ops.nodeDisp(n), 6, "node displacement") for n in positions}

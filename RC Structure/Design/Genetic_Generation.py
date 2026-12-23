@@ -96,6 +96,18 @@ concrete grade left; the drift and stability route is untouched). A declared ord
 
 v3_13 (2026-11-14): the column order accepts grade_first_v2 (Genetic_Operators v16: grade_first_v1, and a threading
 blockage at a column short of its own strength raises that column's grade before it grows).
+
+v3_14 (2026-12-21): the design objective is declared (GenerationConfig.design_objective: none, the default, or
+staged_design_objective_v1, Design.Genetic_Objective; user decision 2026-12-15). Under it the run does not end at its
+first accepted design: a generation's children are first the moves of the objective's plan (a cage, a section or a grade
+named exactly), then, when no planned move is left to try, the ordinary children. A child keeps the cages its parent was
+asked to hold (cage_request) unless that tie's section or grade changes; the request is part of the input identity and
+is installed through Group_Selection.cage_options, every rule applying. A move the profile rules would change is
+recorded and not evaluated. Every accepted observation keeps its measurements and cage alternatives (design_objective).
+Stagnation no longer ends a run that has an accepted design; the evaluation, generation, time, proposal and error bounds
+do, or the objective's own completed sweep (local_sweep_complete). At the declared evaluation count the state of the
+objective is written once (objective_at_NNNN.json) without touching the random stream. Acceptance, the registry, survival
+and the parent rule are unchanged; a declared objective is part of the proposal policy.
 """
 from __future__ import annotations
 
@@ -109,23 +121,26 @@ import re
 import time
 import traceback
 from contextlib import ExitStack
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 
 import Structure_Parameters as sp
 from Design import Code_Check_Contract as contract
+from Design import ACI_Edition as aci
 from Design import Genetic_Diagnostics as diagnostics
 from Design import Genetic_Jumps as jumps
+from Design import Genetic_Objective as objective
 from Design import Genetic_Operators as operators
 from Design import Genetic_Population as population
 from Design import Genetic_Search as ga
+from Design import Group_Selection as cage_selection
 from Design import Grouped_Search as gs
 from Design.Config import BEAM_PRACTICAL_RATIO_AUTHORIZED_MAX, validate_beam_practical_ceiling
 from Design.Verification_Integrity import exclusive_lease
 from Model import Member_Groups as mg
 
-VERSION = "seisframe_ga_generation_v3_13"
+VERSION = "seisframe_ga_generation_v3_14"
 INITIALIZATION_POLICIES = ("seed_only_v1", "seed_r1_neighbors_v1", "uniform_then_repair_v1", "constructive_profiles_v1")
 CYCLE_REPAIR_NONE = "none"
 CYCLE_REPAIR = "invariant_shortfall_v1"
@@ -154,6 +169,9 @@ STOP_NOTES = {
                                "infeasibility nor optimality.",
 }
 STOP_NOTES["profile_target_reached"] = STOP_NOTES["accepted_target_reached"]
+STOP_NOTES["local_sweep_complete"] = ("Every planned move around every shortlisted design has a complete evaluation or a "
+                                      "recorded exclusion, and none gave a better design. A local result under the declared "
+                                      "objective: neither optimality nor engineering qualification is established.")
 
 
 @dataclass(frozen=True)
@@ -213,6 +231,15 @@ class GenerationConfig:
     # A failing column's own levers (Genetic_Operators v15, 2026-11-14): both_offered_v1, grade_first_v1 or (v16)
     # grade_first_v2.
     column_order_policy: str = operators.COLUMN_ORDER_BOTH
+    # A weak story just below the top (Genetic_Operators, 2026-12-22): none or top_columns_down_v1.
+    weak_story_policy: str = operators.WEAK_STORY_NONE
+    # What the run does once a design is accepted (Design.Genetic_Objective, 2026-12-21): none (the earlier behaviour) or
+    # staged_design_objective_v1, with its provisional corner cap, its reinforcement preference and the evaluation count
+    # at which its state is saved for comparison.
+    design_objective: str = objective.NONE
+    objective_corner_cap: float = 2.0
+    objective_reinforcement: str = "upper"
+    objective_checkpoint: int = 96
 
     def validate(self):
         for name in ("population_size", "offspring_per_generation", "max_generations", "max_evaluations",
@@ -256,6 +283,20 @@ class GenerationConfig:
             raise ValueError(f"beam_companion_policy must be one of {operators.COMPANION_POLICIES}")
         if self.column_order_policy not in operators.COLUMN_ORDER_POLICIES:
             raise ValueError(f"column_order_policy must be one of {operators.COLUMN_ORDER_POLICIES}")
+        if self.weak_story_policy not in operators.WEAK_STORY_POLICIES:
+            raise ValueError(f"weak_story_policy must be one of {operators.WEAK_STORY_POLICIES}")
+        if self.design_objective not in objective.POLICIES:
+            raise ValueError(f"design_objective must be one of {objective.POLICIES}")
+        if self.objective_reinforcement not in objective.REINFORCEMENT_PREFERENCES:
+            raise ValueError(f"objective_reinforcement must be one of {objective.REINFORCEMENT_PREFERENCES}")
+        cap = self.objective_corner_cap
+        if isinstance(cap, bool) or not isinstance(cap, (int, float)) or not math.isfinite(cap) or cap < objective.EDGE_SCWB_CAP:
+            raise ValueError(f"objective_corner_cap must be a finite number of at least {objective.EDGE_SCWB_CAP:g}")
+        if type(self.objective_checkpoint) is not int or self.objective_checkpoint < 1:
+            raise ValueError("objective_checkpoint must be a positive integer")
+        if self.design_objective != objective.NONE and (self.target_accepted_designs is not None
+                                                        or self.target_distinct_profiles is not None):
+            raise ValueError("a design objective does not stop at an accepted-design target; leave both targets unset")
         # (name, lower bound, whether it may equal the bound, upper bound inclusive)
         for name, low, closed, high in (("severity_floor", 0.0, False, 1.0), ("severity_cap", 0.0, False, None),
                                         ("categorical_weight", 0.0, False, 1.0), ("beam_jump_target_dcr", 0.0, False, 1.0),
@@ -389,7 +430,15 @@ def proposal_policy(config, cfg=None):
     # The column order only when it is declared (2026-11-14), like the other routes.
     order = ({} if config.column_order_policy == operators.COLUMN_ORDER_BOTH else
              {"column_order": {"policy": config.column_order_policy, "version": operators.VERSION}})
-    return {"guided_selection": selection, "beam_jump": jump, **drift, **repair, **joint, **companion, **order,
+    # The weak-story route only when it is declared (2026-12-22), like the other routes.
+    weak = ({} if config.weak_story_policy == operators.WEAK_STORY_NONE else
+            {"weak_story": {"policy": config.weak_story_policy, "version": operators.WEAK_STORY_VERSION}})
+    # The design objective only when it is declared (2026-12-21), like the other routes.
+    staged = ({} if config.design_objective == objective.NONE else
+              {"design_objective": {**objective.parameters(config.objective_corner_cap, config.objective_reinforcement,
+                                                           config.objective_checkpoint),
+                                    "cage_options": cage_selection.CAGE_OPTIONS_ID}})
+    return {"guided_selection": selection, "beam_jump": jump, **drift, **repair, **joint, **companion, **order, **weak, **staged,
             "beam_steel_ratio": None if cfg is None else jumps.ratio_ceiling(cfg),
             "authorized_beam_practical_max": BEAM_PRACTICAL_RATIO_AUTHORIZED_MAX}
 
@@ -577,6 +626,18 @@ def request_refusal(out, sha256):
         return "request_unreadable"
     if not isinstance(saved, dict):
         return "request_unreadable"
+    if saved.get("design_basis") != (aci.basis() if aci.is_2025() else None):
+        return "request_differs"
+    if aci.is_2025():
+        # The CLI hashes the ordered, indented JSON body before appending sha256.
+        # Never trust the old digest alone if someone edited the saved basis.
+        body = {key: value for key, value in saved.items() if key != "sha256"}
+        try:
+            actual = _sha(json.dumps(body, indent=2, allow_nan=False) + "\n")
+        except ValueError:
+            return "request_unreadable"
+        if actual != sha256:
+            return "request_differs"
     return None if saved.get("sha256") == sha256 else "request_differs"
 
 
@@ -588,8 +649,15 @@ class GenerationRun:
     def __init__(self, seed_state, cfg, config, out_dir, *, case_id, basis, evaluator=None, verbose=True,
                  clock=time.perf_counter):
         config.validate()
+        self._objective_on = config.design_objective != objective.NONE
+        if self._objective_on:
+            objective.require_grouping(seed_state.policy_id)
         self._beam_practical_ceiling = validate_beam_practical_ceiling(cfg)
         self.seed_state, self.cfg, self.config, self.out = seed_state, cfg, config, Path(out_dir)
+        if (basis.get("design_basis") != (aci.basis() if aci.is_2025() else None)
+                or (aci.is_2025() and basis.get("contract_version") != contract.contract_version())):
+            raise ValueError("The controller and request use different ACI editions or errata")
+        self._concrete_basis = aci.basis()
         # The proposal policy is part of the evaluation basis; a basis that names another one is refused.
         policy = proposal_policy(config, cfg)
         if "proposal_policy" in basis and basis["proposal_policy"] != policy:
@@ -625,7 +693,7 @@ class GenerationRun:
             "version": VERSION, "config": asdict(config), "case_id": case_id, "basis_id": self.basis_id,
             "genes": self.genes, "initial": list(self.space.initial), "seed_state": seed_state.identity(),
             "versions": [diagnostics.VERSION, operators.VERSION, population.SELECTION_POLICY,
-                         population.PROGRESS_FAMILY_RULE, population.DESCRIPTOR, contract.CONTRACT_VERSION,
+                         population.PROGRESS_FAMILY_RULE, population.DESCRIPTOR, contract.contract_version(),
                          jumps.VERSION, operators.SELECTION_VERSION, operators.PREFERENCE_VERSION]})
         self.context = {}                 # the evaluator's content-keyed floor caches, reused within a process
         self.save_records = getattr(evaluator, "__name__", "") == "evaluate_candidate"
@@ -637,6 +705,8 @@ class GenerationRun:
 
     # ---- persistence -------------------------------------------------------------------------------------------
     def _validate_ceiling(self):
+        if self._concrete_basis != aci.basis() or (aci.is_2025() and self.basis_id != diagnostics.digest(self.basis)):
+            raise ValueError("The ACI edition changed after the search basis was frozen")
         ceiling = validate_beam_practical_ceiling(self.cfg)
         if ceiling != self._beam_practical_ceiling:
             raise ValueError("the practical beam steel ratio ceiling changed after the run basis was frozen; "
@@ -825,6 +895,9 @@ class GenerationRun:
                                                            "incomplete": {"preferred": 0, "normal": 0},
                                                            "errors": {"preferred": 0, "normal": 0},
                                                            "accepted": {"preferred": 0, "normal": 0}}}}
+        if self._objective_on:
+            self.state["objective_attempts"] = {}
+            self.state["counters"]["objective_moves"] = {"proposed": 0, "evaluated": 0, "cache_hit": 0, "not_evaluated": {}}
         self._checkpoint()
         return self
 
@@ -1129,6 +1202,11 @@ class GenerationRun:
     def _budget_stop(self):
         c, config = self.state["counters"], self.config
         accepted, profiles = self._accepted_summary()
+        if self._objective_on and accepted:
+            standing = self._objective_survey()
+            if standing["complete"]:
+                return "local_sweep_complete", (f"{len(standing['shortlist'])} shortlisted design(s); all "
+                                                f"{len(standing['rows'])} planned moves closed")
         if config.target_accepted_designs is not None and accepted >= config.target_accepted_designs:
             return "accepted_target_reached", f"{accepted} distinct code-accepted realized designs"
         if config.target_distinct_profiles is not None and profiles >= config.target_distinct_profiles:
@@ -1143,7 +1221,8 @@ class GenerationRun:
             return "evaluation_error_bound_reached", f"{c['evaluation_errors']} evaluation exceptions"
         if self.state["phase"] == "generation" and self.state["generation"] >= config.max_generations:
             return "generation_limit_reached", f"{self.state['generation']} generations"
-        if self.state["stagnant"] >= config.max_stagnant_generations > 0:
+        # Under a design objective a population that stands still says nothing about the moves not yet tried.
+        if self.state["stagnant"] >= config.max_stagnant_generations > 0 and not (self._objective_on and accepted):
             return ("stagnation_bound_reached", f"{self.state['stagnant']} generations with parents in which no new "
                                                 "realized design entered the population dominating a member of the "
                                                 "previous one or into a free slot, and no accepted identity was added")
@@ -1165,7 +1244,9 @@ class GenerationRun:
                                   "drift_jump": self.config.drift_jump_policy,
                                   "joint_route": self.config.joint_route_policy,
                                   "beam_companion": self.config.beam_companion_policy,
-                                  "column_order": self.config.column_order_policy}}
+                                  "column_order": self.config.column_order_policy,
+                                  **({} if self.config.weak_story_policy == operators.WEAK_STORY_NONE else
+                                     {"weak_story": self.config.weak_story_policy})}}
 
     def _load_topology(self, sha):
         value = json.loads(self._path(f"topology/{sha}.json").read_text(encoding="utf-8"))
@@ -1242,6 +1323,8 @@ class GenerationRun:
             self._stop("waiting_on_dependencies", self._waiting_detail())
             return
         c = self.state["counters"]
+        if self._objective_on and self._objective_move():
+            return
         if config.cycle_repair_policy == CYCLE_REPAIR and self._cycle_repair():
             return
         parent = self.by_id[self._draw_parent()]
@@ -1378,6 +1461,109 @@ class GenerationRun:
             return True
         return False
 
+    # ---- the design objective (Design.Genetic_Objective, 2026-12-21) -------------------------------------------------
+    def _objective_survey(self):
+        records = self._records()
+        quarantined = {i for conflict in population.deduplicate(records)[2] for i in conflict["ids"]}
+        return objective.survey(records, self.state["objective_attempts"], self.genes, self.config.objective_corner_cap,
+                                self.config.objective_reinforcement, quarantined)
+
+    def _objective_move(self):
+        """Propose the next move of the objective's plan, if the run has one. The attempt is in the checkpoint before the
+        evaluation starts; its observation is recorded where the evaluation is absorbed (also on resume). Returns
+        whether a move was proposed."""
+        move = self._objective_survey()["next"]
+        if move is None:
+            return False
+        parent = self.by_id[move["parent"]]
+        ctx = self._parent_context(parent)
+        gene = next((g for g in self.genes if g["name"] == move["primary"]), None)
+        at = self.genes.index(gene) if gene is not None else None
+        proposal = {"operator": "OBJ", "selected_operator": "OBJ", "parent_identity": ctx["parent_identity"],
+                    "basis_identity": self.basis_id, "requested_genome": list(move["genome"]),
+                    "requested_gene": move["primary"], "companions": move["companions"], "cages": move["cages"],
+                    "from": None if gene is None else gene["options"][parent["genome"][at]],
+                    "to": None if gene is None else gene["options"][move["genome"][at]],
+                    "origins": [{"operator": "OBJ", "reason": move["aim"] or "practical_alternative",
+                                 "lever": move["lever"] or "cage"}],
+                    "parent_observation": parent["id"],
+                    "objective_move": {k: move[k] for k in ("id", "family", "action", "kind", "aim")}}
+        counts = self.state["counters"]["objective_moves"]
+        counts["proposed"] += 1
+        self.state["objective_attempts"][move["id"]] = {"status": "proposed", "observation": None}
+        result = self._propose(proposal, phase="generation", ctx=ctx, parent=parent)
+        if result["status"] != "evaluated":                # an evaluated one is recorded in _absorb
+            self.state["objective_attempts"][move["id"]] = {"observation": None, **result}
+            if result["status"] == "cache_hit":
+                counts["cache_hit"] += 1
+            else:
+                counts["not_evaluated"][result["reason"]] = counts["not_evaluated"].get(result["reason"], 0) + 1
+        return True
+
+    def _child_cages(self, parent, genome, proposal):
+        """{tie: longitudinal cage} a child is asked to hold: its parent's requests, less those of a tie whose section or
+        grade changes, with the proposal's own. Empty without a design objective."""
+        if not self._objective_on or parent is None:
+            return {}
+        changed = {gid for i, (a, b) in enumerate(zip(parent["genome"], genome)) if a != b for gid in self.genes[i]["groups"]}
+        ties = self.seed_state.ties()
+        kept = {tie: cage for tie, cage in (parent.get("cage_request") or {}).items() if not changed & set(ties[tie])}
+        kept.update(proposal.get("cages") or {})
+        return {tie: list(kept[tie]) for tie in sorted(kept)}
+
+    @staticmethod
+    def _with_cages(state, cages):
+        if not cages:
+            return state
+        installed = state.tie_designs()
+        return state.with_tied_designs({tie: replace(installed[tie], bar_size=bar, top_bars=top, bot_bars=bottom, side_bars=side)
+                                        for tie, (bar, top, bottom, side) in cages.items()})
+
+    def _cage_options(self, cages):
+        ties = self.seed_state.ties()
+        return {gid: (tuple(cage),) for tie, cage in cages.items() for gid in ties[tie]}
+
+    def _input_identity(self, submitted, cages):
+        return diagnostics.digest({"basis": self.basis_id, "submitted": submitted, **({"cage_request": cages} if cages else {})})
+
+    def _objective_report(self):
+        """Where the objective stands: the first accepted design, the shortlist or the nearest design to the targets,
+        and every planned move with its state."""
+        standing = self._objective_survey()
+        cap = self.config.objective_corner_cap
+
+        def row(design):
+            record = self.by_id[design.id]
+            block = record.get("design_objective") or {}
+            known = block.get("known") is True
+            return {"id": design.id, "realized_identity": design.identity, "stage": design.stage, "forms": design.forms,
+                    "misses": objective.screen_misses(block["measures"], block["stories"], cap) if known else None,
+                    "measures": block.get("measures"), "at": block.get("at"), "problems": block.get("problems"),
+                    "reinforcement_misses": (objective.reinforcement_misses(block["steel_ratios"],
+                                                                            self.config.objective_reinforcement)
+                                             if known else None),
+                    "concrete_in3": block.get("concrete_in3"), "steel_in3": block.get("steel_in3"),
+                    "genome": list(record["genome"]), "cage_request": record.get("cage_request") or {}}
+        states = {}
+        for item in standing["rows"]:
+            states[item["state"]] = states.get(item["state"], 0) + 1
+        nearest = objective.repair_order(standing["accepted"])
+        return {"policy": self.config.design_objective, "version": objective.VERSION,
+                "parameters": self.basis["proposal_policy"]["design_objective"], "phase": standing["phase"],
+                "first_acceptance": self.state["first_acceptance"], "evaluations": self.state["counters"]["evaluations"],
+                "generation": self.state["generation"], "elapsed_seconds": self._elapsed(),
+                "accepted_designs": len(standing["accepted"]),
+                "eligible": [d.id for d in standing["accepted"] if d.stage == "eligible"],
+                "shortlist": [row(d) for d in standing["shortlist"]],
+                "nearest_to_the_targets": row(nearest[0]) if nearest and not standing["shortlist"] else None,
+                "moves": {"planned": len(standing["rows"]), "closed": len(standing["rows"]) - len(standing["open"]),
+                          "open": len(standing["open"]), "by_state": states},
+                "ledger": [{**{k: item["move"][k] for k in ("id", "parent", "family", "action", "kind", "aim")},
+                            "state": item["state"], "detail": item["detail"], "closed": item["closed"]}
+                           for item in standing["rows"]],
+                "sweep_complete": standing["complete"], "optimality_established": False,
+                "engineering_qualification": "not_performed"}
+
     def _draw_parent(self):
         """The next child's parent: uniformly over the working population (seisframe_ga_selection_v2, one rng.choice),
         or by the linear rank weights of the last selection (v3, one rng.random() over the sorted members)."""
@@ -1424,14 +1610,31 @@ class GenerationRun:
             record["cycle_repair"] = proposal["cycle_repair"]     # a repair child of an unresolved cycle (2026-11-08)
         if proposal.get("companions"):
             record["companions"] = proposal["companions"]         # the columns a beam step takes with it (2026-11-11)
+        asked = proposal.get("objective_move")
+        if asked is not None:
+            record["objective_move"] = asked                       # a move of the design objective (2026-12-21)
         try:
             repaired, trial, repair_log = self.space.repair(tuple(proposal["requested_genome"]))
         except (ValueError, mg.GroupedStateError) as exc:
             c["repair_refused"] += 1
             self._log("proposals.jsonl", {**record, "status": "rejected", "reason": "repair_refused", "detail": str(exc)})
-            return
+            return {"status": "rejected", "reason": "repair_refused", "declared_rule": True, "detail": str(exc)[:400]}
         repair_log = [list(x) if isinstance(x, tuple) else x for x in repair_log]
-        if ctx is not None and operator not in ("SEED",):
+        if asked is not None and list(repaired) != list(proposal["requested_genome"]):
+            # The declared size rules (order over the height, the gravity sections, the column step) do not admit the
+            # design the move names. That is the answer to the move; another design is not evaluated in its place.
+            reason = "profile_rules_change_the_request"
+            c["rejected"][reason] = c["rejected"].get(reason, 0) + 1
+            self._log("proposals.jsonl", {**record, "status": "rejected", "reason": reason,
+                                          "repaired_genome": list(repaired), "repair_log": repair_log})
+            return {"status": "rejected", "reason": reason, "declared_rule": True, "detail": repair_log[:6]}
+        cages = self._child_cages(parent, list(repaired), proposal)
+        if ctx is not None and list(repaired) == list(ctx["genome"]) and cages != ((parent or {}).get("cage_request") or {}):
+            touched = sorted(gid for tie in proposal.get("cages") or {} for gid in self.seed_state.ties()[tie])
+            final = {"status": "ready_for_evaluation", "requested_change": {"kind": "cage", "cages": proposal.get("cages") or {}},
+                     "induced_changes": [], "affected_groups": touched,
+                     "affected_member_tags": sorted(t for gid in touched for t in ctx["groups"][gid]["member_tags"])}
+        elif ctx is not None and operator not in ("SEED",):
             final = operators.finalize(ctx, proposal, list(repaired), repair_log)
         else:
             final = {"status": "ready_for_evaluation", "repaired_genome": list(repaired), "repair_log": repair_log,
@@ -1446,16 +1649,18 @@ class GenerationRun:
                                      "disagrees with the repair rules; the initializer is refused for this case")
         record.update(status=final["status"], reason=final.get("reason"), repaired_genome=list(repaired),
                       repair_log=repair_log)
+        if cages:
+            record["cage_request"] = cages
         if final["status"] == "noop":
             c["noop"] += 1
             self._log("proposals.jsonl", record)
-            return
+            return {"status": "noop", "reason": final["reason"]}
         if final["status"] == "rejected":
             c["rejected"][final["reason"]] = c["rejected"].get(final["reason"], 0) + 1
             self._log("proposals.jsonl", record)
-            return
+            return {"status": "rejected", "reason": final["reason"]}
         c["ready"] += 1
-        input_identity = diagnostics.digest({"basis": self.basis_id, "submitted": trial.identity()})
+        input_identity = self._input_identity(self._with_cages(trial, cages).identity(), cages)
         record["input_identity"] = input_identity
         existing = self.by_input.get(input_identity)
         if existing is not None:
@@ -1472,7 +1677,7 @@ class GenerationRun:
                      "step": self.state["step"]}
             self._history_add(event)
             self._log("proposals.jsonl", {**record, "status": status, "observation": existing})
-            return
+            return {"status": "cache_hit", "reason": status, "observation": existing}
         index = len(self.history) + 1
         intervention = {"requested": final.get("requested_change"), "induced": final.get("induced_changes", []),
                         "repair_log": repair_log, "affected_groups": final.get("affected_groups", []),
@@ -1482,25 +1687,37 @@ class GenerationRun:
         c["affected_groups_total"] += len(intervention["affected_groups"])
         self.state["pending"] = {"id": f"o{index:04d}", "phase": phase, "generation": self.state["generation"],
                                  "input_identity": input_identity, "genome": list(repaired), "proposal": record,
-                                 "parent": None if parent is None else parent["id"], "intervention": intervention}
+                                 "parent": None if parent is None else parent["id"], "intervention": intervention,
+                                 **({"cages": cages} if cages else {})}
         self._checkpoint()
         self._evaluate_pending()
+        return {"status": "evaluated", "reason": None}
 
     # ---- one evaluation --------------------------------------------------------------------------------------------
+    def _floor_solve_count(self):
+        # Grouped_Design isolates its 2025 floor cache by edition. Custom evaluators
+        # can still accumulate work directly in the controller's shared context.
+        total = self.context.get("floor_solves", 0)
+        if aci.is_2025():
+            total += self.context.get(aci.REDESIGN_ID, {}).get("floor_solves", 0)
+        return total
+
     def _evaluate_pending(self):
         self._validate_ceiling()
         pending = self.state["pending"]
         trial = self.space.decode(tuple(pending["genome"]))
         trial, _changes = gs.enforce_banded_section_order(trial)
+        cages = pending.get("cages") or {}
+        trial = self._with_cages(trial, cages)
         submitted = trial.identity()
-        if diagnostics.digest({"basis": self.basis_id, "submitted": submitted}) != pending["input_identity"]:
+        if self._input_identity(submitted, cages) != pending["input_identity"]:
             raise ValueError("the pending evaluation no longer decodes to its recorded input identity")
         environment = {key: getattr(sp, key) for key in ENVIRONMENT_KEYS}
-        floor_before = self.context.get("floor_solves", 0)
+        floor_before = self._floor_solve_count()
         started = self.clock()
         raw, error = None, None
         try:
-            with mg.installed(trial):
+            with mg.installed(trial), cage_selection.cage_options(self._cage_options(cages)):
                 raw = self.evaluator(trial, self.cfg, self.context, label=f"genetic_{pending['id']}")
         except (KeyboardInterrupt, SystemExit):
             raise
@@ -1515,7 +1732,7 @@ class GenerationRun:
             raise ValueError("the longitudinal steel grade changed during an evaluation; it is fixed per run")
         elapsed = self.clock() - started
         # The floor solves the evaluator spent, read from its shared cache (an exception carries no solve record).
-        floor = self.context.get("floor_solves", 0) - floor_before
+        floor = self._floor_solve_count() - floor_before
         written = {}                                      # the artifacts written for this observation, as they are
         try:
             record = self._observation(pending, trial, submitted, raw, error, elapsed, floor, artifacts=written)
@@ -1544,7 +1761,8 @@ class GenerationRun:
                 "origins": pending["proposal"]["origins"], "intervention": pending["intervention"],
                 "features": population.features(self.genes, pending["genome"])[0],
                 "elapsed_seconds": elapsed, "qualification": "not_performed", "realized_identity": None,
-                "artifacts": artifacts if artifacts is not None else {}}
+                "artifacts": artifacts if artifacts is not None else {},
+                **({"cage_request": pending["cages"]} if pending.get("cages") else {})}
         if error is not None:
             if solves is not None:
                 recorded = {key: solves.get(key) if isinstance(solves.get(key), int) else None for key in ("frame", "floor")}
@@ -1593,7 +1811,8 @@ class GenerationRun:
                 if not self._path(f"topology/{ctx['topology_sha256']}.json").exists():
                     self._write(f"topology/{ctx['topology_sha256']}.json", topology)
                 self.topologies[ctx["topology_sha256"]] = topology       # only once the file exists
-            diag = diagnostics.diagnose(raw, assessed, ctx, cfg=self.cfg)
+            diag = diagnostics.diagnose(raw, assessed, ctx, cfg=self.cfg,
+                                        weak_story=self.config.weak_story_policy != operators.WEAK_STORY_NONE)
             if self.config.beam_jump_policy == jumps.DEMAND_SIZED:
                 # While the evaluator's record is at hand: demand-sized options of the beam flexural shortfalls, kept
                 # with the diagnostics (bounded; a failed screen gives no target; never a pass).
@@ -1614,6 +1833,9 @@ class GenerationRun:
                                                                   if parent and parent.get("cages") else None)}
             if parent and parent.get("checks") is not None:
                 record["vs_parent"] = self._versus_parent(parent, record, evidence)
+            if self._objective_on and assessed["accepted"]:
+                # Measured, and its cage alternatives priced, while the evaluator's record is at hand (never a pass).
+                record["design_objective"] = _json_safe(objective.assess(raw, self.cfg))
             if assessed["accepted"]:
                 self._design_artifact(pending["id"], raw, state, realized, _json_safe, record["artifacts"])
                 self._record_artifact(pending["id"], raw, record["artifacts"])
@@ -1750,6 +1972,11 @@ class GenerationRun:
                 entry.update(outcome="evaluated", child=record["id"])
             counts = c.setdefault("cycle_repair", {"proposed": 0, "evaluated": 0, "not_evaluated": 0, "no_route": 0})
             counts["evaluated"] += 1
+        move = (record.get("proposal") or {}).get("objective_move")
+        if isinstance(move, dict):
+            # A move of the design objective: its observation, whichever process evaluated it (2026-12-21).
+            self.state["objective_attempts"][move["id"]] = {"status": "evaluated", "observation": record["id"]}
+            c["objective_moves"]["evaluated"] += 1
         phase = record["phase"]
         c["evaluations_by_phase"][phase] = c["evaluations_by_phase"].get(phase, 0) + 1
         outcome = "error" if record["outcome"] == "error" else \
@@ -1793,6 +2020,9 @@ class GenerationRun:
         if log:
             self._log("proposals.jsonl", {**pending["proposal"], "status": "evaluated", "observation": record["id"],
                                           "classification": record["classification"], "outcome": record["outcome"]})
+        if self._objective_on and c["evaluations"] == self.config.objective_checkpoint:
+            # The intermediate comparison of the design objective: no random draw is made for it.
+            self._write(f"objective_at_{c['evaluations']:04d}.json", self._objective_report())
         if self.verbose:
             print(f"GA v3 {record['id']} [{phase}, gen {record['generation']}] {pending['proposal']['operator']}: "
                   f"{outcome}; {c['evaluations']}/{self.config.max_evaluations} evaluations", flush=True)
@@ -1915,4 +2145,6 @@ class GenerationRun:
                           "survivor": "a working-population member is a search parent, not an accepted design",
                           "evidence": "software behavior is tested; structural and search performance are not validated"},
         }
+        if self._objective_on:
+            summary["design_objective"] = self._objective_report()
         return copy.deepcopy(summary)         # the views hold the history records' own genomes, artifacts and origins

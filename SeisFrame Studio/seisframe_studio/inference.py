@@ -5,7 +5,7 @@ target. The model reads only the building's graph, the motion folded on the 0.02
 accelerations, so the program builds exactly those, with the training code's own functions:
 
   graph       hinge_data.build_graph with the checkpoint's feature blocks and mode slots, standardised with the
-              checkpoint's statistics (hinge_data.standardise)
+              checkpoint's statistics (hinge_data.graph_tensors)
   motion      the two applied components in in/s2 at their record step, the shorter one zero-padded to the longer
               (as the response-history analysis applies and stores them), folded by hinge_sample.fold_ground_motion
               onto rows = floor(samples x dt / 0.02) + 1 clock rows and divided by hinge_data.G_IN_S2
@@ -63,12 +63,8 @@ def graph_of(design, surrogate):
 def model_sample(graph, statistics, folded, peak):
     """The tensors HingeModel.predict reads, for one building and one motion."""
     import torch
-    spring, edge, global_x = hd.standardise(graph, statistics)
-    t = torch.from_numpy
-    return {"node_x": t(graph.node_x), "edge_index": t(graph.edge_index), "edge_attr": t(edge), "spring_x": t(spring),
-            "spring_joint": t(graph.spring_joint), "spring_far": t(graph.spring_far),
-            "spring_gravity_ratio": t(graph.spring_gravity_ratio), "floor_node": t(graph.floor_node),
-            "global_x": t(global_x), "ground_motion": t(np.ascontiguousarray(folded)), "intensity": t(peak)}
+    return {**hd.graph_tensors(graph, statistics),
+            "ground_motion": torch.from_numpy(np.ascontiguousarray(folded)), "intensity": torch.from_numpy(peak)}
 
 
 def predict(surrogate, design, graph, acc_x_in_s2, acc_y_in_s2, dt_sec, chunk=96):

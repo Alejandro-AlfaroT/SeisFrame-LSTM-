@@ -21,6 +21,7 @@ GEOMETRY_FIELDS = (
     ("bay_x", "BAY_X", float, "RC_BAY_X"),
     ("bay_y", "BAY_Y", float, "RC_BAY_Y"),
     ("story_h", "STORY_H", float, "RC_STORY_H"),
+    ("ground_story_h", "GROUND_STORY_H", float, "RC_GROUND_STORY_H"),
     ("b_col", "B_COL", float, "RC_B_COL"),
     ("h_col", "H_COL", float, "RC_H_COL"),
     ("b_beam", "B_BEAM", float, "RC_B_BEAM"),
@@ -44,6 +45,30 @@ def _validate_overrides(overrides):
     for name in ("BAY_X", "BAY_Y", "STORY_H", "B_COL", "H_COL", "B_BEAM", "H_BEAM"):
         if name in overrides and float(overrides[name]) <= 0.0:
             raise ValueError(f"{name} must be positive.")
+
+    ground = overrides.get("GROUND_STORY_H")
+    typical = float(overrides.get("STORY_H", sp.STORY_H))
+    if ground is not None and not typical <= float(ground) < float("inf"):
+        raise ValueError(f"GROUND_STORY_H must be at least the typical story height {typical:g} in, got {float(ground):g}.")
+
+
+def _settle_ground_story(overrides):
+    """One spelling per building: a ground story equal to the typical one is None, and a new typical height without a
+    ground story clears the ground story of the building before it."""
+    if "GROUND_STORY_H" in overrides:
+        ground = overrides["GROUND_STORY_H"]
+        same = ground is None or float(ground) == float(overrides.get("STORY_H", sp.STORY_H))
+        return {**overrides, "GROUND_STORY_H": None if same else float(ground)}
+    return {**overrides, "GROUND_STORY_H": None} if "STORY_H" in overrides else overrides
+
+
+def overrides_of_case(case):
+    """The geometry overrides of a planned case (feet; ``ground_story_height_ft`` is optional)."""
+    ground = case.get("ground_story_height_ft")
+    return {"NUM_BAY_X": case["num_bay_x"], "NUM_BAY_Y": case["num_bay_y"], "NUM_FLOOR": case["num_floor"],
+            "STORY_H": 12.0 * case["story_height_ft"], "BAY_X": 12.0 * case["bay_x_width_ft"],
+            "BAY_Y": 12.0 * case["bay_y_width_ft"],
+            **({} if ground is None or ground == case["story_height_ft"] else {"GROUND_STORY_H": 12.0 * ground})}
 
 
 def geometry_overrides_from_args(args):
@@ -77,6 +102,7 @@ def geometry_name_from_overrides(overrides, explicit_name=None):
     bay_x = overrides.get("BAY_X", sp.BAY_X)
     bay_y = overrides.get("BAY_Y", sp.BAY_Y)
     story_h = overrides.get("STORY_H", sp.STORY_H)
+    ground = overrides.get("GROUND_STORY_H")
 
     return _safe_name(
         "frame_"
@@ -84,6 +110,7 @@ def geometry_name_from_overrides(overrides, explicit_name=None):
         f"{int(num_floor)}floor_"
         f"{_format_number(bay_x)}x{_format_number(bay_y)}bay_"
         f"{_format_number(story_h)}story"
+        + ("" if ground is None or float(ground) == float(story_h) else f"_{_format_number(ground)}ground")
     )
 
 
@@ -103,7 +130,8 @@ def current_geometry_summary():
         "bay_x_in": sp.BAY_X,
         "bay_y_in": sp.BAY_Y,
         "story_h_in": sp.STORY_H,
-        "total_height_in": sp.NUM_FLOOR * sp.STORY_H,
+        **sp.ground_story_record(),
+        "total_height_in": sp.building_height_in(),
         "b_col_in": sp.B_COL,
         "h_col_in": sp.H_COL,
         "b_beam_in": sp.B_BEAM,
@@ -113,6 +141,7 @@ def current_geometry_summary():
 
 def apply_geometry_overrides(overrides, variant_name=None, emit=True):
     _validate_overrides(overrides)
+    overrides = _settle_ground_story(overrides)
 
     if any(getattr(sp, name) != value for name, value in overrides.items()):
         # The selected thickness and its slab-to-frame transfer were checked
@@ -147,7 +176,9 @@ def apply_geometry_overrides(overrides, variant_name=None, emit=True):
         )
         print(
             f"  Height: {summary['num_floor']} stories "
-            f"@ {summary['story_h_in']:g} in = {summary['total_height_in']:g} in"
+            f"@ {summary['story_h_in']:g} in"
+            + (f" over a {summary['ground_story_h_in']:g} in ground story" if "ground_story_h_in" in summary else "")
+            + f" = {summary['total_height_in']:g} in"
         )
         print(
             f"  Columns: {summary['b_col_in']:g} in x {summary['h_col_in']:g} in; "
@@ -216,6 +247,8 @@ def add_geometry_arguments(parser):
     parser.add_argument("--bay-x", type=float, default=None, help="Bay width in X, inches.")
     parser.add_argument("--bay-y", type=float, default=None, help="Bay width in Y, inches.")
     parser.add_argument("--story-h", type=float, default=None, help="Story height, inches.")
+    parser.add_argument("--ground-story-h", type=float, default=None,
+                        help="Ground story height, inches, when it is taller than the others.")
     parser.add_argument("--b-col", type=float, default=None, help="Column width, inches.")
     parser.add_argument("--h-col", type=float, default=None, help="Column depth, inches.")
     parser.add_argument("--b-beam", type=float, default=None, help="Beam width, inches.")

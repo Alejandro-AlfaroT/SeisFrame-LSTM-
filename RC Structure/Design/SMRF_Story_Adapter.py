@@ -188,7 +188,7 @@ def build_frame(state,case,capacity,axis,*,divisions=128,curve_cache=None,source
         if not member.is_column and end=='j':along+=1
         nid=f'{line}/{floor}/{along}'
         nodes.setdefault(nid,dict(id=nid,floor=int(floor),x_in=along*(sp.BAY_X if axis=='x' else sp.BAY_Y),
-                                  z_in=floor*sp.STORY_H,fixed_base=floor==0,load={'x_kip':0.,'z_kip':0.,'moment_kip_in':0.}))
+                                  z_in=sp.floor_elevation_in(floor),fixed_base=floor==0,load={'x_kip':0.,'z_kip':0.,'moment_kip_in':0.}))
         return nid,line
     for member in selected:
         d=member.design;mid=str(member.member_tag);saved=case['members'][mid]
@@ -270,7 +270,7 @@ def build_frame(state,case,capacity,axis,*,divisions=128,curve_cache=None,source
             raise StoryStrengthPremiseUnavailable('Joint nominal strength lacks topology/confinement evidence',
                                                   joint_id=entry['id'],joint_type=entry['type_id'],axis=axis)
         joints.extend(joint_traction_bounds(node=by_member[col]['j'],joint_id=entry['id'],column_below_id=col,
-                      column_length_in=sp.STORY_H,nominal_vn_kip=record['nominal_vn_kip'],**endpoints))
+                      column_length_in=sp.story_height_in(entry['level']),nominal_vn_kip=record['nominal_vn_kip'],**endpoints))
         joint_evidence.append(dict(joint_id=entry['id'],type_id=entry['type_id'],nominal_vn_kip=record['nominal_vn_kip'],**endpoints))
     return dict(state_identity=state.identity(),source_identity=source or source_identity(),combination_id=case['id'],
                 nodes=list(nodes.values()),members=members,joint_constraints=joints,

@@ -148,3 +148,16 @@ class HybridGNNLSTM(nn.Module):
             total_length=sequence_length,
         )
         return self.decoder(output)
+
+
+def make_model(config: dict) -> HybridGNNLSTM:
+    """Use the same roof model architecture for training and checkpoint evaluation."""
+    return HybridGNNLSTM(
+        graph_hidden_dim=int(config["graph_hidden_dim"]),
+        graph_layers=int(config["graph_layers"]),
+        condition_dim=int(config["condition_dim"]),
+        lstm_hidden_dim=int(config["lstm_hidden_dim"]),
+        lstm_layers=int(config["lstm_layers"]),
+        dropout=float(config["dropout"]),
+        engineered_dim=int(config.get("engineered_feature_dim", 0)),
+    )

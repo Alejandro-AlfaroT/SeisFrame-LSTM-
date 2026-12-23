@@ -56,7 +56,7 @@ def _try_recovery_step(roof_node):
 
 
 def _roof_drift_ratio(roof_disp):
-    return roof_disp / (sp.NUM_FLOOR * sp.STORY_H)
+    return roof_disp / sp.building_height_in()
 
 
 def _start_opensees_log(log_path):
@@ -280,7 +280,7 @@ def _summarize_design_snapshot(
     summary = {
         "phase": "pushover_target_roof_drift",
         "target_roof_drift_ratio": target_roof_drift,
-        "target_roof_disp_in": target_roof_drift * sp.NUM_FLOOR * sp.STORY_H,
+        "target_roof_disp_in": target_roof_drift * sp.NUM_FLOOR * sp.STORY_H + target_roof_drift * sp.ground_story_extra_in(),
         "actual_roof_drift_ratio": roof_drift,
         "actual_roof_disp_in": roof_disp,
         "step": step,

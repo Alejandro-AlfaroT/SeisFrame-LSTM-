@@ -5,8 +5,12 @@ sections where a detailer checks them. On this route these rules take the place 
 (SMRF_Transition_Physical, SMRF_Transition_Context, SMRF_Splice_Physical, SMRF_Actual_Hoop_Selection), which stays in the
 tree for the computed common-action route (Structure_Parameters.DETAIL_BASIS).
 
+The 318-25 grouped beam route uses SMRF_Beam_Laps for contact laps before
+this module's scalar fallback. Without common lanes the scalar calculation
+cannot establish multilayer alignment.
+
 Code requirements checked here:
-  lap groups          25.5.1.2 sends the clear spacing around a contact lap to 25.2.1; 25.5.1.3 limits a non-contact lap
+  lap groups          25.5.1.2 references 25.2.1 (also .2 and .3 under 318-25); 25.5.1.3 limits a non-contact lap
   couplers            18.2.7 and 25.5.7 by the product actually used; clear spacing and cover to the device envelope
   lateral support     25.7.2.3(b) for bars that stop or lap inside a column cage
   offset bends        10.7.4.1 inside the joint depth with the declared Table 25.3.1 radii
@@ -26,6 +30,7 @@ from __future__ import annotations
 import math
 
 import Structure_Parameters as sp
+from Design import ACI_Edition as aci
 
 BASIS = "conventional_detailing_v1"
 PHYSICAL_BASIS = "physical_3d_v2"
@@ -58,15 +63,22 @@ def clear_spacing_25_2_1(db_in, aggregate_in):
 
 
 def clear_spacing_25_2_3(db_in, aggregate_in):
-    """Clear spacing between column bars away from a lap (25.2.3)."""
+    """Column clear spacing, including around contact lap groups under the 318-25 errata."""
     return max(1.5, 1.5 * db_in, 4.0 * aggregate_in / 3.0)
 
 
+def _lap_clearance_rule(is_column):
+    if is_column and aci.is_2025():
+        return clear_spacing_25_2_3, "ACI 318-25 25.2.3; 25.5.1.2 for contact laps"
+    return clear_spacing_25_2_1, "25.5.1.2; 25.2.1"
+
+
 def lap_spacing(paths, lower_db, upper_db, aggregate_in=0.75):
-    """Clear spacing around the lap groups of a transition (25.5.1.2 to 25.2.1).
+    """Clear spacing at the modeled common section of a column transition.
 
     The two partners of one lap are not tested against each other: their transverse distance is the 25.5.1.3 item of
-    the transition. Every other pair of bars present in the lap zone keeps the 25.2.1 clear spacing."""
+    the transition. The common section includes the terminating lower tails as in SMRF_Transitions."""
+    clearance, _ = _lap_clearance_rule(True)
     bars = []
     for index, path in enumerate(paths):
         if path["path"] in ("lap_spliced", "terminated"):
@@ -79,14 +91,16 @@ def lap_spacing(paths, lower_db, upper_db, aggregate_in=0.75):
             if first[0] == second[0]:
                 continue
             clear = math.dist(first[2], second[2]) - (first[3] + second[3]) / 2.0
-            limit = clear_spacing_25_2_1(max(first[3], second[3]), aggregate_in)
+            limit = clearance(max(first[3], second[3]), aggregate_in)
             entry = {"bars": [f"{first[1]}_{first[0]}", f"{second[1]}_{second[0]}"], "clear_in": clear, "required_in": limit}
             if smallest is None or clear - limit < smallest["clear_in"] - smallest["required_in"]:
                 smallest = entry
             if clear < limit - TOL:
                 failures.append(entry)
-    return {"passes": not failures, "minimum_margin_pair": smallest, "failures": failures[:24],
-            "basis": "25.5.1.2: 25.2.1 spacing around a lap; lap partners are limited by 25.5.1.3"}
+    basis = ("25.2.3 column spacing at the assumed common section including terminating tails. "
+             "25.5.1.2 applies around contact laps and 25.5.1.3 limits noncontact partners separately."
+             if aci.is_2025() else "25.5.1.2: 25.2.1 spacing around a lap; lap partners are limited by 25.5.1.3")
+    return {"passes": not failures, "minimum_margin_pair": smallest, "failures": failures[:24], "basis": basis}
 
 
 def coupler_detail(lower_size, upper_size, *, b_in, h_in, points, fy_ksi, specification, clear_cover_in, spacing_in,
@@ -161,7 +175,7 @@ def transition_detail(result, lower, upper, *, fy_ksi, clear_cover_in, upper_cle
     _check(checks, "finite_radius_bends_fit", height <= joint_depth_in + TOL,
            {"required_height_in": height, "available_in": joint_depth_in}, "10.7.4.1; Table 25.3.1 radii")
     laps = lap_spacing(paths, lower_db, upper_db, aggregate)
-    _check(checks, "lap_group_clear_spacing", laps["passes"], laps, "25.5.1.2; 25.2.1")
+    _check(checks, "lap_group_clear_spacing", laps["passes"], laps, _lap_clearance_rule(True)[1])
     extra_in_upper = [path for path in paths if path["path"] in ("lap_spliced", "terminated")]
     if extra_in_upper:
         legs = upper.stirrup_legs_by_direction or (upper.stirrup_legs,) * 2
@@ -293,6 +307,21 @@ def beam_joint_detail(entry):
     return _finish(out)
 
 
+def _check_lap_layers(checks, rows, db):
+    """Grouped rows carry face offsets but no individual horizontal lap coordinates."""
+    for face in ("top", "bottom"):
+        counts, offsets = rows[face]["per_layer"], rows[face]["offsets_in"]
+        if len(counts) < 2:
+            continue
+        gap = (min(b - a - db for a, b in zip(offsets, offsets[1:]))
+               if len(offsets) == len(counts) else None)
+        clause = "ACI 318-25 25.5.1.2; 25.2.2"
+        _check(checks, f"{face}_lap_interlayer_spacing", None if gap is None else gap >= 1.0 - TOL,
+               {"minimum_clear_in": gap, "required_in": 1.0}, clause)
+        _check(checks, f"{face}_lap_layer_alignment", None,
+               "Layer counts and offsets alone do not establish vertical alignment of the lap groups.", clause)
+
+
 def lap_or_device(design, *, lap_in, zone_in, rows=None, clear_cover_in, spacing_in, fy_ksi, specification, aggregate_in,
                   outside_limit_in, protected_region=False, local_gap=None):
     """A member's own splice: a Class B lap where the lap groups keep their spacing, otherwise a Type 2 coupler."""
@@ -309,28 +338,71 @@ def lap_or_device(design, *, lap_in, zone_in, rows=None, clear_cover_in, spacing
         centers = (design.b_in - 2.0 * first) / max(1, count - 1) if count > 1 else design.b_in
         spread = [first - design.b_in / 2.0 + k * centers for k in range(count)] if count > 1 else [0.0]
         points = [(x, design.h_in / 2.0 - rows["top"]["offsets_in"][0]) for x in spread]
-    limit = clear_spacing_25_2_1(db, aggregate_in)
+    clearance, clause = _lap_clearance_rule(design.is_column)
+    limit = clearance(db, aggregate_in)
     same_level = centers - 2.0 * db
     staggered = centers - 1.5 * db
     lap_permitted = int(design.bar_size) <= 11 and lap_in is not None and lap_in <= zone_in + TOL
     fits_same = lap_permitted and same_level >= limit - TOL
     fits_staggered = lap_permitted and staggered >= limit - TOL and 2.0 * lap_in <= zone_in + TOL
+    lap_spacing_detail = {"same_level_clear_in": same_level, "staggered_clear_in": staggered, "required_in": limit,
+                          "lap_in": lap_in, "zone_in": zone_in}
     if fits_same or fits_staggered:
-        return {"method": METHOD, "status": "pass", "splice": "class_b_lap", "stagger_laps": not fits_same,
-                "checks": [{"rule": "lap_group_clear_spacing", "status": "pass", "passes": True,
-                            "detail": {"same_level_clear_in": same_level, "staggered_clear_in": staggered, "required_in": limit,
-                                       "lap_in": lap_in, "zone_in": zone_in}, "clause": "25.5.1.2; 25.2.1"}],
-                "bodies": [], "additional_transverse_steel_volume_in3": 0.0, "net_envelope_steel_volume_in3": 0.0}
+        detail = {"method": METHOD, "status": "pass", "splice": "class_b_lap", "stagger_laps": not fits_same,
+                  "checks": [], "bodies": [], "additional_transverse_steel_volume_in3": 0.0, "net_envelope_steel_volume_in3": 0.0}
+        _check(detail["checks"], "lap_group_clear_spacing", True, lap_spacing_detail, clause)
+        if aci.is_2025() and not design.is_column:
+            _check_lap_layers(detail["checks"], rows, db)
+            if len(detail["checks"]) > 1:
+                return _finish(detail)
+        return detail
     detail = coupler_detail(design.bar_size, design.bar_size, b_in=design.b_in, h_in=design.h_in, points=points, fy_ksi=fy_ksi,
                             specification=specification, clear_cover_in=clear_cover_in, spacing_in=spacing_in,
                             hoop_size=design.stirrup_bar_size, outside_limit_in=outside_limit_in, aggregate_in=aggregate_in,
                             member="column" if design.is_column else "beam", protected_region=protected_region,
                             local_gap=local_gap)
     detail["splice"] = "type_2_mechanical"
+    if aci.is_2025():
+        detail["rejected_lap"] = {**lap_spacing_detail, "clause": clause, "size_and_length_permit_lap": lap_permitted}
     return detail
 
 
 def slab_steel_volume_in3(layout, floor_areas_in2):
     """Slab mat steel from the layout's area per foot over the floor areas (uniform mats, no global bar inventory)."""
+    if layout.get("placement_policy") == aci.LOCAL_PLACEMENT:
+        raise ValueError("A local mat requires its installed bar inventory, including supplemental bars.")
     per_inch = sum(float(layer["area_in2_per_ft"]) for layer in layout["layers"].values()) / 12.0
     return per_inch * sum(floor_areas_in2)
+
+
+def local_slab_quantities(state, layout, placement):
+    """Price continuous runs once per floor. Supplemental steel is a subset of the combined inventory."""
+    import hashlib
+    import json
+    from Design.SMRF_Joint_Mat_Physical import mat_quantities
+    from Design.SMRF_Slab_Integrity import _placement_summary
+
+    if not (aci.is_2025() and active() and layout.get("placement_policy") == aci.LOCAL_PLACEMENT):
+        raise ValueError("Local slab quantities require the conventional 318-25 placement policy.")
+    signature = hashlib.sha256(json.dumps(layout, sort_keys=True, separators=(",", ":"),
+                                          allow_nan=False).encode()).hexdigest()
+
+    def unavailable(reason):
+        return {"status": "not_evaluated", "method": placement.get("method"), "layout_sha256": signature,
+                "reason": reason, "steel_volume_in3": None}
+
+    if placement.get("status") != "pass":
+        return unavailable(placement.get("reason") or "No complete bar placement.")
+    if placement.get("state_identity") != state.identity() or placement.get("layout_sha256") != signature:
+        return unavailable("Bar placement differs from the installed slab or frame.")
+    try:
+        # Use the same path and placement checks as the floor gate, including changed cages at fixed pitches.
+        if _placement_summary(placement, layout) != layout.get("installed_paths"):
+            return unavailable("The installed bar paths differ from the selected inventory.")
+        takeoff = mat_quantities(placement)
+    except (KeyError, ValueError, TypeError, IndexError) as exc:
+        return unavailable(f"Missing or inconsistent slab bar inventory ({exc}).")
+    rows = [row for floor in takeoff["floors"].values() for row in floor["layers"].values()]
+    return {**takeoff, "bars": sum(row["bars"] for row in rows),
+            "supplemental_bars": sum(row["supplemental_bars"] for row in rows),
+            "supplemental_steel_volume_in3": sum(row["supplemental_steel_volume_in3"] for row in rows)}

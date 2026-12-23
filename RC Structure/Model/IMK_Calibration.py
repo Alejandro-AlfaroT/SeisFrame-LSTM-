@@ -218,7 +218,7 @@ def column_grid_position(node_tag):
     x, y, z = ops.nodeCoord(node_tag)
     grid_i = int(round(x / sp.BAY_X)) if sp.BAY_X > 0 else 0
     grid_j = int(round(y / sp.BAY_Y)) if sp.BAY_Y > 0 else 0
-    floor_below = int(round(z / sp.STORY_H)) if sp.STORY_H > 0 else 0
+    floor_below = sp.level_of_elevation(z)
     return floor_below + 1, grid_i, grid_j
 
 
@@ -473,7 +473,10 @@ def deterioration_for_member(member_type, nu, design=None, depths=None, *, calib
                        "Eref_S = Eref_C = lambda * My_canonical * theta_y_ref,E; "
                        "Eref_A = Eref_K = 1e12 * My_canonical (Model/IMK_Spring_Mapping)")
         return {"deterioration_source": "haselton_2008_eq3_20_member_reference_energy",
-                "deterioration_calibration_id": mapping.BEAM_CANDIDATE if candidate else mapping.FROZEN_V2,
+                "deterioration_calibration_id": (mapping.BEAM_CANDIDATE if candidate else
+                                                 (calibration or mapping.active_calibration())
+                                                 if mapping.is_response_stiffness(calibration)
+                                                 else mapping.FROZEN_V2),
                 "deterioration_equation_version": EQ_3_20_VERSION,
                 "deterioration_energy_rule": (("a beam's vertical-bending spring: theta_y,E = My_canonical / K_E with "
                                                "K_E = 3 (EIy/EIg) Ec Ig,web / Ls of Haselton Eq. 3.1, and "

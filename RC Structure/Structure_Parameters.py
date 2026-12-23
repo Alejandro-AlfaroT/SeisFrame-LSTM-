@@ -20,6 +20,10 @@ NUM_FLOOR = 8
 BAY_X = 120.0
 BAY_Y = 120.0
 STORY_H = 120.0
+# Height of the ground story when it is taller than the typical story (geometry ranges decided 2026-12-01); None: every
+# story is STORY_H. Story heights and floor elevations are read through story_height_in, floor_elevation_in,
+# level_of_elevation and building_height_in below, never as k * STORY_H.
+GROUND_STORY_H = None
 
 # Material strengths
 FC_COL_KSI = 6.0
@@ -730,6 +734,19 @@ IMK_MATERIAL_TYPE = "IMKPeakOriented"
 #           Eq. 3.1 yield stiffness. Columns and a beam's lateral axis keep
 #           the frozen rules. NOT the default and not approved for generation
 #           (profile v2_nonlinear_flexure_risk_ii_beam_candidate_20261126).
+#   "seisframe_imk_v2_response_stiffness_20261207": the frozen rules on the
+#           member stiffness decided for the next dataset (2026-12-07): columns
+#           0.30 Ig at a gravity axial ratio up to 0.1, rising linearly to 0.70
+#           at 0.5 (ACI 318-25 Table A.8.4); beams 0.30 Ig of the rectangular
+#           web. The hinge member model only: the design's elastic model keeps
+#           the modifiers below. NOT the default (profile
+#           v2_nonlinear_flexure_risk_ii_response_stiffness_20261207).
+#   "seisframe_imk_v2_response_stiffness_column_zones_20261222": the same with
+#           rigid joint zones in the columns (2026-12-22): a column and its
+#           hinges run between the beam faces, beams to the joint centers
+#           (PEER/ATC-72-1, 3.4.3; Model/Column_Joint_Zones). Needs JOINT_MODEL
+#           "rigid_centerline". NOT the default (profile
+#           v2_nonlinear_flexure_risk_ii_response_stiffness_column_zones_20261222).
 # The frozen calibration refuses settings that would mix it with another policy
 # (IMK_Spring_Mapping.configuration_problems): another material, stiffness rule,
 # energy mapping, deterioration mode, Mc/My, Mr/My, c or D.
@@ -1256,9 +1273,68 @@ def seismic_design_basis(risk_category=None, importance_factor=None, redundancy_
     return basis
 
 
+def has_ground_story():
+    """Whether the building has a ground story taller than its typical story."""
+    return GROUND_STORY_H is not None and float(GROUND_STORY_H) != STORY_H
+
+
+def ground_story_extra_in():
+    """The ground story height less the typical one; exactly 0.0 with one story height."""
+    return float(GROUND_STORY_H) - STORY_H if has_ground_story() else 0.0
+
+
+def story_height_in(story):
+    """Height of story ``story`` (1 = ground), between the floor elevations below and above it."""
+    return float(GROUND_STORY_H) if story == 1 and has_ground_story() else STORY_H
+
+
+def floor_elevation_in(floor):
+    """Elevation of floor ``floor`` above the base (0 = base)."""
+    return floor * STORY_H + ground_story_extra_in() if floor >= 1 else floor * STORY_H
+
+
+def level_of_elevation(z_in):
+    """Floor index (0 = base) nearest to an elevation. With a taller ground story z / STORY_H rounds to the wrong floor
+    from a ratio of 1.5, so the floors above the first are counted from the first."""
+    if not STORY_H > 0:
+        return 0
+    if not has_ground_story():
+        return int(round(z_in / STORY_H))
+    return 0 if z_in < 0.5 * GROUND_STORY_H else 1 + max(0, int(round((z_in - GROUND_STORY_H) / STORY_H)))
+
+
+def building_height_in():
+    """Height of the roof above the base."""
+    return floor_elevation_in(NUM_FLOOR)
+
+
+def ground_story_record():
+    """The extra geometry entry of a saved record or evidence block: empty with one story height, so those read as before."""
+    return {"ground_story_h_in": float(GROUND_STORY_H)} if has_ground_story() else {}
+
+
+def recorded_story_heights_in(geometry):
+    """The story height of a saved geometry block, or the list of every story's height when it names a ground story."""
+    ground = geometry.get("ground_story_h_in")
+    return geometry["story_h_in"] if ground is None else [ground] + [geometry["story_h_in"]] * (geometry["num_floor"] - 1)
+
+
+def recorded_building_height_in(geometry):
+    """The building height of a saved geometry block."""
+    typical, ground = geometry.get("story_h_in", 0.0), geometry.get("ground_story_h_in")
+    return geometry.get("num_floor", 0) * typical + (0.0 if ground is None else ground - typical)
+
+
+def require_one_story_height(what):
+    """Refuse a building with a taller ground story in code that knows only one story height."""
+    if has_ground_story():
+        raise ValueError(f"{what} assumes one story height; this building has a {GROUND_STORY_H:g} in ground story over "
+                         f"{STORY_H:g} in typical stories")
+
+
 def building_height_ft():
     """Total structural height in feet."""
-    return NUM_FLOOR * STORY_H / 12.0
+    return building_height_in() / 12.0
 
 
 def asce_approx_fundamental_period_sec():
@@ -1589,6 +1665,7 @@ def pushover_target_disp():
 
 def col_self_weight_kip_per_in(i=None, j=None):
     """Actual indexed column weight; subtract only its slab intersection."""
+    require_one_story_height("The uniform-section column weight")
     if SLAB_THICKNESS_IN is not None:
         _validate_slab_load_state()
         if i is None or j is None:
@@ -1683,6 +1760,7 @@ def node_structural_self_weight_kip(i, j):
 
 def uniform_member_volume_ledger():
     """Exact non-slab uniform member volumes; roof extensions handled separately."""
+    require_one_story_height("The uniform-section member volume")
     from Model import Floor_Footprint as fp
     columns = [{"x":i*BAY_X,"y":j*BAY_Y,"h_x":H_COL,"b_y":B_COL}
                for j in range(NUM_BAY_Y+1) for i in range(NUM_BAY_X+1)]

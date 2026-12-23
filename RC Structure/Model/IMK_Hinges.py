@@ -202,7 +202,7 @@ def _member_properties(member_type, axial_kip=0.0, family=None):
             my = mz = capacity
         else:
             my, mz = sp.column_nominal_moment_y(), sp.column_nominal_moment_z()
-        return {
+        props = {
             "area": sp.rect_area(sp.B_COL, sp.H_COL),
             "e": sp.concrete_ec_ksi(sp.FC_COL_KSI),
             "g": sp.concrete_shear_modulus_ksi(sp.concrete_ec_ksi(sp.FC_COL_KSI)),
@@ -214,6 +214,9 @@ def _member_properties(member_type, axial_kip=0.0, family=None):
             "theta_y": sp.IMK_COLUMN_THETA_Y,
             "stiffness_modifier": modifier,
         }
+        if _response_stiffness_active():
+            _apply_response_column_stiffness(props, axial_kip, sp.B_COL, sp.H_COL, sp.FC_COL_KSI)
+        return props
 
     axis, position = family if family is not None else (member_type[-1] if member_type in ("beam_x", "beam_y") else "x", "interior")
     section = sp.beam_flexural_section(axis, position)
@@ -231,7 +234,7 @@ def _member_properties(member_type, axial_kip=0.0, family=None):
         "my": sp.beam_nominal_moment_y(),
         "mz": sp.beam_nominal_moment_z(),
         "theta_y": sp.IMK_BEAM_THETA_Y,
-        "stiffness_modifier": modifier,
+        "stiffness_modifier": spring_mapping.RESPONSE_BEAM_WEB_FRACTION if _response_stiffness_active() else modifier,
     }
 
 
@@ -240,16 +243,33 @@ def _beam_candidate_active():
     return spring_mapping.active_calibration() == spring_mapping.BEAM_CANDIDATE
 
 
+def _response_stiffness_active():
+    """Whether the hinge member model takes the member stiffness decided on 2026-12-07 (never raises)."""
+    return spring_mapping.active_calibration() in spring_mapping.RESPONSE_CALIBRATIONS
+
+
+def _apply_response_column_stiffness(props, axial_kip, b_in, h_in, fc_ksi):
+    """The column stiffness of the 2026-12-07 decision on a column's hinge properties, in place: both bending axes take
+    the fraction of Ig its gravity axial ratio gives. Torsion, the axial area and the strengths are not changed."""
+    ratio = axial_kip / (b_in * h_in * fc_ksi)
+    fraction = spring_mapping.response_column_fraction(ratio)
+    props.update(iy=fraction * sp.rect_iy(b_in, h_in), iz=fraction * sp.rect_iz(b_in, h_in), stiffness_modifier=fraction,
+                 iy_basis=(f"{fraction:.4g} Ig at gravity axial ratio {ratio:.4g}, hinge member model only "
+                           f"({spring_mapping.active_calibration()})"))
+
+
 def _beam_vertical_inertia(gross_iy, basis, b_in, h_in, modifier):
     """(effective Iy, basis) of a beam's vertical bending in the hinge member model.
 
     The frozen calibration and the replay use the configured modifier on the frame's gross section (the T/L section
-    with a slab). The beam candidate uses 0.30 Ig of the rectangular web: the secant stiffness to yield of the beam
-    component study (2026-11-26), for the hinge member model only; the design's elastic model is not changed."""
-    if _beam_candidate_active():
-        fraction = spring_mapping.CANDIDATE_BEAM_STIFFNESS_FRACTION
+    with a slab). The beam candidate and the member stiffness decided on 2026-12-07 use 0.30 Ig of the rectangular web:
+    the secant stiffness to yield of the beam component study (2026-11-26), for the hinge member model only; the design's
+    elastic model is not changed."""
+    if _beam_candidate_active() or _response_stiffness_active():
+        fraction = (spring_mapping.CANDIDATE_BEAM_STIFFNESS_FRACTION if _beam_candidate_active()
+                    else spring_mapping.RESPONSE_BEAM_WEB_FRACTION)
         return (fraction * sp.rect_iy(b_in, h_in),
-                f"{fraction:g} Ig of the rectangular web, hinge member model only ({spring_mapping.BEAM_CANDIDATE})")
+                f"{fraction:g} Ig of the rectangular web, hinge member model only ({spring_mapping.active_calibration()})")
     return modifier * gross_iy, basis
 
 
@@ -329,6 +349,8 @@ def _resolved_member_properties(member, axial_kip=0.0):
         else:
             my, mz = mp.rc_nominal_moment_kip_in(design, "y"), mp.rc_nominal_moment_kip_in(design, "z")
         props.update(my=my, mz=mz, theta_y=sp.IMK_COLUMN_THETA_Y)
+        if _response_stiffness_active():
+            _apply_response_column_stiffness(props, axial_kip, design.b_in, design.h_in, design.fc_ksi)
         return props, None
     flexural = section["flexural_section"]
     strengths = mp.beam_strengths(member)
@@ -344,6 +366,10 @@ def _resolved_member_properties(member, axial_kip=0.0):
         props["iy"], props["iy_basis"] = _beam_vertical_inertia(section["iy"], flexural["basis"], design.b_in,
                                                                 design.h_in, modifier)
         _apply_beam_candidate(props, design.fc_ksi, design.b_in, design.h_in, strengths.get("family"))
+    elif _response_stiffness_active():
+        props["iy"], props["iy_basis"] = _beam_vertical_inertia(section["iy"], flexural["basis"], design.b_in,
+                                                                design.h_in, modifier)
+        props["stiffness_modifier"] = spring_mapping.RESPONSE_BEAM_WEB_FRACTION
     return props, basis
 
 
@@ -870,7 +896,8 @@ def create_imk_member(ele_tag, n_i, n_j, member_type, transf_tag, *, joint_nodes
 
     ``joint_nodes`` names the physical joints the member belongs to when the
     end nodes are not the joints themselves (a beam framing into the joint's
-    beam core under the scissors joint model, Model/Joint_Springs). Grid
+    beam core under the scissors joint model, Model/Joint_Springs; a column
+    with joint zones, Model/Column_Joint_Zones). Grid
     position, beam family and strengths are read at the joints; the hinges
     tie to the end nodes.
     """
@@ -972,7 +999,8 @@ def create_imk_member(ele_tag, n_i, n_j, member_type, transf_tag, *, joint_nodes
         # The element spans the two hinge nodes, so ops.eleNodes reports those
         # rather than the structural joints. Anything assembling forces at
         # joints needs the physical joints recorded here; the end nodes the
-        # hinges tie to differ only under the scissors joint model.
+        # hinges tie to differ only under the scissors joint model and for
+        # columns with joint zones, whose length_in is then the clear height.
         "node_i": joint_i,
         "node_j": joint_j,
         "end_node_i": int(n_i),

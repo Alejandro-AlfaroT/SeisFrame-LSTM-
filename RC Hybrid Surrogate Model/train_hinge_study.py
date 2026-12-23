@@ -1,12 +1,13 @@
-"""Trains one arm of the 75-building hinge study (GRU baseline or LSTM comparison) from the frozen inventory.
+"""Trains a hinge model from a frozen inventory, with optional local-response ablations.
 
     python train_hinge_study.py --inventory FROZEN_INVENTORY.json --output NEW_FOLDER --hinge-cell gru --seed 1
         [--epochs 60] [--lstm-cell-init zero] [--run-cache 0] [--device cuda]
     python train_hinge_study.py --inventory FROZEN_INVENTORY.json --output EXISTING_FOLDER --resume [same options]
     python train_hinge_study.py ... --smoke-designs sfp300b_case_0053_o0001 [--epochs 2]   (training buildings only)
+    python train_hinge_study.py ... --hinge-cell gru --graph-layers 3 --hinge-hidden 80 --role-split --film --story-context
 
-The data are exactly the inventory's samples (every file digest is checked) on its 65 / 10 whole-building split. The
-two arms differ only in the hinge cell: same samples, features (base, members and modal with fixed mode slots and
+The data are exactly the inventory's samples (every file digest is checked) on its whole-building split. The
+original paired arms differ only in the hinge cell: same samples, features (base, members and modal with fixed mode slots and
 presence flags), statistics fitted on the training buildings' present values, targets, losses, optimiser, schedule,
 budget, sample order and hinge subsets (one generator, seeded by --seed), and the modules both cells share start from
 identical weights (HingeModel.initialize). Train a pair with the same --seed and the two values of --hinge-cell.
@@ -84,6 +85,8 @@ HEAD_DEFAULTS = {"plastic_head": "level", "gate_gradient": "full"}
 EARLY_STOP_DEFAULTS = {"early_stop_patience": 0}
 # ... and before the story-drift term existed (off)
 STORY_DEFAULTS = {"story_weight": 0.0}
+# Older checkpoints have a single shared hinge cell, static concatenation and global frame context.
+ABLATION_DEFAULTS = {"role_split": False, "film": False, "story_context": False}
 STORY_SELECTION_RULE = ("lowest validation loss without the story-drift term (and without the IMK terms) with every validation "
                         "building weighted equally (records averaged within a building first); ties keep the earlier epoch")
 # Settings that must be the same to resume a run (the device and the evaluation chunk may change).
@@ -91,7 +94,8 @@ RESUME_KEYS = ("inventory_sha256", "hinge_cell", "lstm_cell_init", "seed", "epoc
                "lr_floor_fraction", "springs_per_step", "grad_clip", "blocks", "hidden", "graph_layers",
                "frame_hidden", "frame_layers", "frame_out", "hinge_embed", "hinge_hidden", "dropout", "max_rows",
                "smoke_designs", "modal_slots", "loss_weights", "selection_rule", "deterministic", "imk_weights",
-               "imk_indicator", "imk_ramp_epochs", "plastic_head", "gate_gradient", "early_stop_patience", "story_weight")
+               "imk_indicator", "imk_ramp_epochs", "plastic_head", "gate_gradient", "early_stop_patience", "story_weight",
+               *ABLATION_DEFAULTS)
 SOURCES = [MODEL_ROOT / "train_hinge_study.py"] + [MODEL_ROOT / "rc_hybrid_surrogate" / f"{name}.py" for name in
                                                    ("hinge_sample", "hinge_data", "hinge_model", "hinge_training",
                                                     "hinge_study", "hinge_evaluation")]
@@ -120,6 +124,10 @@ def parse(argv=None):
     p.add_argument("--frame-out", type=int, default=64)
     p.add_argument("--hinge-embed", type=int, default=64)
     p.add_argument("--hinge-hidden", type=int, default=64)
+    p.add_argument("--role-split", action="store_true", help="use separate beam and column GRUs and output heads")
+    p.add_argument("--film", action="store_true", help="modulate hinge cell inputs and outputs with the static embedding")
+    p.add_argument("--story-context", action="store_true",
+                   help="condition hinges on local motion from predicted floors, independently of --story-weight")
     p.add_argument("--dropout", type=float, default=0.0)
     p.add_argument("--plastic-head", choices=PLASTIC_HEADS, default=HEAD_DEFAULTS["plastic_head"],
                    help="plastic rotation as a level (default) or as the running sum of gated increments (hinge_model)")
@@ -149,6 +157,8 @@ def parse(argv=None):
     p.add_argument("--smoke-designs", nargs="*", default=[],
                    help="SMOKE ONLY: train on these training buildings' records only; no validation building is read")
     args = p.parse_args(argv)
+    if args.role_split and args.hinge_cell != "gru":
+        p.error("--role-split requires --hinge-cell gru")
     if args.early_stop_patience < 0:
         p.error("--early-stop-patience must be 0 (off) or a positive number of epochs")
     if not args.story_weight >= 0.0:
@@ -162,7 +172,7 @@ def settings(args, inventory):
                                                "graph_layers", "frame_hidden", "frame_layers", "frame_out",
                                                "hinge_embed", "hinge_hidden", "dropout", "max_rows", "smoke_designs",
                                                "deterministic", "plastic_head", "gate_gradient",
-                                               "early_stop_patience", "story_weight")}
+                                               "early_stop_patience", "story_weight", *ABLATION_DEFAULTS)}
     out.update({"inventory_sha256": inventory.sha256, "modal_slots": inventory.modal_slots if "modal" in args.blocks else None,
                 "loss_weights": {name: getattr(args, f"{name}_weight") for name in LOSS_WEIGHTS},
                 "imk_weights": {name: getattr(args, f"{name}_weight") for name in IMK_WEIGHTS},
@@ -202,9 +212,14 @@ def split_samples(args, inventory):
 
 
 def parameter_counts(model):
-    out = {name: int(sum(p.numel() for p in module.parameters())) for name, module in model.named_children()}
-    out["total"] = int(sum(p.numel() for p in model.parameters()))
-    out["hinge_cell_and_its_initializers"] = out.get("hinge", 0) + out.get("hinge_start", 0) + out.get("hinge_cell_start", 0)
+    """Trainable counts per module. The hinge subtotal excludes heads and FiLM generators."""
+    def count(module):
+        return sum(p.numel() for p in module.parameters() if p.requires_grad)
+
+    out = {name: count(module) for name, module in model.named_children()}
+    out["total"] = count(model)
+    cell_modules = ("hinge", "beam_gru", "col_gru", "hinge_start", "hinge_cell_start")
+    out["hinge_cell_and_its_initializers"] = sum(out.get(name, 0) for name in cell_modules)
     return out
 
 
@@ -334,6 +349,7 @@ def main(argv=None):
                        frame_hidden=args.frame_hidden, frame_layers=args.frame_layers, frame_out=args.frame_out,
                        hinge_embed=args.hinge_embed, hinge_hidden=args.hinge_hidden, dropout=args.dropout,
                        hinge_cell=args.hinge_cell, lstm_cell_init=args.lstm_cell_init,
+                       role_split=args.role_split, film=args.film, story_context=args.story_context,
                        plastic_head=args.plastic_head, gate_gradient=args.gate_gradient).initialize(args.seed).to(args.device)
     weights = {**config["loss_weights"], "story": config["story_weight"]}
     imk = imk_setting(config)
@@ -350,7 +366,9 @@ def main(argv=None):
 
     if args.resume:
         saved = st.load_checkpoint(out / "last.pt")                # on the CPU; the states are copied to the device
-        different = st.incompatibilities({**IMK_DEFAULTS, **HEAD_DEFAULTS, **EARLY_STOP_DEFAULTS, **STORY_DEFAULTS, **saved["settings"]}, config, RESUME_KEYS)
+        previous = {**IMK_DEFAULTS, **HEAD_DEFAULTS, **EARLY_STOP_DEFAULTS, **STORY_DEFAULTS,
+                    **ABLATION_DEFAULTS, **saved["settings"]}
+        different = st.incompatibilities(previous, config, RESUME_KEYS)
         if different:
             raise SystemExit(f"refused: --resume with different settings: {different}")
         for key in ("spring_mean", "spring_std", "edge_mean", "edge_std", "global_mean", "global_std"):

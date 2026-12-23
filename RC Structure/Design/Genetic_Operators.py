@@ -202,6 +202,17 @@ v16 (2026-11-14, after the first searches under that order; a further declared p
       leaves the cause. Without such a strength row the threading levers are the earlier ones (a cage at minimum
       steel is not helped by stronger concrete). The strength rows come from the parent's diagnostics
       (guided_alternatives, ctx["strength_short_columns"]); a route called without them is grade_first_v1.
+
+Weak-story route (2026-12-22, a further declared policy; none, the default, leaves that row without an operator):
+
+  top_columns_down_v1 (ctx["guided_policy"]["weak_story"]). At the roof one column end takes the whole strength of the
+      beams, while at a floor the columns above and below share it. When the roof columns are strong enough for that,
+      the top story is much stronger than the story below it, which can then fall below 80 percent, the least that
+      ASCE 7-22 12.3.3.1 permits in SDC E and F. H1 proposes the next two smaller square sizes of the frame columns of
+      the top story's band (lever column_down), each as its own one-gene proposal: the only guided step that makes a
+      member smaller. Two, because the check is yes or no: a size that raises the ratio without reaching the limit
+      counts as no progress, so a search could stop there. The strong-column rule, member strength, joints, drift and
+      every other check are read on the result as for any child; the proposal is never read as a pass.
 """
 from __future__ import annotations
 
@@ -209,7 +220,7 @@ import copy
 
 import Structure_Parameters as sp
 from Design import Genetic_Jumps as jumps
-from Design.Genetic_Diagnostics import RULES, digest, finite
+from Design.Genetic_Diagnostics import RULES, WEAK_STORY, digest, finite, rule_of  # noqa: F401 -- RULES stays importable here
 
 VERSION = "seisframe_ga_operators_v16"
 OPERATORS = ("H1", "H2", "H3", "H4", "H5", "R1")
@@ -253,6 +264,13 @@ COLUMN_ORDER_POLICIES = (COLUMN_ORDER_BOTH, COLUMN_ORDER_GRADE_FIRST, COLUMN_ORD
 COLUMN_ORDER_GRADE_FIRST_POLICIES = (COLUMN_ORDER_GRADE_FIRST, COLUMN_ORDER_GRADE_FIRST_V2)
 # The rows that say a column is short of its own strength (v16): its cage is then set by its concrete.
 STRENGTH_SHORT_REASONS = ("column_pm", "column_line_exhausted")
+# A weak story just below the top (2026-12-22): none (the row has no operator) or top_columns_down_v1.
+WEAK_STORY_NONE = "none"
+WEAK_STORY_COLUMNS = "top_columns_down_v1"
+WEAK_STORY_POLICIES = (WEAK_STORY_NONE, WEAK_STORY_COLUMNS)
+WEAK_STORY_VERSION = "weak_story_route_v1"
+COLUMN_DOWN = "column_down"
+COLUMN_DOWN_SIZES = 2            # how many smaller sizes the route offers
 # Repair children of unresolved reinforcement cycles (v12).
 CYCLE_REPAIR_LEVERS = {"beam": ("depth", "width"), "column": ("column_up", "grade_up")}
 CYCLE_REPAIR_REASON = "reinforcement_cycle_shortfall"
@@ -334,9 +352,9 @@ def route(ctx, diagnostic):
         return stop("no_valid_failed_trigger")
     if d.get("applicable") is not True or d.get("evidence_valid") is not True:
         return stop("invalid_or_inapplicable_evidence")
-    if not d.get("id") or d.get("reason") not in RULES:
+    if not d.get("id") or rule_of(d.get("reason")) is None:
         return stop("unsupported_or_ambiguous_diagnosis")
-    operator, required = RULES[d["reason"]]
+    operator, required = rule_of(d["reason"])
     base["operator"] = operator
     if any((d.get("dependencies") or {}).get(k) is not True for k in required):
         return stop("trigger_dependencies_incomplete")
@@ -373,6 +391,9 @@ def route(ctx, diagnostic):
         elif lever == "column_up":
             larger = [x for x in options if x[0] == x[1] and x[0] > old[0] and x[1] > old[1]]
             choices = [min(larger)] if larger else []
+        elif lever == COLUMN_DOWN:
+            smaller = [x for x in options if x[0] == x[1] and x[0] < old[0] and x[1] < old[1]]
+            choices = sorted(smaller, reverse=True)[:COLUMN_DOWN_SIZES]
         elif lever in ("column_lanes", "transition_lanes", COLUMN_TO_CORE):
             # The named size itself (a look-ahead size; under column_to_core the joint core's), only when it is a
             # legal larger square option of this gene.
@@ -604,7 +625,16 @@ def route(ctx, diagnostic):
         return None
 
     joint = kind = None
-    if operator == "H1":
+    if reason == WEAK_STORY:
+        if (ctx.get("guided_policy") or {}).get("weak_story") != WEAK_STORY_COLUMNS:
+            return stop("weak_story_route_not_declared")
+        targets = sorted(gid for gid, g in groups.items() if g["member_type"] == "column" and g.get("system") == "sfrs"
+                         and ctx["num_floor"] in g["stories_or_floors"])
+        if not targets:
+            return stop("missing_target_group")
+        for gid in targets:
+            add(gid, COLUMN_DOWN)
+    elif operator == "H1":
         joint = ctx.get("joints", {}).get(d.get("joint_id"))
         if not joint or d.get("axis") not in ("x", "y"):
             return stop("missing_joint_or_axis")
@@ -621,7 +651,9 @@ def route(ctx, diagnostic):
             return stop("missing_joint_or_axis")
         if not kind.get("core_group") or kind["core_group"] not in groups:
             return stop("missing_physical_core")
-    if operator == "H1":
+    if reason == WEAK_STORY:
+        pass                                          # its proposals are complete
+    elif operator == "H1":
         targets = joint.get("columns", [])
         if not targets or any(g not in groups or groups[g]["member_type"] != "column" for g in targets):
             return stop("invalid_connected_column_inventory")
@@ -848,9 +880,9 @@ def _routable(ctx, d):
         return False
     if d.get("status") != "fail" or d.get("applicable") is not True or d.get("evidence_valid") is not True:
         return False
-    if not d.get("id") or d.get("reason") not in RULES:
+    if not d.get("id") or rule_of(d.get("reason")) is None:
         return False
-    if any((d.get("dependencies") or {}).get(k) is not True for k in RULES[d["reason"]][1]):
+    if any((d.get("dependencies") or {}).get(k) is not True for k in rule_of(d["reason"])[1]):
         return False
     a, b, comparison = d.get("demand"), d.get("capacity"), d.get("comparison")
     if not finite(a) or not finite(b) or comparison not in ("<=", ">=", "==") or not d.get("units"):
@@ -1085,6 +1117,8 @@ def failure_key(ctx, d):
         bands = sorted({g.get("band") for g in (ctx.get("groups") or {}).values() if g.get("member_type") == "column"
                         and story in (g.get("stories_or_floors") or []) and g.get("band")})
         return f"{reason}|{bands[0] if len(bands) == 1 else f'story:{story}'}"
+    if reason == WEAK_STORY:
+        return f"{reason}|story:{d.get('story')}"
     return f"{reason}|{d.get('id')}"
 
 
@@ -1600,10 +1634,19 @@ def _direction_valid(lever, old, new):
         return new > old
     if lever in ("column_up", "column_lanes", "transition_lanes", COLUMN_TO_CORE):
         return new[0] == new[1] and new[0] > old[0] and new[1] > old[1]
+    if lever == COLUMN_DOWN:
+        return new[0] == new[1] and new[0] < old[0] and new[1] < old[1]
     if lever == "depth":
         return new[1] > old[1] and new[0] >= old[0]
     if lever == "width":
         return new[0] > old[0] and new[1] >= old[1]
+    # The steps of a design objective (Design.Genetic_Objective, 2026-12-21); no guided operator proposes them.
+    if lever == "grade_down":
+        return new < old
+    if lever == "section_down":
+        return new != old and new[0] <= old[0] and new[1] <= old[1]
+    if lever == "section_up":
+        return new != old and new[0] >= old[0] and new[1] >= old[1]
     return False
 
 

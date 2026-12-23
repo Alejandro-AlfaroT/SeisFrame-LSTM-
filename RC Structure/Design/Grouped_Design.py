@@ -58,6 +58,7 @@ import openseespy.opensees as ops
 
 import Structure_Parameters as sp
 from Design import Code_Check_Contract as contract
+from Design import ACI_Edition as aci
 from Design import Design_Driver as driver
 from Design import Group_Capacity as capacity_design
 from Design import Group_Checks as checks
@@ -125,8 +126,10 @@ def slab_completion_context(slab, cfg, state=None):
             "thickness_screen_passed": slab["thickness_screen_passed"] is True,
             "column_core_width_in": min(min(m.design.b_in, m.design.h_in) - 2.0 * mp.longitudinal_cover_in(m.design)
                                         for m in columns),
-            "two_way_shear_path_assessed": _two_way_shear_path_assessed(cfg),
-            "slab_column_local_steel_assessed": _slab_column_local_steel_assessed(cfg),
+            # Only legacy strip designs can use these applicability assertions.
+            # The 2025 floor rows require the actual transfers and support geometry.
+            "two_way_shear_path_assessed": not aci.is_2025() and _two_way_shear_path_assessed(cfg),
+            "slab_column_local_steel_assessed": not aci.is_2025() and _slab_column_local_steel_assessed(cfg),
             "columns_at_beam_intersections": True,
             "beam_clear_cover_in": sp.BEAM_CLEAR_COVER_IN,
             "beam_hoop_diameter_in": max(sp.rebar_diameter(m.design.stirrup_bar_size) for m in perimeter),
@@ -363,13 +366,22 @@ def slab_review_bundle(evidence):
             "computed": computed, "engineering_review": review, "blocking": blocking}
 
 
+def _placement_policy(cfg):
+    choice = getattr(cfg.floor_analysis, "slab_placement", None)
+    laps = getattr(getattr(cfg, "capacity", None), "beam_lap_method", None)          # the slab and the rows make room for them
+    return {"placement_policy": choice, **({aci.LAP_ROOM: laps} if laps else {})} if choice else {}
+
+
 def diaphragm_slab_policy(cfg, slab, inputs, elf, state):
     """The slab selector's diaphragm requirement (SMRF_Conventional_Floor.diaphragm_requirement) once the ELF forces
     exist on the frame-plus-transfer route; None elsewhere, which keeps the strip-only selection (2026-11-08)."""
-    if elf is None or not cfg.floor_analysis.transfer_to_frame or getattr(cfg.floor_analysis, "common_action_procedure", None):
+    if not cfg.floor_analysis.transfer_to_frame or getattr(cfg.floor_analysis, "common_action_procedure", None):
         return None
+    if elf is None:
+        return _placement_policy(cfg) or None
     from Design.SMRF_Conventional_Floor import diaphragm_requirement
-    return {"diaphragm": diaphragm_requirement(state, slab["slab"]["thickness_in"], inputs["fc_ksi"], elf, cfg)}
+    return {**_placement_policy(cfg),
+            "diaphragm": diaphragm_requirement(state, slab["slab"]["thickness_in"], inputs["fc_ksi"], elf, cfg)}
 
 
 def slab_stage(cfg, context):
@@ -416,7 +428,7 @@ def slab_stage(cfg, context):
         inputs = driver._slab_strength_inputs_from_state(slab, cfg)
         evidence = _slab_evidence(cfg, slab, description, inputs, context)
         sp.SLAB_ACTIONS = evidence
-        record = design_slab_reinforcement(inputs, evidence, None, slab_completion_context(slab, cfg))
+        record = design_slab_reinforcement(inputs, evidence, _placement_policy(cfg) or None, slab_completion_context(slab, cfg))
         sp.SLAB_REINFORCEMENT = record
         attempt["layout_selected"] = record["layout"] is not None
         scope = slab_assertion_scope(cfg, description)
@@ -731,7 +743,7 @@ def vertical_regularity(drift_screen, elf, strength, ledger):
                   "12_8_1_3_sds_cap_not_used_for_cs":bool(full_cs),
                   "12_8_1_3_sds_cap_not_used_for_ev":(strength or {}).get("unreduced_sds_for_vertical_ground_motion") is True,
                   "basis":"ASCE7-22 12.3.3.1 Type4a permitted in E/F at ratio>=.8; Table12.3-2 footnote and12.8.1.3 require no irregularity-based SDS reduction;12.6 permits ELF"}
-    return {"num_stories": nf, "structural_height_in": nf * sp.STORY_H, "stiffness": stiffness, "strength": strengths,
+    return {"num_stories": nf, "structural_height_in": sp.building_height_in(), "stiffness": stiffness, "strength": strengths,
             "story_weights": {"rows": weights,
                               "status": ("description only: ASCE 7-22 Table 12.3-2 has no weight (mass) irregularity; no threshold "
                                          "and no check is applied to these ratios")},
@@ -934,7 +946,8 @@ def quantities(state=None, slab=None, slab_reinforcement=None, capacity=None):
     Concrete: full story columns less only their actual slab overlap, beam drops between their own
     joint faces, actual outer-face floor slabs and the declared roof column extensions. Longitudinal
     steel and actual curved hoop cut lengths are counted once, with physical splice/hook/transition
-    adjustments. Slab mats use exact global-phase bars and full perimeter-hook cut lengths.
+    adjustments. Local continuous and physical mats use installed bar counts and full perimeter
+    hook cut lengths. Conventional uniform mats retain their historical area-based estimate.
     """
     state = state or mg.active()
     from Design import SMRF_Conventional_Detail as conventional
@@ -955,8 +968,8 @@ def quantities(state=None, slab=None, slab_reinforcement=None, capacity=None):
             if member.is_column:
                 overlap=column_overlap(physical_floor(member.story_or_floor,state),member.grid_i*sp.BAY_X,
                                        member.grid_j*sp.BAY_Y,design.h_in,design.b_in)
-                volume += design.b_in*design.h_in*sp.STORY_H-overlap["area_in2"]*slab_t
-                length = sp.STORY_H
+                length = sp.story_height_in(member.story_or_floor)
+                volume += design.b_in*design.h_in*length-overlap["area_in2"]*slab_t
             else:
                 volume += design.b_in * (design.h_in - slab_t) * mp.beam_clear_span_in(member)
                 length = mp.beam_span_in(member)
@@ -1020,7 +1033,8 @@ def quantities(state=None, slab=None, slab_reinforcement=None, capacity=None):
     slab_volume = slab_t * sum(mp.floor_area_in2(floor) for floor in range(1,sp.NUM_FLOOR+1))
     layout = (slab_reinforcement or {}).get("layout") if slab_reinforcement else None
     slab_steel = None;slab_physical_quantities=None
-    if layout is not None and conventional.active():
+    local_mats = (layout or {}).get("placement_policy") == aci.LOCAL_PLACEMENT
+    if layout is not None and conventional.active() and not local_mats:
         slab_steel=conventional.slab_steel_volume_in3(layout,[mp.floor_area_in2(floor) for floor in range(1,sp.NUM_FLOOR+1)])
         slab_physical_quantities={"method":"uniform_mats_area_per_foot_over_floor_area_v1","steel_volume_in3":slab_steel}
     elif layout is not None:
@@ -1028,7 +1042,9 @@ def quantities(state=None, slab=None, slab_reinforcement=None, capacity=None):
         installed=(sp.SLAB_REINFORCEMENT or {}).get("layout")
         if layout!=installed:
             raise ValueError("Slab quantities require the exact installed physical mat layout")
-        slab_physical_quantities=mat_quantities(global_mat_placement(state))
+        placement = global_mat_placement(state)
+        slab_physical_quantities = (conventional.local_slab_quantities(state, layout, placement)
+                                    if local_mats else mat_quantities(placement))
         slab_steel=slab_physical_quantities["steel_volume_in3"]
     frame_steel = longitudinal + transverse + transition_steel + transition_hoops+splice_devices+splice_hoops+beam_hooks+roof_heads+roof_extension_longitudinal+roof_extension_transverse
     concrete+=roof_extension_concrete
@@ -1491,7 +1507,13 @@ def evaluate_candidate(state, cfg, context=None, label="candidate", keep_actions
     and hoops selected for these sections) is under ``state``; it stays installed on return.
     """
     validate_beam_practical_ceiling(cfg)
+    aci.check_floor_path(cfg)
     context = {} if context is None else context
+    if aci.is_2025():
+        from Design.SMRF_Capacity_Design import GRAVITY_JOINT_CHAPTER_15_TABLE
+        if mg.is_system_policy(state.policy_id) and cfg.capacity.gravity_joint_strength_basis != GRAVITY_JOINT_CHAPTER_15_TABLE:
+            raise ValueError("318-25 grouped system design requires the Chapter 15 gravity joint basis")
+        context = context.setdefault(aci.REDESIGN_ID, {})
     started = time.perf_counter()
     record = {"version": EVALUATION_VERSION, "label": label, "sections": _section_table(state),
               "detail_basis": None, "seed_identity": state.identity(), "status": "evaluated", "feasible": False,
@@ -1690,7 +1712,7 @@ def evaluate_candidate(state, cfg, context=None, label="candidate", keep_actions
             capacity_current = not capacity_design.hoop_updates(capacity, state)
             record["stages"]["slab"]["capacity_rebuilt_on_final_slab_evidence"] = True
         slab_current = eligibility.get("context_current") is not False
-        strengths = checks.strength_checks(actions, cfg, state)
+        strengths = checks.strength_checks(actions, cfg, state, capacity=capacity)
         # Under the story-strength stability basis (2026-11-12) the story shear strengths of the final design are formed
         # before the drift screen, which needs them for beta of ASCE 7-22 12.8.7. They are the result the vertical
         # regularity reads below, calculated once.
@@ -1826,7 +1848,8 @@ def evaluate_candidate(state, cfg, context=None, label="candidate", keep_actions
         record.update({
             "feasible": feasible, "candidate_screen_passed": screen, "constraints": constraints, "quantities": amounts,
             "code_check": code_check,
-            "code_checks": {"contract_version": contract.CONTRACT_VERSION,
+            "code_checks": {"contract_version": contract.contract_version(),
+                            **({"design_basis": aci.basis()} if aci.is_2025() else {}),
                             "scope": contract.scope_for_common_actions(cfg.floor_analysis.transfer_to_frame)["id"],
                             "state_identity": state.identity(),
                             "realized_identity": contract.realized_identity(state.identity(), slab["slab"]["thickness_in"],

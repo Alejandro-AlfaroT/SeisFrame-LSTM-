@@ -97,6 +97,7 @@ def _feet(value):
 def geometry_name(case):
     """Folder-safe name of the building, in the form of the screening manifests (tools/build_lhs_pilot.py)."""
     name = (f"main_bx{case['num_bay_x']}_by{case['num_bay_y']}_s{case['num_floor']}_sh{_feet(case['story_height_ft'])}"
+            + (f"_gs{_feet(case['ground_story_height_ft'])}" if "ground_story_height_ft" in case else "") +
             f"_bwx{_feet(case['bay_x_width_ft'])}_bwy{_feet(case['bay_y_width_ft'])}_{case['seismic_site']}")
     return name.replace(".", "p")
 
@@ -106,31 +107,39 @@ def build_case(args):
     case = {"case_id": "main", "num_bay_x": args.bays_x, "num_bay_y": args.bays_y, "num_floor": args.floors,
             "story_height_ft": float(args.story_height_ft), "bay_x_width_ft": float(args.bay_x_ft),
             "bay_y_width_ft": float(args.bay_y_ft), "seismic_site": args.site}
+    if args.ground_story_height_ft is not None:
+        case["ground_story_height_ft"] = float(args.ground_story_height_ft)
     case["geometry_name"] = geometry_name(case)
     return case
 
 
-def population_notes(case):
+def population_notes(case, population_id=None):
     """Why the case lies outside the V2 population, or an empty list when it is a member
-    (Generate_Parameterized_Dataset: RANGES, SEISMIC_SITES and the height-to-width cap). A case outside it still runs."""
+    (Generate_Parameterized_Dataset: RANGES, SEISMIC_SITES and the height-to-width cap). A case outside it still runs.
+    ``population_id`` names another population (Geometry_Populations), with its own ranges and sites."""
     saved_path, saved_dir = list(sys.path), os.environ.pop("RC_STRUCTURE_DIR", None)
     try:
         # The module puts RC_STRUCTURE_DIR first on the import path; read this checkout's population, then restore both.
-        import Generate_Parameterized_Dataset as population
+        import Generate_Parameterized_Dataset as generation
+        from Geometry_Populations import DEFAULT_POPULATION, population_named
     finally:
         sys.path[:] = saved_path
         if saved_dir is not None:
             os.environ["RC_STRUCTURE_DIR"] = saved_dir
-    notes = []
-    for key, levels in population.RANGES.items():
+    population = population_named(population_id or DEFAULT_POPULATION)
+    typical = float(case["story_height_ft"])
+    ground = float(case.get("ground_story_height_ft", typical))                         # not given: the same as the others
+    notes = population.ground_story_problems(
+        {**case, "ground_story_height_ft": ground if population.has_ground_story or ground != typical else None})
+    for key, levels in population.ranges.items():
         if float(case[key]) not in [float(level) for level in levels]:
             notes.append(f"{key} = {case[key]:g} is not a population level ({levels[0]:g} to {levels[-1]:g}"
                          + (")" if key.startswith("num_") else " in 0.5 ft steps)"))
-    ratio = population.height_to_width_ratio(**{key: case[key] for key in population.RANGES})
-    if ratio > population.MAX_HEIGHT_TO_WIDTH_RATIO + 1e-12:
-        notes.append(f"height / least plan width = {ratio:.2f} exceeds {population.MAX_HEIGHT_TO_WIDTH_RATIO:g}")
-    if case["seismic_site"] not in population.SEISMIC_SITES:
-        notes.append(f"site {case['seismic_site']} is not one of {', '.join(population.SEISMIC_SITES)}")
+    ratio = population.height_to_width_ratio(case)
+    if ratio > population.max_height_to_width_ratio + 1e-12:
+        notes.append(f"height / least plan width = {ratio:.2f} exceeds {population.max_height_to_width_ratio:g}")
+    if case["seismic_site"] not in population.seismic_sites:
+        notes.append(f"site {case['seismic_site']} is not one of {', '.join(population.seismic_sites)}")
     return notes
 
 
@@ -267,13 +276,19 @@ def approximate_period(case):
     """
     import Structure_Parameters as sp
     sd1 = {label: value for label, _sds, value, _s1 in sp.SEISMIC_SITE_OPTIONS}[case["seismic_site"]]
-    hn = case["num_floor"] * case["story_height_ft"]
+    hn = building_height_ft(case)
     ta = sp.ASCE_PERIOD_CT * hn ** sp.ASCE_PERIOD_EXPONENT
     cu, cu_read = sp.asce_cu_table_12_8_1(sd1)
     alternative = case["num_floor"] <= 12 and case["story_height_ft"] >= 10.0
     return {"hn_ft": hn, "ct": sp.ASCE_PERIOD_CT, "x": sp.ASCE_PERIOD_EXPONENT, "ta_sec": ta, "sd1_g": sd1,
             "cu": cu, "cu_read": cu_read, "cu_ta_sec": cu * ta,
             "ta_0p1n_sec": 0.1 * case["num_floor"] if alternative else None}
+
+
+def building_height_ft(case):
+    """Roof above the base (ft): the typical stories, and the ground story's own height when the case names one."""
+    return case["num_floor"] * case["story_height_ft"] + (case.get("ground_story_height_ft", case["story_height_ft"])
+                                                          - case["story_height_ft"])
 
 
 def period_lines(period):
@@ -343,7 +358,7 @@ def period_report_lines(model_period, basis, modal_check):
 def print_banner(args, case, seed_column, seed_beam, out_dir, notes):
     import Structure_Parameters as sp
     site = {label: (sds, sd1, s1) for label, sds, sd1, s1 in sp.SEISMIC_SITE_OPTIONS}[case["seismic_site"]]
-    height = case["num_floor"] * case["story_height_ft"]
+    height = building_height_ft(case)
     plan_x, plan_y = case["num_bay_x"] * case["bay_x_width_ft"], case["num_bay_y"] * case["bay_y_width_ft"]
     slab = ("composite slab: T and L beams, slab reinforcement designed"
             if getattr(sp, "SLAB_STRUCTURAL_PARTICIPATION", True) else "no slab participation: rectangular beams")
@@ -351,6 +366,7 @@ def print_banner(args, case, seed_column, seed_beam, out_dir, notes):
     print(f"SeisFrame Main.py -- one building, current design methodology   {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     print("=" * 100)
     print(f"Building    {case['num_bay_x']} x {case['num_bay_y']} bays, {case['num_floor']} floors; story {_feet(case['story_height_ft'])} ft; "
+          + (f"ground story {_feet(case['ground_story_height_ft'])} ft; " if "ground_story_height_ft" in case else "") +
           f"bays {_feet(case['bay_x_width_ft'])} ft (X) x {_feet(case['bay_y_width_ft'])} ft (Y)")
     print(f"            height {height:g} ft; plan {plan_x:g} x {plan_y:g} ft; height / least plan width {height / min(plan_x, plan_y):.2f}")
     print(f"Hazard      {case['seismic_site']} (SDS {site[0]:g} g, SD1 {site[1]:g} g, S1 {site[2]:g} g); "
@@ -366,7 +382,8 @@ def print_banner(args, case, seed_column, seed_beam, out_dir, notes):
     print(f"Concrete    {grade_policy_text(args.grouping)}")
     print(f"Assertions  PROBE values dated {args.probe_date} (let the slab and joint design path run; verify nothing)")
     print(f"Stages      design{'' if args.design_only else ' -> gravity and modal analysis on the nonlinear model'}")
-    print(f"Population  " + ("member of the V2 population" if not notes else "outside the V2 population: " + "; ".join(notes)))
+    population = f"population {args.population}" if args.population else "V2 population"
+    print(f"Population  " + (f"member of the {population}" if not notes else f"outside the {population}: " + "; ".join(notes)))
     print(f"Output      {out_dir if out_dir else '(plan only: nothing is written)'}")
     if not args.plan_only and args.heartbeat_seconds > 0:
         print(f"Progress    one [grouped] line per decided candidate; a [main] heartbeat every {args.heartbeat_seconds:g} s")
@@ -474,6 +491,10 @@ def build_parser():
     building.add_argument("--bays-y", type=int, default=CASE["num_bay_y"], help="Bays in Y.")
     building.add_argument("--floors", type=int, default=CASE["num_floor"], help="Number of floors.")
     building.add_argument("--story-height-ft", type=float, default=CASE["story_height_ft"], help="Story height (ft).")
+    building.add_argument("--ground-story-height-ft", type=float, default=None,
+                          help="Ground story height (ft) when it is taller than the others (default: the same).")
+    building.add_argument("--population", default=None,
+                          help="Geometry population the building is compared with (Data_Generation/Geometry_Populations).")
     building.add_argument("--bay-x-ft", type=float, default=CASE["bay_x_width_ft"], help="Bay width in X (ft).")
     building.add_argument("--bay-y-ft", type=float, default=CASE["bay_y_width_ft"], help="Bay width in Y (ft).")
     building.add_argument("--site", default=CASE["seismic_site"], choices=[option[0] for option in sp.SEISMIC_SITE_OPTIONS],
@@ -518,6 +539,9 @@ def main(argv=None):
         raise SystemExit("--bays-x, --bays-y and --floors must each be at least 1.")
     if not all(math.isfinite(value) and value > 0 for value in (args.story_height_ft, args.bay_x_ft, args.bay_y_ft)):
         raise SystemExit("--story-height-ft, --bay-x-ft and --bay-y-ft must be positive numbers of feet.")
+    if args.ground_story_height_ft is not None and not (
+            math.isfinite(args.ground_story_height_ft) and args.ground_story_height_ft >= args.story_height_ft):
+        raise SystemExit("--ground-story-height-ft must be at least --story-height-ft.")
     if (args.seed_column is None) != (args.seed_beam is None):
         raise SystemExit("Give both --seed-column and --seed-beam, or neither (the batch seed rule).")
     if args.seed_column is not None:
@@ -528,7 +552,10 @@ def main(argv=None):
             raise SystemExit(f"Columns are square in the grouped search; --seed-column is "
                              f"{args.seed_column[0]:g} x {args.seed_column[1]:g}.")
     case = build_case(args)
-    notes = population_notes(case)
+    try:
+        notes = population_notes(case, args.population)
+    except ValueError as exc:                                                    # an unknown population name
+        raise SystemExit(str(exc))
     if args.seed_column is not None:
         seed_column, seed_beam = tuple(args.seed_column), tuple(args.seed_beam)
     else:

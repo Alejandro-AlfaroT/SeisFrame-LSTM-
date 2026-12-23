@@ -135,6 +135,19 @@ def _slab_geometry():
             "bay_y_in": sp.BAY_Y, "story_h_in": sp.STORY_H}
 
 
+def _frame_geometry():
+    """The geometry block of a design record: the plan and the typical story, and the ground story height when it differs.
+    The slab evidence keeps _slab_geometry(): no floor plate depends on the ground story height."""
+    return {**_slab_geometry(), **sp.ground_story_record()}
+
+
+def geometry_disagrees(recorded):
+    """Whether a saved geometry block is not the installed frame's, a ground story on one side only included."""
+    frame = _frame_geometry()
+    return (any(recorded.get(key) != value for key, value in frame.items())
+            or recorded.get("ground_story_h_in") != frame.get("ground_story_h_in"))
+
+
 class SlabDesignError(RuntimeError):
     """A slab design refusal that keeps its evidence (trials, failing checks, strip comparisons) for the run record."""
 
@@ -1750,7 +1763,7 @@ def _drift_screen(model_period_sec, torsion=None, cfg=None, stability=None, drif
             stories = []
             for k in range(1, sp.NUM_FLOOR + 1):
                 deltas = story_node_deltas(floor_xy_displacements(k), floor_xy_displacements(k - 1))
-                stories.append({"id": f"{k}/Q{axis}", "height_in": sp.STORY_H,
+                stories.append({"id": f"{k}/Q{axis}", "height_in": sp.story_height_in(k),
                                 "node_deltas_in": deltas, "expected_node_ids": [
                                     f"{i},{j}" for j in range(sp.NUM_BAY_Y + 1)
                                     for i in range(sp.NUM_BAY_X + 1)],
@@ -2457,6 +2470,10 @@ def design_structure(cfg=None, max_section_iter=10, max_steel_iter=6, verbose=Tr
     ``progress`` receives copied, compact events during the search; these are
     diagnostics, never restart checkpoints or evidence of design acceptance.
     """
+    from Design import ACI_Edition as aci
+    if aci.is_2025():
+        raise ValueError("The 318-25 pilot uses grouped design. Uniform design has no verified 2025 path.")
+    sp.require_one_story_height("The uniform-section search")
     _notify_progress(progress, "phase_started", "design.setup", max_section_iter=max_section_iter)
     cfg = cfg or DesignConfig.from_structure_parameters()
     validate_beam_practical_ceiling(cfg)
@@ -3172,7 +3189,7 @@ def apply_design(record):
         if (not isinstance(value, (float, int)) or isinstance(value, bool)
                 or not math.isfinite(value) or value <= 0):
             raise ValueError(f"Cached section {key} must be finite and positive.")
-    if any(record.get("geometry", {}).get(key) != value for key, value in _slab_geometry().items()):
+    if geometry_disagrees(record.get("geometry", {})):
         raise ValueError("Cached design geometry disagrees with the current model.")
     for prefix in ("beam", "col"):
         for suffix, lower in (("top_bars", 2), ("bot_bars", 2), ("side_bars", 0), ("stirrup_legs", 2)):
@@ -3348,11 +3365,24 @@ def design_request_identity(cfg=None):
     inputs = {key: getattr(sp, key) for key in keys}
     inputs["ASCE_CU"] = sp.asce_cu()                   # Table 12.8-1 at this site's SD1 (fixed 1.4 before 2026-10-24)
     inputs["PERIOD_MODEL"] = PERIOD_MODEL
+    if sp.has_ground_story():                          # a request with one story height reads as before 2026-12-21
+        inputs["GROUND_STORY_H"] = float(sp.GROUND_STORY_H)
     # The concrete grade policy of the run when it is not the default (2026-11-14): another policy is another request.
     from Design import Concrete_Grades as _grades
     if _grades.active_policy_id() != _grades.DEFAULT_POLICY_ID:
         inputs["CONCRETE_GRADE_POLICY"] = _grades.active_policy_id()
     policy = asdict(cfg)
+    if policy.get("floor_analysis", {}).get("slab_placement") is None:
+        policy.get("floor_analysis", {}).pop("slab_placement", None)
+    capacity_policy = policy.get("capacity", {})
+    if capacity_policy.get("beam_lap_method") is None and not capacity_policy.get("beam_lap_choices"):
+        for key in ("beam_lap_method", "beam_lap_choices"):          # a request without them reads as before 2026-12-21
+            capacity_policy.pop(key, None)
+    if policy.get("rebar", {}).get("top_column_bars") is None:
+        policy.get("rebar", {}).pop("top_column_bars", None)         # a request without it reads as before 2026-12-22
+    from Design import ACI_Edition as aci
+    if aci.is_2025():
+        policy["design_basis"] = aci.basis()
     # The nonlinear-model profile the design is made for (Model/Analysis_Profile): part of the
     # policy so the methodology hash and the cache check both refuse a design made under another
     # profile, even though the elastic design model itself does not read these settings.

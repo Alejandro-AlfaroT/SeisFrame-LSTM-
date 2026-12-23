@@ -45,6 +45,7 @@ import torch
 from torch.nn import functional as F
 
 from .hinge_data import SPRING_CLASSES, YIELD_THRESHOLD
+from .hinge_model import story_drift
 
 LOSS_WEIGHTS = {"plastic": 1.0, "peak": 0.5, "floor": 0.5, "yielded": 4.0}
 MOMENT_DELTA, PLASTIC_DELTA, FLOOR_DELTA, STORY_DELTA = 0.1, 0.05, 0.1, 0.1
@@ -66,17 +67,6 @@ def spring_weights(target_p, weights=None):
     yielded = (target_p.abs().amax(dim=0) > YIELD_THRESHOLD).to(target_p.dtype)
     spring_weight = 1.0 + weights["yielded"] * yielded
     return spring_weight / spring_weight.sum()
-
-
-def story_drift(floor_drift):
-    """Story drift in percent of the story height, (rows, floors, 2), from ``floor_drift`` (rows, floors, 2) in percent of
-    the floor's elevation, for equal story heights h: floor i is at elevation i h, so its displacement is i h f_i / 100
-    and story i drifts (u_i - u_(i-1)) / h = i f_i - (i - 1) f_(i-1), with the ground (floor 0) at zero. A story whose
-    floor, or whose floor below, is NaN is NaN."""
-    step = torch.arange(1, floor_drift.shape[1] + 1, device=floor_drift.device, dtype=floor_drift.dtype).view(1, -1, 1)
-    displacement = floor_drift * step
-    below = torch.cat([torch.zeros_like(displacement[:, :1]), displacement[:, :-1]], dim=1)
-    return displacement - below
 
 
 def falling(ratio):

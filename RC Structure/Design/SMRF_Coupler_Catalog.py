@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import math
 
+from Design import ACI_Edition as aci
+
 CATALOG_ID = "nvent_lenton_A2_ER0129_20250221"
 SOURCE_URL = "https://www.nvent.com/sites/default/files/dam/iapmo-ues-er-0129-en.pdf"
 SOURCE_SHA256 = "4d817003d1d08f2282d8187c45c427350a68ab7e707efe8343a247e36e29f4fe"
@@ -39,6 +41,21 @@ _TRANSITION = {
 }
 
 
+def qualification_evidence(product):
+    """Check the evidence basis even for a previously saved Type 2 product.
+
+    This catalog supplies dimensional data and the older Type 2 designation.
+    No entry includes 25.5.7.6 prequalification for a 318-25 class.
+    """
+    if not aci.is_2025() or product.get("status") != "pass":
+        return product
+    return {**product, "status": "not_evaluated", "aci_318_25_class": None,
+            "reason": "No ACI 318-25 Table 25.5.7.2 class or 25.5.7.6 prequalification evidence. "
+                      "Type 2 alone does not establish Class G or S for special moment frames.",
+            "smrf_placement": "18.2.7.2 restricts Class G within joints and within two member depths "
+                              "of a joint face or likely yielding section. Class S requires separate evidence."}
+
+
 def lookup_coupler(lower_size, upper_size, fy_ksi, specification, protected_region=False):
     """Return explicit qualification/envelope evidence for a Type 2 splice."""
     a, b = sorted((int(lower_size), int(upper_size)))
@@ -58,10 +75,11 @@ def lookup_coupler(lower_size, upper_size, fy_ksi, specification, protected_regi
         table = 4
     else:
         return {**out, "reason": f"No published A2 product for No. {a} to No. {b} in pinned Tables 2/4."}
-    return {**out, "status": "pass", "reason": "Type 2 under ER-0129 Table 1; dimensional envelope from the stated table.",
+    return qualification_evidence({
+            **out, "status": "pass", "reason": "Type 2 under ER-0129 Table 1; dimensional envelope from the stated table.",
             "part_number": part, "dimension_table": table, "stock_dimension_in": diameter,
             "stock_shape": "hexagonal_across_flats" if hexagonal else "round",
             "envelope_diameter_in": diameter / math.cos(math.pi/6) if hexagonal else diameter,
             "length_in": length, "large_bar_engagement_in": large, "small_bar_engagement_in": small,
             "installation": "At least one bar free to rotate; approved LENTON thread fabrication and manufacturer installation per ER-0129 sections 3.3--3.5.",
-            "cover_basis": "Concrete cover measured from outside splice device (ER-0129 3.2)."}
+            "cover_basis": "Concrete cover measured from outside splice device (ER-0129 3.2)."})

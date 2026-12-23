@@ -13,20 +13,15 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
 
 from rc_hybrid_surrogate.data import (
-    HybridDataset,
     NormalizationStats,
-    collate_hybrid,
     discover_samples,
+    make_loader,
     move_batch,
 )
-from rc_hybrid_surrogate.features import (
-    EngineeredFeatureCache,
-    load_group_intensity_scores,
-)
-from rc_hybrid_surrogate.model import HybridGNNLSTM
+from rc_hybrid_surrogate.features import load_configured_features, load_group_intensity_scores
+from rc_hybrid_surrogate.model import make_model
 
 
 MODEL_ROOT = Path(__file__).resolve().parent
@@ -68,18 +63,6 @@ def parse_args():
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--batch-size", type=int, default=None)
     return parser.parse_args()
-
-
-def make_model(config: dict) -> HybridGNNLSTM:
-    return HybridGNNLSTM(
-        graph_hidden_dim=int(config["graph_hidden_dim"]),
-        graph_layers=int(config["graph_layers"]),
-        condition_dim=int(config["condition_dim"]),
-        lstm_hidden_dim=int(config["lstm_hidden_dim"]),
-        lstm_layers=int(config["lstm_layers"]),
-        dropout=float(config["dropout"]),
-        engineered_dim=int(config.get("engineered_feature_dim", 0)),
-    )
 
 
 def load_frozen_test_records(split_path: Path, dataset_roots) -> tuple[list, dict]:
@@ -412,34 +395,15 @@ def main():
     test_records, manifest = load_frozen_test_records(run_dir / "splits.json", roots)
     print(f"Resolved frozen test split: {len(test_records)} cases.")
 
-    engineered_features = None
-    engineered_dimension = int(config.get("engineered_feature_dim", 0))
-    if engineered_dimension:
-        engineered_features = EngineeredFeatureCache.load(args.engineered_feature_cache)
-        groups = config.get("engineered_feature_groups")
-        if groups:
-            engineered_features = engineered_features.select_groups(groups)
-        if engineered_features.dimension != engineered_dimension:
-            raise ValueError(
-                "Checkpoint engineered-feature dimension does not match the cache: "
-                f"{engineered_dimension} != {engineered_features.dimension}."
-            )
-
+    engineered_features = load_configured_features(args.engineered_feature_cache, config)
     stats = NormalizationStats.load(run_dir / "normalization.json")
-    dataset = HybridDataset(
+    loader = make_loader(
         test_records,
-        normalization=stats,
-        engineered_features=engineered_features,
-        sequence_stride=int(config["sequence_stride"]),
-        maximum_steps=config.get("maximum_steps"),
-    )
-    loader = DataLoader(
-        dataset,
-        batch_size=args.batch_size or int(config["batch_size"]),
+        stats,
+        config,
         shuffle=False,
-        num_workers=int(config.get("data_loader_workers", 0)),
-        collate_fn=collate_hybrid,
-        pin_memory=torch.cuda.is_available(),
+        engineered_features=engineered_features,
+        batch_size=args.batch_size,
     )
     device = torch.device(args.device)
     model = make_model(config).to(device)

@@ -52,7 +52,7 @@ def seismic_weight_per_floor():
 
 def floor_heights_ft():
     """Height of each elevated floor above the base, feet."""
-    return [(k * sp.STORY_H) / 12.0 for k in range(1, sp.NUM_FLOOR + 1)]
+    return [sp.floor_elevation_in(k) / 12.0 for k in range(1, sp.NUM_FLOOR + 1)]
 
 
 def design_period_sec(model_period_sec=None):

@@ -110,6 +110,7 @@ def installed_definition(state=None):
     state=state or mg.active()
     if state is None or not mg.is_grouped() or state.identity()!=mg.active().identity():
         raise ValueError('The exact grouped design must be installed before freezing floor geometry')
+    sp.require_one_story_height('The frozen floor definition of the common-action procedure')
     h=float(sp.SLAB_THICKNESS_IN or 0.)
     if h<=0:raise ValueError('An actual selected slab thickness is required')
     nx,ny,nf=sp.NUM_BAY_X,sp.NUM_BAY_Y,sp.NUM_FLOOR

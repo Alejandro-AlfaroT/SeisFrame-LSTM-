@@ -20,10 +20,8 @@ from __future__ import annotations
 
 import argparse
 import ast
-import html
 import json
-import re
-import sys
+import os
 from collections import defaultdict
 from pathlib import Path
 
@@ -48,13 +46,15 @@ def repo_root(start):
 
 
 def python_files(root, include=INCLUDE_DIRS):
-    for p in sorted(root.rglob("*.py")):
-        rel = p.relative_to(root).parts
-        if any(part in EXCLUDE_DIRS for part in rel):
-            continue
-        if include and rel[0] not in include:
-            continue
-        yield p
+    """Prune data and snapshot directories before walking their contents."""
+    files = []
+    for folder, dirs, names in os.walk(root):
+        path = Path(folder)
+        dirs[:] = [d for d in dirs if d not in EXCLUDE_DIRS
+                   and (path != root or not include or d in include)]
+        files.extend(path / name for name in names if name.endswith(".py")
+                     and (path != root or not include or name in include))
+    yield from sorted(files)
 
 
 def first_paragraph(text):
@@ -165,8 +165,13 @@ class Analyzer(ast.NodeVisitor):
 
 def build(root, include=INCLUDE_DIRS):
     root = Path(root).resolve()
-    files = list(python_files(root, include))
-    by_rel = {p.relative_to(root).as_posix(): p for p in files}
+    # Both indexes are built once. Resolving every file again at each import
+    # is especially costly for a large Windows checkout.
+    file_set = {p: p.relative_to(root).as_posix() for p in python_files(root, include)}
+    by_rel = {rel: p for p, rel in file_set.items()}
+    by_name = defaultdict(list)
+    for p, rel in file_set.items():
+        by_name[p.name].append(rel)
     roots = [root] + [root / r for r in PACKAGE_ROOTS if (root / r).exists()]
 
     def module_of(path):
@@ -178,38 +183,34 @@ def build(root, include=INCLUDE_DIRS):
                 continue
         return path.stem, "."
 
-    def resolve(module, level, importer):
-        """Repository file for a dotted module, trying the importer's directory, its package root, then every root."""
+    def search_dirs(importer, level):
+        """Resolve relative imports locally and prefer the importer's own package for absolute ones."""
         if level:
             base = importer.parent
             for _ in range(level - 1):
                 base = base.parent
-            cands = [base]
-        else:
-            cands = [importer.parent]
-            for r in roots[1:]:
-                if str(importer).startswith(str(r)):
-                    cands.append(r)
-            cands += roots
+            return (base,)
+        local = [r for r in roots[1:] if importer.is_relative_to(r)]
+        return tuple(dict.fromkeys([importer.parent, *local, *roots]))
+
+    def resolve(module, level, importer):
         parts = module.split(".") if module else []
-        for base in cands:
-            for k in range(len(parts), 0 if level else 0, -1):
-                sub = base.joinpath(*parts[:k]) if k else base
+        for base in search_dirs(importer, level):
+            for k in range(len(parts), 0, -1):
+                sub = base.joinpath(*parts[:k])
                 for cand in (sub.with_suffix(".py"), sub / "__init__.py"):
-                    if cand.exists() and cand.resolve() in {p.resolve() for p in files}:
-                        return cand.resolve()
-            if level and parts == []:
+                    if cand in file_set:
+                        return cand
+            if level and not parts:
                 cand = base / "__init__.py"
-                if cand.exists():
-                    return cand.resolve()
+                if cand in file_set:
+                    return cand
         return None
 
     nodes, edges, unresolved = {}, [], defaultdict(list)
     analyses = {}
-    file_set = {p.resolve(): p.relative_to(root).as_posix() for p in files}
-    for p in files:
-        rel = p.relative_to(root).as_posix()
-        source = p.read_text(encoding="utf-8", errors="replace")
+    for p, rel in file_set.items():
+        source = p.read_text(encoding="utf-8-sig", errors="replace")
         node = {"id": rel, "name": p.name, "package": rel.split("/")[0] if "/" in rel else ".",
                 "folder": p.parent.relative_to(root).as_posix() or ".", "lines": source.count("\n") + 1}
         node["module"], node["root"] = module_of(p)
@@ -262,22 +263,14 @@ def build(root, include=INCLUDE_DIRS):
             target = resolve(imp["module"], imp["level"], p)
             # `from PKG import mod`: names that are submodule files get their own edge, whether or not PKG has an __init__
             if imp["names"]:
-                pkg_dirs = []
-                for base in ([p.parent] + [r for r in roots[1:] if str(p).startswith(str(r))] + roots):
-                    d = base.joinpath(*imp["module"].split(".")) if imp["module"] else base
-                    if imp["level"]:
-                        d = p.parent
-                        for _ in range(imp["level"] - 1):
-                            d = d.parent
-                        d = d.joinpath(*imp["module"].split(".")) if imp["module"] else d
-                    if d.is_dir():
-                        pkg_dirs.append(d)
-                        break
+                parts = imp["module"].split(".") if imp["module"] else []
+                candidates = (base.joinpath(*parts) for base in search_dirs(p, imp["level"]))
+                package = next((d for d in candidates if d.is_dir()), None)
                 remaining = []
                 for name, local in imp["names"]:
-                    sub = next((d / f"{name}.py" for d in pkg_dirs if (d / f"{name}.py").exists()), None)
-                    if sub is not None and sub.resolve() in file_set and file_set[sub.resolve()] != rel:
-                        trel = file_set[sub.resolve()]
+                    sub = package / f"{name}.py" if package is not None else None
+                    if sub in file_set and sub != p:
+                        trel = file_set[sub]
                         key = (trel, "lazy_import" if imp["lazy"] else "import")
                         g = grouped.setdefault(key, {"source": rel, "target": trel, "kind": key[1], "lines": [], "module_as_written": f"{imp['module']}.{name}",
                                                       "names": {}, "attributes_used": {}, "calls": {}})
@@ -335,7 +328,7 @@ def build(root, include=INCLUDE_DIRS):
         # subprocess / path references to other scripts
         for s in an.strings:
             name = Path(s.replace("\\", "/")).name
-            matches = [t for t in nodes if t.endswith("/" + name) or t == name]
+            matches = by_name.get(name, [])
             if len(matches) == 1 and matches[0] != rel:
                 edges.append({"source": rel, "target": matches[0], "kind": "script_reference", "lines": [], "names": {}, "attributes_used": {},
                               "calls": {}, "module_as_written": s, "how": f"refers to the script file {s!r} (subprocess, path or documentation)",

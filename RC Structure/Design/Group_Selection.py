@@ -26,6 +26,10 @@ column is never refused for being below it. The strong-column estimate used duri
 nominal P-M sweep at the ends of each column's axial range; the exact joint evaluation of the capacity
 design is the authority, and ``scwb_margin`` lets the caller ask for more when that evaluation fails.
 
+Top column bars (2026-12-22, opt-in by RebarConfig.top_column_bars): the chain search tries first the column lines that keep the story
+below the top at the strength ASCE 7-22 12.3.3 asks of it relative to the top story (Design.Story_Strength_Choice). A preference among
+admissible lines; the report of the line carries it as ``story_strength``.
+
 Beam cage evidence and joint-aware coordination (2026-10-31, the lower-perimeter cage audit):
 
   pricing   a tied cage is priced in each group's place on that group's own members: each member context's own
@@ -104,20 +108,30 @@ unit's installed cage is admissible in every group's place, threads and is withi
 (select_column_chain with ``installed_only``). The reinforcement passes use it on the states a proven cycle alternates
 between (Design.Grouped_Design.resolve_cycle); verified says the rules admit the state, never that the selection
 converged to it.
+
+Cage options (2026-12-21, CAGE_OPTIONS_ID): under ``cage_options`` the named groups choose only among the longitudinal
+cages given for them; every rule still applies to those cages. A design search uses it to ask for one exact cage. When no
+offered cage meets the rules the offered cage is installed as any exhausted choice is, so the checks measure that cage's
+shortfall and the exhausted group is reported; nothing is passed or replaced by a heavier cage. Without it nothing changes.
 """
 from __future__ import annotations
 
 from Design.Config import validate_beam_practical_ceiling
 
+import contextlib
 import copy
 import hashlib
 import json
 import math
 import types
+from contextvars import ContextVar
 from dataclasses import asdict, is_dataclass, replace
 
 import Structure_Parameters as sp
+from Design import ACI_Edition as aci
+from Design.Gravity_Frame_Members import gravity_bond_exempt
 from Design import Group_Checks as checks
+from Design import Story_Strength_Choice as story_choice
 from Design.SMRF_Beam_Slab_Strength import BeamBarRowsError, CageArrangementError
 from Design.SMRF_Cage_Geometry import passage_policy
 from Design.SMRF_Joints import discontinuous_column_exempt
@@ -171,6 +185,28 @@ COORDINATION_MAX_PROSPECTS = 3            # prospective stronger beam cages trie
 COORDINATION_MAX_TRIALS = 4               # trial selections per call (each a full set of selection passes)
 COORDINATION_MEMO_MAX = 16                # remembered failed coordinations (the same inputs, by content, are not retried)
 _COORDINATION_MEMO = {}
+CAGE_OPTIONS_ID = "declared_cage_options_v1"
+_CAGE_OPTIONS = ContextVar("cage_options", default=None)
+
+
+@contextlib.contextmanager
+def cage_options(options):
+    """Restrict the cages offered to some groups for a block: {group id: ((bar size, top, bottom, side bars), ...)}, or
+    None for no restriction."""
+    value = None if not options else {gid: tuple(sorted({tuple(c) for c in cages})) for gid, cages in options.items()}
+    token = _CAGE_OPTIONS.set(value)
+    try:
+        yield
+    finally:
+        _CAGE_OPTIONS.reset(token)
+
+
+def _offered(cages, gids):
+    """The cages of a domain that every named group of ``gids`` is offered; the domain itself without options."""
+    options = _CAGE_OPTIONS.get()
+    named = [set(options[gid]) for gid in gids if gid in options] if options else []
+    return cages if not named else [c for c in cages if all((c.bar_size, c.top_bars, c.bot_bars, c.side_bars) in allowed
+                                                            for allowed in named)]
 
 
 def _trial_state(state, gid, design):
@@ -203,7 +239,7 @@ def _column_units(state):
     """[(label, plan locations)] whose column groups form one chain: each location under the band policy, the
     locations of each column tie under the system policy."""
     if state.ties():
-        return [(tie, tuple(spec["locations"])) for tie, spec in mg.SYSTEM_DESIGN_TIES.items()
+        return [(tie, tuple(spec["locations"])) for tie, spec in mg.design_ties(state.policy_id).items()
                 if spec["member_type"] == "column" and any(mg.tie_kind(t) == tie for t in state.ties())]
     return [(location, (location,)) for location in mg.COLUMN_LOCATIONS]
 
@@ -828,6 +864,7 @@ def select_beam_groups(state, gids, actions, cfg, installed_only=False):
             return (candidate.bar_size, candidate.top_bars, candidate.bot_bars) == (current.bar_size, current.top_bars,
                                                                                      current.bot_bars)
         domain, candidates = [c for c in domain if installed(c)], [c for c in candidates if installed(c)]
+    domain, candidates = _offered(domain, gids), _offered(candidates, gids)
     for gid in gids:
         if len(domain) > len(candidates):
             refusals[gid]["through_joint_depth"] = len(domain) - len(candidates)
@@ -907,18 +944,27 @@ def _column_mn_estimate(design, axis, axial_range):
     return min(column_moment_at_axial(p, diagram) for p in axial_range)
 
 
+class JointRequirements(dict):
+    """The strong-column sums of _joint_requirements with the beam sums they come from, sway by sway:
+    ``beam_sums`` {(level, i, j): {axis: {sign: kip-in}}}."""
+
+    def __init__(self):
+        super().__init__()
+        self.beam_sums = {}
+
+
 def _joint_requirements(state, established):
     """{(level, i, j): {axis: required sum of column Mn}}: 1.2 times the larger beam sum of the two sways."""
     if not established:
         return {}
-    requirements = {}
+    requirements = JointRequirements()
     for level in range(1, sp.NUM_FLOOR + 1):
         for j in range(sp.NUM_BAY_Y + 1):
             for i in range(sp.NUM_BAY_X + 1):
                 joint = mg.joint_members(level, i, j)
-                entry = {}
+                entry, both = {}, {}
                 for axis in ("x", "y"):
-                    sums = {"positive": 0.0, "negative": 0.0}
+                    sums = both[axis] = {"positive": 0.0, "negative": 0.0}
                     for side, end in (("minus", "j"), ("plus", "i")):
                         beam = joint[f"beam_{axis}_{side}"]
                         if beam is None:
@@ -937,6 +983,7 @@ def _joint_requirements(state, established):
                             sums[sign] += basis[f"scwb_{'sagging' if flexure == 'positive' else 'hogging'}_{end}_kip_in"] + side
                     entry[axis] = sp.SCWB_RATIO_MIN * max(sums.values())
                 requirements[(level, i, j)] = entry
+                requirements.beam_sums[(level, i, j)] = both
     return requirements
 
 
@@ -968,7 +1015,7 @@ def _cage_develops_its_bars(candidate, clear_height_in):
 
 
 def select_column_chain(state, location, actions, cfg, scwb_margin=1.0, requirements=None, threading_required=False,
-                        installed_only=False):
+                        installed_only=False, screens=None):
     """Cages of the column groups of one plan location, chosen together. Returns ({gid: design}, report).
 
     ``requirements`` are the strong-column sums of _joint_requirements built once per selection pass on the
@@ -978,6 +1025,8 @@ def select_column_chain(state, location, actions, cfg, scwb_margin=1.0, requirem
     layer cap; its nonthreading pools are not used. The other bands keep their pools. ``installed_only``: each band's
     installed cage is its only candidate, under every rule below (a verification of the installed chain on the beams
     installed now, close_terminal_arrangement); status "selected" then says the installed chain meets them.
+    ``screens``: a dictionary that keeps each cage's axial-flexural screen between calls on the same actions and
+    configuration (Genetic_Objective.cage_alternatives); the screen itself is the same.
 
     A pass over the bands from the base: each band's candidates carry the least total cost of a feasible
     chain below them. Node feasibility: strength on the band's own concurrent demands, and 18.7.3.2 at
@@ -986,7 +1035,8 @@ def select_column_chain(state, location, actions, cfg, scwb_margin=1.0, requirem
     18.7.3.1, SMRF_Joints.discontinuous_column_exempt, as the evaluator decides it; the cages share the
     section and grade, so the exemption is the band's, independent of the cage and the margin). Link
     feasibility: a supported transition, and 18.7.3.2 at the band-boundary joints with the lower band's
-    cage below and the upper band's above.
+    cage below and the upper band's above. With RebarConfig.top_column_bars the lines that keep the strength of the
+    story below the top come first (Design.Story_Strength_Choice; not with ``installed_only``, which chooses nothing).
     """
     validate_beam_practical_ceiling(cfg)
     chain = _column_chain(state, location)
@@ -1036,21 +1086,37 @@ def select_column_chain(state, location, actions, cfg, scwb_margin=1.0, requirem
                       == (current.bar_size, current.top_bars, current.bot_bars, current.side_bars)]
             if not domain:
                 rejected["not_in_domain"] = 1
+        declared = len(domain)
+        domain = _offered(domain, gids)
+        if declared and not domain:
+            rejected["not_offered"] = declared
         from Design import SMRF_Capacity_Design as capacity_design
         band_pu = capacity_design.seismic_column_compression_kip(actions, tags)
         if band_pu is None:
             band_pu = max(value for tag in tags for end in ("i", "j") for value in ranges[tag][end])
+        exempt = aci.is_2025() and all(gravity_bond_exempt(state, gid) for gid in gids)
         for candidate in domain:
-            if not _cage_develops_its_bars(candidate, clear_height):
+            need_ktr = not exempt and not _cage_develops_its_bars(candidate, clear_height)
+            if need_ktr and not aci.is_2025():
                 # ACI 318-19 18.7.4.3 (2026-10-02): 1.25 ld at Ktr = 0 must fit in half the clear height.
                 rejected["bar_bond"] += 1
                 continue
-            if not capacity_design.column_hoop_feasibility(candidate, band_pu)[0]:
+            if need_ktr:
+                # The catalog can screen (b) but only the installed hoop can earn credit.
+                if not capacity_design.column_hoop_feasibility(candidate, band_pu, require_ktr=True)[0]:
+                    rejected["bar_bond"] += 1
+                    continue
+            elif not capacity_design.column_hoop_feasibility(candidate, band_pu)[0]:
                 # 18.7.5.2-18.7.5.4 (2026-11-07): no catalog hoop confines this cage under the band's Pu; the hoops are
                 # designed after the selection (Group_Capacity.column_group_capacity) and would not exist.
                 rejected["hoops"] = rejected.get("hoops", 0) + 1
                 continue
-            envelope = checks.column_pm_selection_screen(checks.column_pm_diagrams(candidate), rows, cfg.dcr.dcr_hard_max, alpha)
+            envelope = None if screens is None else screens.get((candidate, tuple(tags)))
+            if envelope is None:
+                envelope = checks.column_pm_selection_screen(checks.column_pm_diagrams(candidate), rows, cfg.dcr.dcr_hard_max,
+                                                             alpha)
+                if screens is not None:
+                    screens[(candidate, tuple(tags))] = envelope
             dcr = envelope["dcr"]
             if envelope["outside_domain"]:
                 # A demand outside the cage's axial domain, in compression or in tension, rejects the cage by name.
@@ -1094,6 +1160,9 @@ def select_column_chain(state, location, actions, cfg, scwb_margin=1.0, requirem
                 rejected["scwb"] += 1
                 continue
             steel = candidate.longitudinal_area_in2 * len(tags) * sp.STORY_H
+            if sp.has_ground_story():
+                steel += candidate.longitudinal_area_in2 * sp.ground_story_extra_in() * sum(
+                    member.story_or_floor == 1 for member in members.values())
             priced.append({"design": candidate, "dcr": dcr, "layers": layers, "mn": mn, "steel": steel,
                            "threads": layers <= sp.BEAM_BAR_MAX_LAYERS})
         threading = [item for item in priced if item["threads"]]
@@ -1176,6 +1245,16 @@ def select_column_chain(state, location, actions, cfg, scwb_margin=1.0, requirem
         return bars is None or all(_lanes_admit(beam, bar_layers.inventory_lanes(bars, lower["design"], beam, axis))
                                    for beam, axis in boundary_beams[k])
 
+    def beam_sums():
+        sums = getattr(requirements, "beam_sums", None)
+        if sums is None:                                            # requirements given as a plain dictionary
+            with mg.installed(state):
+                sums = _joint_requirements(state, established).beam_sums
+        return sums
+
+    story_rule, story_note = (None, None) if installed_only else story_choice.rule_for(state, chain, actions, cfg, beam_sums)
+    top_band = len(nodes) - 1
+
     def cut(counts, rule, k, lower, upper):
         """Count a cage pair a boundary rule cut, keeping the first few as named examples."""
         counts[rule] += 1
@@ -1185,11 +1264,13 @@ def select_column_chain(state, location, actions, cfg, scwb_margin=1.0, requirem
                 "upper": [upper["design"].bar_size, upper["design"].top_bars, upper["design"].side_bars],
                 "detail": ((transition_details.get((k, lower["design"], upper["design"])) or "")[:240] if rule == "transition"
                            else "18.7.3.2 estimate at the band-boundary joints" if rule == "strong_column"
+                           else "the estimated strength of the story below the top" if rule == "story_strength"
                            else "the beam bars at the band-boundary joints do not pass the joint's bar inventory (the "
                                 "transition moves column bars inside the joint) in the layer cap")})
 
-    def forward():
-        """best[k][n] = (cost of the cheapest feasible chain ending in candidate n of band k, predecessor). Records in
+    def forward(keep_story):
+        """best[k][n] = (cost of the cheapest feasible chain ending in candidate n of band k, predecessor), with
+        ``keep_story`` among the lines that keep the strength of the story below the top. Records in
         report["links"], per band boundary, the cage pairs tried and those an unsupported transition, the strong-column
         rule at the boundary joints, or (where the lower band's pool is of cages its beam bars thread) the beam lanes
         through the joint's bar inventory cut."""
@@ -1200,7 +1281,8 @@ def select_column_chain(state, location, actions, cfg, scwb_margin=1.0, requirem
             for item in node["pool"]:
                 own = _objective(item["dcr"], item["steel"], cfg)
                 if k == 0:
-                    column.append((own, None))
+                    kept = not keep_story or top_band > 0 or story_rule.holds(None, item["design"])
+                    column.append((own, None) if kept else None)
                     continue
                 options = []
                 for index, previous in enumerate(nodes[k - 1]["pool"]):
@@ -1209,7 +1291,7 @@ def select_column_chain(state, location, actions, cfg, scwb_margin=1.0, requirem
                     supported, extra = transition_ok(k, previous, item)
                     counts = links.setdefault(f"{nodes[k - 1]['key']}>{node['key']}",
                                               {"pairs": 0, "transition": 0, "strong_column": 0, "beam_lanes": 0,
-                                               "examples": []})
+                                               **({"story_strength": 0} if keep_story else {}), "examples": []})
                     counts["pairs"] += 1
                     if not supported:
                         cut(counts, "transition", k, previous, item)
@@ -1220,6 +1302,9 @@ def select_column_chain(state, location, actions, cfg, scwb_margin=1.0, requirem
                     if nodes[k - 1]["lanes_required"] and not lanes_ok(k, previous, item):
                         cut(counts, "beam_lanes", k, previous, item)
                         continue
+                    if keep_story and k == top_band and not story_rule.holds(previous["design"], item["design"]):
+                        cut(counts, "story_strength", k, previous, item)
+                        continue
                     total = tuple(a + b for a, b in zip(best[k - 1][index][0], own))
                     lines = len(node["members"]) // max(1, len(node["stories"]))        # column lines of this location
                     options.append(((total[0], total[1] + extra * lines), index))
@@ -1228,17 +1313,24 @@ def select_column_chain(state, location, actions, cfg, scwb_margin=1.0, requirem
         return best, ([(entry[0], index) for index, entry in enumerate(best[-1]) if entry is not None] if best and best[-1] else [])
 
     tiers = ("preferred_beam_layers", "cages_the_beam_bars_thread", "all_admissible_cages")
-    for tier, name in enumerate(tiers):
+    # The story strength is preferred to the fewest beam layers, never to the passage of the beam bars: the pool that lets it
+    # go comes last with and without it.
+    attempts = ([(0, False), (1, False), (2, False)] if story_rule is None else
+                [(0, True), (1, True), (0, False), (1, False), (2, True), (2, False)])
+    for tier, keep_story in attempts:
+        name = tiers[tier]
         if tier and all(len(node["pools"][tier]) == len(node["pools"][tier - 1]) for node in nodes):
             continue                                                    # the wider pools add nothing here
         for node in nodes:
             node["pool"] = node["pools"][tier]
             # A pool of cages the beam bars thread is a preference the band-boundary lanes must keep too.
             node["lanes_required"] = bool(node["pool"]) and all(item["threads"] for item in node["pool"])
-        best, last = forward()
+        best, last = forward(keep_story)
         report["cage_pool"] = name
         if last:
             break
+    if story_note is not None:
+        report["story_strength"] = story_note
     if not last:
         # No feasible chain: say where it breaks and install, per band, the cage that band would select on its own
         # demands (its own objective, the chain rules set aside), so the checks measure the shortfall on a cage of
@@ -1252,7 +1344,7 @@ def select_column_chain(state, location, actions, cfg, scwb_margin=1.0, requirem
             if node["pool"]:
                 design = min(node["pool"], key=lambda item: _objective(item["dcr"], item["steel"], cfg))["design"]
             else:
-                everything = column_cage_candidates(current, cfg, layout=mg.layout_of(state.policy_id))
+                everything = _offered(column_cage_candidates(current, cfg, layout=mg.layout_of(state.policy_id)), node["gids"])
                 design = max(everything, key=lambda c: c.longitudinal_area_in2) if everything else current
             selected.update({gid: design for gid in node["gids"]})
         report.update(status="no_feasible_chain", exhausted=True, blocked_at=blocked,
@@ -1273,6 +1365,8 @@ def select_column_chain(state, location, actions, cfg, scwb_margin=1.0, requirem
                                                 rho=item["design"].longitudinal_area_in2 / item["design"].gross_area_in2)
         index = best[k][index][1]
     report.update(status="selected", exhausted=False)
+    if story_rule is not None:
+        report["story_strength"] = story_rule.report(selected[chain[-2][0]] if top_band else None, selected[chain[-1][0]])
     return selected, report
 
 
@@ -1472,8 +1566,9 @@ def _coordination_key(state, report, actions, cfg, scwb_margin, max_passes, rese
     fingerprints = (_content_fingerprint(actions), _content_fingerprint(cfg), _policy_fingerprint())
     if None in fingerprints:
         return None
+    options = _CAGE_OPTIONS.get()
     return (state.identity(), bool(report["settled"]), tuple(_exhausted_groups(report)), scwb_margin, max_passes,
-            tuple(sorted(reserve or ())), *fingerprints,
+            tuple(sorted(reserve or ())), *fingerprints, *((tuple(sorted(options.items())),) if options else ()),
             (COORDINATION_MAX_UNITS, COORDINATION_MAX_PROSPECTS, COORDINATION_MAX_TRIALS, THREADING_PROSPECTS_MAX,
              BEAM_UNIT_SWEEPS))
 
@@ -1689,7 +1784,7 @@ def _audit_brief(audit):
 def _brief_columns(columns):
     """The column-unit reports a restoration carries forward (what the exhausted groups and the record read)."""
     keys = ("location", "status", "exhausted", "chain", "blocked_at", "blocked_by", "cage_pool", "scwb_margin", "restored",
-            "restored_from")
+            "restored_from", "story_strength")
     return {label: {k: item[k] for k in keys if k in item} for label, item in (columns or {}).items()}
 
 

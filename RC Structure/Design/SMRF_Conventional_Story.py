@@ -36,6 +36,46 @@ def _beam_sum(record):
     return total
 
 
+def story_shear(k, axis, sign, columns, in_frame, nominal, beam_sum, clear_height):
+    """(shear, contributions) of the story mechanism of story ``k`` for one direction and sway sign.
+
+    ``columns``: {(story, i, j): member}, at least the stories k - 1 to k + 1 of every line that counts. ``in_frame(i, j, axis)``,
+    ``nominal(member, axis, end)``, ``beam_sum(level, member, axis, sign)`` and ``clear_height(member)`` give the rest. The check
+    (calculate) reads the final capacity design; the choice of the top column bars (Design.Story_Strength_Choice, 2026-12-22) reads
+    the strengths of the selection.
+    """
+    def end_moment(member, level, position):
+        """The moment one column end can take at the joint of ``level``: its own strength or its share of the beams'."""
+        own = nominal(member, axis, "j" if position == "below" else "i")
+        beams = beam_sum(level, member, axis, sign)
+        below = columns.get((level, member.grid_i, member.grid_j))
+        above = columns.get((level + 1, member.grid_i, member.grid_j))
+        strengths = []
+        if below is not None:
+            strengths.append(nominal(below, axis, "j"))
+        if above is not None:
+            strengths.append(nominal(above, axis, "i"))
+        share = beams * own / sum(strengths) if len(strengths) > 1 else beams
+        return min(own, share), {"own_kip_in": own, "beam_sum_kip_in": beams, "share_kip_in": share}
+
+    total, contributions = 0.0, []
+    for (story, i, j), member in sorted(columns.items(), key=lambda item: item[0]):
+        if story != k or not in_frame(i, j, axis):
+            continue
+        top, top_detail = end_moment(member, k, "below")
+        if k == 1:
+            bottom, bottom_detail = nominal(member, axis, "i"), {"basis": "fixed base: the column's own strength"}
+        else:
+            bottom, bottom_detail = end_moment(member, k - 1, "above")
+        height = clear_height(member)
+        shear = (top + bottom) / height
+        total += shear
+        contributions.append({"tag": member.member_tag, "shear_kip": shear, "top_kip_in": top,
+                              "bottom_kip_in": bottom, "clear_height_in": height, "top": top_detail,
+                              "bottom": bottom_detail})
+    return total, contributions
+
+
 def calculate(state, actions, capacity, gravity_actions):
     """{"method", "stories": [{"story", "by_direction": {axis: {"story_strength_kip", ...}}}], "applicability", ...}."""
     from Design.Group_Capacity import column_clear_heights, column_nominal_moment
@@ -50,22 +90,14 @@ def calculate(state, actions, capacity, gravity_actions):
         p = float(members[str(member.member_tag)][f"axial_{end}_kip"])
         return column_nominal_moment(member.design, axis, p)[0]
 
-    def end_moment(member, axis, sign, level, position):
-        """The moment one column end can take at the joint of ``level``: its own strength or its share of the beams'."""
-        own = nominal(member, axis, "j" if position == "below" else "i")
+    def in_frame(i, j, axis):
+        return axis in mg.column_sfrs_directions(i, j, nx, ny, layout)
+
+    def beam_sum(level, member, axis, sign):
         joint = joints.get((level, member.grid_i, member.grid_j))
         if joint is None:
             raise ValueError(f"no joint record at level {level}, grid ({member.grid_i}, {member.grid_j})")
-        beams = _beam_sum(joint["directions"][axis][sign])
-        below = columns.get((level, member.grid_i, member.grid_j))
-        above = columns.get((level + 1, member.grid_i, member.grid_j))
-        strengths = []
-        if below is not None:
-            strengths.append(nominal(below, axis, "j"))
-        if above is not None:
-            strengths.append(nominal(above, axis, "i"))
-        share = beams * own / sum(strengths) if len(strengths) > 1 else beams
-        return min(own, share), {"own_kip_in": own, "beam_sum_kip_in": beams, "share_kip_in": share}
+        return _beam_sum(joint["directions"][axis][sign])
 
     stories = []
     for k in range(1, nf + 1):
@@ -73,21 +105,8 @@ def calculate(state, actions, capacity, gravity_actions):
         for axis in ("x", "y"):
             signs = {}
             for sign in ("positive", "negative"):
-                total, contributions = 0.0, []
-                for (story, i, j), member in sorted(columns.items()):
-                    if story != k or axis not in mg.column_sfrs_directions(i, j, nx, ny, layout):
-                        continue
-                    top, top_detail = end_moment(member, axis, sign, k, "below")
-                    if k == 1:
-                        bottom, bottom_detail = nominal(member, axis, "i"), {"basis": "fixed base: the column's own strength"}
-                    else:
-                        bottom, bottom_detail = end_moment(member, axis, sign, k - 1, "above")
-                    height = column_clear_heights(member)["physical"]
-                    shear = (top + bottom) / height
-                    total += shear
-                    contributions.append({"tag": member.member_tag, "shear_kip": shear, "top_kip_in": top,
-                                          "bottom_kip_in": bottom, "clear_height_in": height, "top": top_detail,
-                                          "bottom": bottom_detail})
+                total, contributions = story_shear(k, axis, sign, columns, in_frame, nominal, beam_sum,
+                                                   lambda member: column_clear_heights(member)["physical"])
                 if not contributions:
                     raise ValueError(f"story {k} has no seismic-force-resisting column in direction {axis}")
                 signs[sign] = {"strength_kip": total, "columns": contributions}

@@ -22,7 +22,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import paths
+from . import paths, sections
 from .surrogate import SurrogateError, file_sha256
 
 
@@ -244,6 +244,7 @@ def build(design_id, out_folder, inventory, library=None, edits=None, new_design
                                "built_on": time.strftime("%Y-%m-%d %H:%M:%S")}}
     written = writer.write_design(out_folder, arrays, meta)
     (out_folder / "ties.json").write_text(json.dumps(ties, indent=1), encoding="utf-8")
+    sections.write(out_folder)                              # the beam bar rows, for the section drawings only
     return {"design_id": meta["design_id"], "base_design_id": design_id, "edits": edits or {}, "record": str(record),
             "record_sha256": digest, "analysis_profile": profile, "counts": written["counts"], "floor_transfer": transfer_note,
             "seconds": {"record_check": round(checked - started, 2), "build_gravity_modes": round(built - checked, 2),
@@ -408,6 +409,7 @@ def build_new(spec, ties, out_folder, generator_folder, template_id, new_design_
                                "built_on": time.strftime("%Y-%m-%d %H:%M:%S")}}
     written = writer.write_design(out_folder, arrays, meta)
     (out_folder / "ties.json").write_text(json.dumps(rows, indent=1), encoding="utf-8")
+    sections.write(out_folder)                              # the beam bar rows, for the section drawings only
     reinforcement = slab["reinforcement"] or {}
     return {"design_id": new_design_id, "typed": spec, "template": template, "counts": written["counts"],
             "slab": {"thickness_in": slab["slab"]["thickness_in"], "layout_selected": bool(reinforcement.get("layout")),

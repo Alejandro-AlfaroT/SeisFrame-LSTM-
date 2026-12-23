@@ -429,7 +429,8 @@ def assemble(results, registry=None):
             "theta_p / theta_pc are member intervals, not the native dp / dpc of the installed command under the frozen calibration",
             "the retained native du (theta_u) is a provisional numerical cutoff, not a collapse rotation",
             "the spring rotation is a local native rotation, not a story drift",
-            "rigid_centerline joints create no clear spans or rigid end offsets",
+            ("rigid_centerline joints create no clear spans or rigid end offsets" if not spring_mapping.uses_column_joint_zones()
+             else "joints are rigid: columns end at the beam faces, beams at the joint centers; no joint shear deformation"),
         ],
     }
     return arrays, rows, schema

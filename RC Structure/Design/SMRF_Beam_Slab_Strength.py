@@ -18,8 +18,9 @@ pass into the web.
 Effective flange width follows Table 6.3.2.1: interior beams add
 min(8h, sw/2, ln/8) each side; perimeter beams add min(6h, sw/2, ln/12) on
 their one slab side. h is the slab thickness, sw the clear distance to the
-adjacent web and ln the clear span. Slab mats are continuous and uniform, so
-the bars inside the flange are developed at every beam end.
+adjacent web and ln the clear span. In the local continuous layout each
+member uses the installed parallel bars inside its own effective flange.
+Member_Properties resolves development at each end.
 
 Since 2026-10-11 (user decision) the same developed mats are also the
 credit the beam's top bars are sized and checked with in hogging
@@ -30,6 +31,9 @@ is the beam the bars were sized for.
 from __future__ import annotations
 
 import math
+
+from Design import ACI_Edition as aci
+from Design.SMRF_Slab_Code import standard_hook_2025
 
 _BAR_AREA = {3: 0.11, 4: 0.20, 5: 0.31, 6: 0.44, 7: 0.60, 8: 0.79, 9: 1.00, 10: 1.27, 11: 1.56}
 ES_KSI = 29000.0
@@ -182,6 +186,11 @@ def _slab_fy_default():
     return float(sp.SLAB_FY_KSI)
 
 
+def local_continuous(layout):
+    """The conventional 2025 placement option uses full-length, individually placed bars."""
+    return bool(layout and layout.get("placement_policy") == aci.LOCAL_PLACEMENT)
+
+
 def _slab_layers_from_top(slab_h, layout, axis, flange_width):
     """Slab mats parallel to the beam inside the flange: (depth from slab top, area)."""
     result = []
@@ -247,20 +256,33 @@ def composite_beam_strengths(beam, slab, layout, geometry, axis, position, flang
     top_area, bot_area = beam["top_bars"] * ab, beam["bot_bars"] * ab
     slab_inventory=None
     from Design import SMRF_Conventional_Detail as conventional
-    if layout is not None and flange is not None and flange.get("member_tag") is not None and not conventional.active():
+    local = local_continuous(layout)
+    if local and (not flange or flange.get("member_tag") is None):
+        raise ValueError("A local slab layout needs a resolved beam and its effective flange.")
+    if layout is not None and flange is not None and flange.get("member_tag") is not None and (local or not conventional.active()):
         from Model import Member_Groups as mg
         from Design.SMRF_Joint_Mat_Physical import member_slab_inventory
+        if local:
+            import Structure_Parameters as sp
+            if mg.active() is None or (sp.SLAB_REINFORCEMENT or {}).get("layout") != layout:
+                raise ValueError("The local slab layout and its member state must be installed together.")
         slab_inventory=member_slab_inventory(mg.active().member(flange["member_tag"]),flange)
         if slab_inventory["status"]=="pass":
-            slab_layers=[(r["depth_in"],r["area_in2"],face) for face,r in slab_inventory["layers"].items()]
+            slab_layers=[(r["depth_in"],r["area_in2"],face) for face,r in slab_inventory["layers"].items()
+                         if not local or r["area_in2"] > 0]
         else:
             # Capacity-design demand must not fall because actual inventory
             # is unavailable. This is a bounded possible-bar upper inventory,
             # never a developed-strength credit; the required physical row
             # gates acceptance and end strength/sizing drops this credit.
-            slab_layers=[(y,layout["layers"][f"{axis}_{face}"]["bar_area_in2"]*
-                          (math.floor(bf/layout["layers"][f"{axis}_{face}"]["spacing_in"])+1),face)
-                         for y,_a,face in _slab_layers_from_top(t,layout,axis,bf)]
+            slab_layers=[]
+            for y, _area, face in _slab_layers_from_top(t, layout, axis, bf):
+                layer = layout["layers"][f"{axis}_{face}"]
+                # A nominal pitch is no longer a lower bound on the distance
+                # between neighboring bars when an extra run may be inserted.
+                spacing = (layer["bar_diameter_in"] + layer["minimum_clear_spacing_in"]
+                           if local else layer["spacing_in"])
+                slab_layers.append((y, layer["bar_area_in2"] * (math.floor(bf / spacing) + 1), face))
             slab_inventory["numerical_fallback"]="full-developed maximum integer bar inventory for capacity-design demand only"
     else:
         slab_layers = _slab_layers_from_top(t, layout, axis, bf) if layout is not None else []
@@ -302,7 +324,9 @@ def composite_beam_strengths(beam, slab, layout, geometry, axis, position, flang
         "slab_increment_positive_kip_in": comp_pos["mn_kip_in"] - rect_pos["mn_kip_in"],
         "slab_increment_negative_kip_in": comp_neg["mn_kip_in"] - rect_neg["mn_kip_in"],
         "flange_concrete_increment_positive_kip_in": undeveloped_pos["mn_kip_in"] - rect_pos["mn_kip_in"],
-        "basis": ("ACI 318-19 6.3.2.1 effective flange; 18.7.3.2 slab mats within it as discrete layers; "
+        "basis": ("ACI 318-25 6.3.2.1 and 18.7.3.2, installed continuous bars in the member flange, "
+                  "22.2 strain compatibility, exterior credit subject to the end hook check" if local else
+                  "ACI 318-19 6.3.2.1 effective flange; 18.7.3.2 slab mats within it as discrete layers; "
                   "22.2 strain compatibility, ecu = 0.003, Whitney block less displaced concrete, EPP steel, "
                   "zero axial force; actual flange position in either bending sign; "
                   "continuous uniform slab mats are developed at interior beam ends by continuity (25.4.2.4 "
@@ -343,7 +367,10 @@ _BAR_DIAMETER = {3: 0.375, 4: 0.5, 5: 0.625, 6: 0.75, 7: 0.875, 8: 1.0, 9: 1.128
 
 
 def hook_development_length_in(bar_size, fc_ksi, fy_ksi, spacing_in, psi_o=1.0):
-    """ACI 318-19 25.4.3.1 standard-hook development for an uncoated, normalweight bar.
+    """25.4.3.1 standard-hook development for an uncoated, normalweight bar.
+
+    Only the legacy expression below uses spacing and psi_o. In 2025 the
+    latter is a headed-bar factor (September 2026 errata, p.4).
 
     ldh = fy psi_e psi_r psi_o psi_c / (55 lambda sqrt(f'c)) * db^1.5, at least
     8 db and 6 in. psi_e = 1 (uncoated); psi_r = 1.0 where the hooked bars are
@@ -355,6 +382,8 @@ def hook_development_length_in(bar_size, fc_ksi, fy_ksi, spacing_in, psi_o=1.0):
     neither condition); psi_c = f'c/15000 + 0.6 below 6 ksi, 1.0 above;
     lambda = 1.
     """
+    if aci.is_2025():
+        return standard_hook_2025(bar_size, _BAR_DIAMETER[bar_size], fc_ksi, fy_ksi)
     if psi_o not in (1.0, 1.25):
         raise ValueError(f"psi_o must be 1.0 or 1.25 (ACI 318-19 Table 25.4.3.2), not {psi_o!r}")
     db = _BAR_DIAMETER[bar_size]
@@ -413,6 +442,10 @@ def hook_location_factor(bar_size, corner=None):
     developed. Corner geometry that is missing or malformed raises: it is never read as 1.0.
     """
     db = _BAR_DIAMETER[bar_size]
+    if aci.is_2025() and corner is None:
+        return {"psi_o": None, "location": "perimeter_beam_continuing",
+                "confinement_required_25_4_3_3": False, "confinement_required_25_4_3_4": False,
+                "basis": "ACI 318-25 25.4.3.3, beam continues on both sides of the hook"}
     if corner is None:
         return {"psi_o": 1.0, "confinement_required_25_4_3_4": False, "location": "perimeter_beam_continuing",
                 "basis": "the perimeter beam continues on both sides of the hook: side cover normal to its plane far "
@@ -423,6 +456,14 @@ def hook_location_factor(bar_size, corner=None):
     side, in_plane = float(corner["side_cover_in"]), float(corner["in_plane_cover_in"])
     if not (math.isfinite(side) and math.isfinite(in_plane)) or side < 0 or in_plane < 0:
         raise ValueError("corner hook covers must be finite and nonnegative")
+    if aci.is_2025():
+        # The old plan convention supplies end cover, not top/bottom cover.
+        # A low side cover needs the installed geometry or proof of enclosing ties.
+        needs_proof = side < 2.5
+        return {"psi_o": None, "location": "building_corner", **corner,
+                "confinement_required_25_4_3_3": needs_proof,
+                "confinement_required_25_4_3_4": needs_proof,  # legacy consumer field
+                "basis": "ACI 318-25 25.4.3.3, assume low top/bottom cover in the plan-only screen"}
     small = bar_size <= 11
     core = small and corner["in_column_core"] and side >= 2.5
     covered = small and side >= 6.0 * db
@@ -489,7 +530,10 @@ def perimeter_slab_bar_anchorage(layout, axis, perimeter_beam_width_in, beam_cle
             "embedment_available_in": worst["embedment_available_in"],
             "developed": all(r["developed"] for r in records), "governing": worst, "datum": datum,"layers":records,
             "psi_o": location["psi_o"], "location": location, "confinement_required_25_4_3_4": ties,
-            "hook": "standard 90-degree hook into the perimeter beam, ACI 318-19 25.4.3.1 (not the 18.8.5.1 joint formula)",
+            **({"confinement_required_25_4_3_3": ties, "integrity_verified": False} if aci.is_2025() else {}),
+            "hook": ("ACI 318-25 25.4.3.1 ordinary hook at fy. See slab.installed_integrity_bars for 1.25fy."
+                     if aci.is_2025() else
+                     "standard 90-degree hook into the perimeter beam, ACI 318-19 25.4.3.1 (not the 18.8.5.1 joint formula)"),
             "basis": ("slab mats parallel to the beam terminate at the building edge; the perimeter beam is the "
                       "only embedment beyond the exterior critical section; actual bottom-hook stagger is deducted "
                       "from each datum's available development")}

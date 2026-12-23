@@ -1,4 +1,8 @@
-"""One globally phased slab-mat inventory, clipped to each actual joint."""
+"""Continuous slab bars and hooks clipped to each actual joint.
+
+The optional 2025 local layout shares the same geometry and integer bar IDs.
+Its straight runs may have different transverse spacings near column lines.
+"""
 from __future__ import annotations
 
 import hashlib
@@ -25,13 +29,17 @@ def global_mat_placement(state=None):
     mats,complete=layers.slab_mats()
     if not complete or not layout:
         return {"status":"not_evaluated","layers":{},"reason":"No complete installed slab mat layout."}
+    from Design import ACI_Edition as aci
+    local = layout.get("placement_policy")
+    if local is not None and (local != aci.LOCAL_PLACEMENT or not aci.is_2025()):
+        raise ValueError("Unrecognized slab placement or incompatible concrete design basis.")
     signature=hashlib.sha256(json.dumps(layout,sort_keys=True,separators=(",",":")).encode()).hexdigest()
     # The phase preference reads the beam lanes, so the lanes are part of the key (2026-11-05).
     from Design.SMRF_Splice_Physical import group_beam_lanes
     beam_lanes=group_beam_lanes(state)
     lane_signature=hashlib.sha256(json.dumps({g:[r.get("status"),[[p.get("x_in"),p.get("y_in")] for p in r.get("coordinates") or []]]
                                               for g,r in beam_lanes.items()},sort_keys=True,default=str).encode()).hexdigest()
-    key=(state.identity(),signature,sp.BAR_POSITION_GRID_IN,sp.SLAB_THICKNESS_IN,sp.BAY_X,sp.BAY_Y,sp.STORY_H,sp.FY_KSI,
+    key=(state.identity(),signature,sp.BAR_POSITION_GRID_IN,sp.SLAB_THICKNESS_IN,sp.BAY_X,sp.BAY_Y,sp.STORY_H,sp.GROUND_STORY_H,sp.FY_KSI,
          sp.ROOF_COLUMN_EXTENSION,sp.BEAM_CLEAR_COVER_IN,sp.COL_CLEAR_COVER_IN,sp.REINFORCEMENT_SPECIFICATION,lane_signature)
     if key in _CACHE:
         return _CACHE[key]
@@ -95,6 +103,13 @@ def global_mat_placement(state=None):
             result.update(status="not_evaluated",reason="A joint column transition has no declared physical paths.")
             return result
         inventories.append((entry,core,bars))
+    if local == aci.LOCAL_PLACEMENT:
+        from Design.SMRF_Local_Continuous_Mats import place_layers
+        place_layers(result, layout, inventories, beam_lanes, mats)
+        if len(_CACHE)>64:
+            _CACHE.clear()
+        _CACHE[key]=result
+        return result
     for mat in mats:
         name=mat["mat"]
         layer=layout["layers"][name]
@@ -230,6 +245,10 @@ def mat_quantities(placement):
             count=len(mat["global_transverse_coordinates_in"])
             volume=count*mat["bar_cut_length_in"]*sp.rebar_area(mat["bar_size"])
             layers[name]={"bars":count,"bar_cut_length_in":mat["bar_cut_length_in"],"steel_volume_in3":volume,"phase_in":mat["phase_in"]}
+            if "supplemental_indices" in mat:
+                extras = len(mat["supplemental_indices"])
+                layers[name].update(supplemental_bars=extras,
+                                    supplemental_steel_volume_in3=extras*mat["bar_cut_length_in"]*sp.rebar_area(mat["bar_size"]))
             total+=volume
         floors[floor]={"layers":layers,"concrete_footprint":record["footprint"]}
     return {"status":placement["status"],"steel_volume_in3":total if placement["status"]=="pass" else None,
@@ -278,4 +297,10 @@ def member_slab_inventory(member,flange,placement=None):
         record["layers"][face]={"count":len(bars),"area_in2":sum(b["area_in2"] for b in bars),
                                   "depth_in":mat["centroid_from_top_in"],"phase_in":mat["phase_in"],
                                   "global_transverse_coordinates_in":[s for _,s in chosen]}
+        if "supplemental_indices" in mat:
+            extras = set(mat["supplemental_indices"])
+            for bar, (i, _) in zip(bars, chosen):
+                bar["supplemental"] = i in extras
+            record["layers"][face].update(supplemental_count=sum(bar["supplemental"] for bar in bars),
+                                          minimum_spacing_in=mat["minimum_spacing_in"])
     return record

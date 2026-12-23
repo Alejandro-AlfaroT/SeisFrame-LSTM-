@@ -104,7 +104,8 @@ def summarize(rows, cases, root, manifest_sha):
         compat = systems.get("roof_design_displacement_in") or {}
         table.append([
             row["case_id"],
-            f"{case['num_bay_x']}x{case['num_bay_y']} bays {case['bay_x_width_ft']:g}x{case['bay_y_width_ft']:g} ft, {case['num_floor']} st of {case['story_height_ft']:g} ft",
+            f"{case['num_bay_x']}x{case['num_bay_y']} bays {case['bay_x_width_ft']:g}x{case['bay_y_width_ft']:g} ft, {case['num_floor']} st of {case['story_height_ft']:g} ft"
+            + (f", ground {case['ground_story_height_ft']:g} ft" if case.get("ground_story_height_ft") else ""),
             case["seismic_site"], row.get("status"), result.get("accepted"), counts.get("pass"), counts.get("fail"), counts.get("not_evaluated"),
             " ".join(result.get("fail_ids") or []), search.get("stop_reason"),
             (search.get("counts") or {}).get("feasibility_candidates"), (search.get("counts") or {}).get("reduction_candidates"),

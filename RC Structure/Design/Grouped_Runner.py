@@ -65,9 +65,11 @@ CORE_GROUPING = "system_perimeter_core_v1"
 CORE_BANDED_GROUPING = "system_perimeter_core_three_story_v1"
 CORE_LINES_GROUPING = "system_perimeter_core_lines_v1"
 CORE_LINES_BANDED_GROUPING = "system_perimeter_core_lines_three_story_v1"
+# The three-story policy with the corner columns designed apart (user decision 2026-12-07).
+CORNER_BANDED_GROUPING = "system_three_story_corner_v1"
 AUTO_GROUPING = "auto"
 GROUPINGS = (DEFAULT_GROUPING, SYSTEM_GROUPING, BAND_GROUPING, CORE_BANDED_GROUPING, CORE_GROUPING,
-             CORE_LINES_BANDED_GROUPING, CORE_LINES_GROUPING, AUTO_GROUPING)
+             CORE_LINES_BANDED_GROUPING, CORE_LINES_GROUPING, CORNER_BANDED_GROUPING, AUTO_GROUPING)
 SUMMARY_NAME = "grouped_summary.md"
 FAILED_NAME = "grouped_search_failed.json"
 

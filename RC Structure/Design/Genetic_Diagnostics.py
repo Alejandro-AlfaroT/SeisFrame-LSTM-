@@ -65,6 +65,11 @@ the band where the line's chain breaks, with the row's own predicate (categorica
 dependencies: the band's groups are column groups of one band listed in constraints.exhausted_groups, and the
 longitudinal selection settled. H2 offers the band's next size and its line's next grade. The line is read from
 the record's constraints because the compact row keeps no details. A row without column lines stays unsupported.
+
+Weak-story route (2026-12-22, only where the run declares it; without it the row stays unsupported): a failed
+demands.vertical_strength_regularity row (a weak story that ASCE 7-22 12.3.3.1 does not permit in the building's Seismic
+Design Category) gives one weak_story_below_top diagnostic when a prohibited row is the story just below the top one.
+The stories come from the record's vertical evidence, whose rows must account for the row's own count.
 """
 from __future__ import annotations
 
@@ -123,6 +128,10 @@ SOURCES = {
     ("drift", "demands.story_drift"): ("story_drift", "<=", "in/in", "in/in"),
     ("drift", "demands.stability"): ("story_stability", "<=", "dimensionless", "dimensionless"),
 }
+# The rule of a declared run policy, apart from the standing ones (2026-12-22): Genetic_Operators.WEAK_STORY_POLICIES.
+WEAK_STORY = "weak_story_below_top"
+WEAK_STORY_SOURCE = ("regularity", "demands.vertical_strength_regularity")
+OPTIONAL_RULES = {WEAK_STORY: ("H1", ("story_strength", "top_story_location"))}
 STRENGTH_SOURCE = ("strength", "member.strength")
 EXHAUSTION_SOURCE = ("reinforcement", "reinforcement.selected_for_every_group")
 # Reasons of the operator contract without a production source in this evaluator, with the reason.
@@ -141,6 +150,11 @@ _CLASH_GROUP = re.compile(r"\(([^()]+)\)$")
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), default=str,
                                      allow_nan=False).encode("utf-8")).hexdigest()
+
+
+def rule_of(reason):
+    """(operator, required dependencies) of a mapped reason, or None."""
+    return RULES.get(reason) or OPTIONAL_RULES.get(reason)
 
 
 def finite(value):
@@ -633,6 +647,35 @@ def _exhaustion_diagnostics(ctx, row, constraints):
     return out
 
 
+def _weak_story_diagnostic(ctx, row, evidence):
+    """A failed story-strength row for the weak-story route (2026-12-22): the prohibited rows of the record's vertical
+    evidence (Grouped_Design.regularity_checks: Type 4b, with Type 4a below 80 percent in SDC E and F), which must be as
+    many as the row counts, and whether one of them is the story just below the top one."""
+    item = _base(ctx, *WEAK_STORY_SOURCE, row.get("location", ""), WEAK_STORY, row, units="prohibited story rows")
+    problems = item["evidence_problems"]
+    vertical = evidence.get("vertical") if isinstance(evidence.get("vertical"), dict) else {}
+    indicated = vertical.get("indicated") if isinstance(vertical.get("indicated"), dict) else {}
+    extreme = [r for r in indicated.get("extreme_weak_story_4b_provisional") or [] if isinstance(r, dict)]
+    below = [r for r in indicated.get("weak_story_4a_provisional") or []
+             if isinstance(r, dict) and r.get("at_or_above_80_percent") is False]
+    if row.get("comparison") != "==" or row.get("capacity") != 0:
+        problems.append("the row is not the count of prohibited stories")
+    prohibited = next((found for found in (extreme + below, extreme) if found and len(found) == row.get("demand")), [])
+    if not prohibited:
+        problems.append("the record's weak stories do not account for the row's count")
+    top = ctx["num_floor"]
+    at_top = sorted((r for r in prohibited if r.get("story") == top - 1), key=lambda r: str(r.get("direction")))
+    item.update(story=top - 1 if at_top else None, axes=sorted({str(r.get("direction")) for r in at_top}),
+                strength_ratios={str(r.get("direction")): r.get("ratio_lower") for r in at_top},
+                other_stories=sorted({r["story"] for r in prohibited if type(r.get("story")) is int and r["story"] != top - 1}))
+    item["dependencies"] = {
+        "story_strength": (vertical.get("evidence") or {}).get("strength_complete") is True and bool(at_top)
+                          and all(finite(r.get("ratio_lower")) for r in at_top),
+        "top_story_location": bool(at_top)}
+    item["evidence_valid"] = not problems
+    return item
+
+
 def _source_diagnostic(ctx, row, rows, evidence, constraints, state=None, cfg=None):
     family, check_id, location = row.get("family"), row.get("id"), row.get("location", "")
     reason, comparison, raw_units, units = SOURCES[(family, check_id)]
@@ -774,9 +817,10 @@ def _record_reason(key, row, evidence):
     return []
 
 
-def diagnose(evaluation, assessed, ctx, cfg=None):
+def diagnose(evaluation, assessed, ctx, cfg=None, weak_story=False):
     """Normalized diagnostics of one evaluated record against its parent ``ctx`` (parent_context); ``cfg`` is the
-    design configuration the record was evaluated under (the column cage domain).
+    design configuration the record was evaluated under (the column cage domain). ``weak_story``: the run declares the
+    weak-story route, so a failed story-strength row is read for it; otherwise that row is unsupported.
 
     Returns {"version", "status", "parent_identity", "basis_identity", "diagnostics", "unknown", "unsupported",
     "counts"}. ``status`` is "invalid_record" (the contract assessment did not validate the record: no diagnostics),
@@ -831,6 +875,8 @@ def diagnose(evaluation, assessed, ctx, cfg=None):
         elif (key == EXHAUSTION_SOURCE and isinstance(constraints.get("exhausted_column_lines"), dict)
               and constraints["exhausted_column_lines"]):
             out["diagnostics"].extend(_exhaustion_diagnostics(ctx, row, constraints))
+        elif weak_story and key == WEAK_STORY_SOURCE:
+            out["diagnostics"].append(_weak_story_diagnostic(ctx, row, evidence))
         elif key in SOURCES:
             out["diagnostics"].append(_source_diagnostic(ctx, row, rows, evidence, constraints, final, cfg))
         else:

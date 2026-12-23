@@ -132,6 +132,23 @@ class EngineeredFeatureCache:
         return cls(feature_names=feature_names, values=values)
 
 
+def load_configured_features(path: str | Path, config: dict) -> EngineeredFeatureCache | None:
+    """Load the feature columns in the order specified by the run or checkpoint."""
+    expected = int(config.get("engineered_feature_dim", 0))
+    if not expected:
+        return None
+    cache = EngineeredFeatureCache.load(path)
+    groups = config.get("engineered_feature_groups")
+    if groups:
+        cache = cache.select_groups(groups)
+    if cache.dimension != expected:
+        raise ValueError(
+            "Configured engineered_feature_dim does not match the feature cache: "
+            f"{expected} != {cache.dimension}."
+        )
+    return cache
+
+
 GROUP_INTENSITY_FEATURE_NAMES = (
     "x_arias_intensity_in_per_sec",
     "y_arias_intensity_in_per_sec",

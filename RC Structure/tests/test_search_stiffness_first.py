@@ -344,7 +344,7 @@ class Configuration(unittest.TestCase):
         self.assertEqual(policy["beam_companion"]["levers"], ["depth", "width"])
         self.assertEqual(policy["drift_jump"]["policy"], ops.DRIFT_SIZED_V3)
         self.assertIn(ops.DRIFT_SIZED_V3, ops.DRIFT_SIZED_POLICIES)
-        self.assertEqual((ops.VERSION, gen.VERSION), ("seisframe_ga_operators_v16", "seisframe_ga_generation_v3_13"))
+        self.assertEqual((ops.VERSION, gen.VERSION), ("seisframe_ga_operators_v16", "seisframe_ga_generation_v3_14"))
 
     def test_the_runner_options(self):
         path = HERE.parent / "tools" / "genetic_design_search" / "run.py"

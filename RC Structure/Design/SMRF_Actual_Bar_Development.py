@@ -11,6 +11,9 @@ import hashlib
 import json
 import math
 
+from Design import ACI_Edition as aci
+from Design.SMRF_Slab_Code import standard_hook_2025
+
 METHOD='actual_inventory_full_fy_cut_development_aci31819_v2_explicit_local_ids'
 ACI_SHA256='9cf6a9503428dc053bcf08bbbe6c9cdd0f0186ce75b60e50448778b47a18f4a0'
 TOL=1e-8
@@ -41,25 +44,38 @@ def straight_lengths(*,db_in,bar_size,fy_ksi,fc_ksi,cb_in,concrete_below_in,
 
 def hook_tension(*,db_in,bar_size,fy_ksi,fc_ksi,minimum_hook_spacing_in,
                  side_cover_in,top_bottom_cover_in,radius_in,extension_in,tail_fits,
-                 available_in,normalweight=True):
+                 available_in,normalweight=True,exterior_integrity=False):
     """Actual standard 90 hook, no beneficial enclosing-tie credit."""
     if bar_size not in (4,5,6):return {'status':'unknown','reason':'Mat hook provider supports actual No.4/5/6 only'}
     if min(db_in,fc_ksi,radius_in,extension_in)<=0:return {'status':'unknown','reason':'Incomplete hook geometry'}
-    psi_r=1. if minimum_hook_spacing_in>=6*db_in-TOL else 1.6
-    psi_o=1. if side_cover_in>=6*db_in-TOL else 1.25
-    psi_c=fc_ksi/15+.6 if fc_ksi<6 else 1.
-    root=min(math.sqrt(1000*fc_ksi),100.);lam=1. if normalweight else .75
-    ld=max(fy_ksi*1000*psi_r*psi_o*psi_c/(55*lam*root)*db_in**1.5,8*db_in,6.)
+    if aci.is_2025():
+        if not all(math.isfinite(x) for x in (side_cover_in,top_bottom_cover_in,radius_in,
+                                              extension_in,available_in,minimum_hook_spacing_in)):
+            return {'status':'unknown','reason':'Incomplete installed cover, spacing or bend geometry'}
+        stress=fy_ksi*(1.25 if exterior_integrity else 1.)
+        ld,factors=standard_hook_2025(bar_size,db_in,fc_ksi,stress,normalweight=normalweight)
+        clauses=('8.7.4.2.2; ' if exterior_integrity else '')+'25.3.1;25.4.3.1-.3; tension only'
+    else:
+        psi_r=1. if minimum_hook_spacing_in>=6*db_in-TOL else 1.6
+        psi_o=1. if side_cover_in>=6*db_in-TOL else 1.25
+        psi_c=fc_ksi/15+.6 if fc_ksi<6 else 1.
+        root=min(math.sqrt(1000*fc_ksi),100.);lam=1. if normalweight else .75
+        ld=max(fy_ksi*1000*psi_r*psi_o*psi_c/(55*lam*root)*db_in**1.5,8*db_in,6.)
+        factors={'psi_r':psi_r,'psi_o':psi_o,'psi_c':psi_c,'lambda':lam}
+        clauses='25.3.1;25.4.3.1-.4; hooks do not develop compression (25.4.1.2)'
     geometric=(2*radius_in-db_in>=6*db_in-TOL and extension_in>=12*db_in-TOL and tail_fits)
     mandatory_ties=side_cover_in<2.5-TOL and top_bottom_cover_in<2.5-TOL
+    if aci.is_2025():
+        geometric=bool(geometric and min(side_cover_in,top_bottom_cover_in)>=0 and minimum_hook_spacing_in>0)
+        mandatory_ties=side_cover_in<2.5 and top_bottom_cover_in<2.5
     # Both low covers need explicit enclosing ties, not an assumed slab exemption.
     status='fail' if not geometric or available_in<ld-TOL else 'unknown' if mandatory_ties else 'pass'
     return {'status':status,'ldh_required_in':ld,'available_in':available_in,
         'standard_hook_geometry_passes':geometric,'mandatory_enclosing_ties_unproved':mandatory_ties,
         'side_cover_in':side_cover_in,'top_bottom_cover_in':top_bottom_cover_in,
-        'psi_r':psi_r,'psi_o':psi_o,'psi_c':psi_c,'lambda':lam,
+        **factors,
         'inside_bend_diameter_in':2*radius_in-db_in,'extension_in':extension_in,
-        'clauses':'25.3.1;25.4.3.1-.4; hooks do not develop compression (25.4.1.2)'}
+        'clauses':clauses}
 
 def _status(states):
     return 'fail' if 'fail' in states else 'unknown' if any(s!='pass' for s in states) else 'pass'
@@ -242,7 +258,9 @@ def actual_bar_development(state,inventory,cut_specs,*,slab_fc_ksi,normalweight=
     if not isinstance(slab_fc_ksi,(int,float)) or not math.isfinite(slab_fc_ksi) or slab_fc_ksi<=0:raise ValueError('Actual slab concrete strength is required')
     if normalweight is not True:raise ValueError('Current installed floor inventory is qualified for declared normalweight concrete only')
     members={str(m.member_tag):m for m in state.members() if not m.is_column};cage_cache={}
-    output={'method':METHOD,'primary_aci_sha256':ACI_SHA256,'state_identity':state.identity(),
+    method='actual_inventory_full_fy_cut_development_aci31825_v1' if aci.is_2025() else METHOD
+    primary='55bfe2ca773ecfe8a31094edaf174ac0ba4c29f4d9d12dbd95c38274977a5313' if aci.is_2025() else ACI_SHA256
+    output={'method':method,'primary_aci_sha256':primary,'state_identity':state.identity(),
         'material_inventory_id':inventory['identity_sha256'],'cuts':[],
         'basis':'full_fy_sufficiency','full_fy_only':True,'actual_demand_failure_established':False,
         'stress_basis':'Full actual fy in tension and compression, both sides; no excess-steel reduction or phi multiplier'}
@@ -278,7 +296,7 @@ def actual_bar_development(state,inventory,cut_specs,*,slab_fc_ksi,normalweight=
                 start,end=max(lo,run[0]),min(hi,run[1])
                 if end<=start:continue
                 stations=[start,end]
-            evidence={'method':METHOD,'state_identity':state.identity(),'material_inventory_id':inventory['identity_sha256'],
+            evidence={'method':method,'state_identity':state.identity(),'material_inventory_id':inventory['identity_sha256'],
                 'basis':'full_fy_sufficiency','full_fy_only':True,'actual_demand_failure_established':False,
                 'floor':int(floor),'axis':axis,'interval_in':[lo,hi],'axial_accounting_interval_in':window,
                 'bar_selection_basis':selection,

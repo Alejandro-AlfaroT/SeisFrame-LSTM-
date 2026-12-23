@@ -33,6 +33,11 @@ Rules (the uniform rules, stated for unlike members; equal members give exactly 
     crossings, not a claim that 25.2.2 prescribes that gap between orthogonal bars. No local bends or mat
     displacements are assumed. The resulting rows are used by strength, capacity and model consumers.
 
+  * ROOM FOR STAGGERED LAPS (2026-12-21, opt-in). Where the slab layout names the staggered beam laps
+    (Design.ACI_Edition.LAP_ROOM), a group whose second rows block all four hoop closure corners gets its
+    second bottom row raised to the first pitch that frees the bottom corners
+    (Design.SMRF_Staggered_Laps.row_for_hoop_corner), and the bottom layers are coordinated again.
+
 What this module does not decide: hook tails and whether the resulting rows fit the section
 (Design.SMRF_Cage_Geometry / the capacity checks, and validate_bar_rows).
 
@@ -350,7 +355,9 @@ def arrangement(controls=None):
     limit = sp.BEAM_BAR_MAX_LAYERS
     layout = (sp.SLAB_REINFORCEMENT or {}).get("layout") if sp.SLAB_THICKNESS_IN is not None else None
     mats, mats_complete = slab_mats()
-    key = ("arrangement", sp.DETAIL_BASIS, state.identity(), convention, limit, sp.BEAM_BAR_LAYER_ORDER, sp.SLAB_THICKNESS_IN,
+    from Design import ACI_Edition as aci
+    lap_room = (layout or {}).get(aci.LAP_ROOM)
+    key = ("arrangement", lap_room, sp.DETAIL_BASIS, state.identity(), convention, limit, sp.BEAM_BAR_LAYER_ORDER, sp.SLAB_THICKNESS_IN,
            sp.COL_CLEAR_COVER_IN, sp.BEAM_CLEAR_COVER_IN, sp.AGGREGATE_MAX_SIZE_IN, sp.COVER,
            sp.BEAM_BAR_STACKING_INTERLAYER_CLEAR_MIN_IN, sp.BAR_POSITION_GRID_IN, sp.BAR_LAYOUT_HOOP_DB_IN, sp.FY_KSI,
            None if layout is None else layout.get("outer_axis"), mats_complete,
@@ -416,6 +423,24 @@ def arrangement(controls=None):
                        + [(slot, far.group_id, layer, far.design) for layer, slot in enumerate(far_slots)])
         return [(gid, layer, design) for _slot, gid, layer, design in slots], depth_of
 
+    raised_rows = {}
+
+    def make_lap_room():
+        """Raise the second bottom row of each group that has no free hoop corner; True when a row moved."""
+        from Design.SMRF_Staggered_Laps import row_for_hoop_corner
+        moved = False
+        for gid, design in sorted(beam_groups.items()):
+            top, bottom = ((per_layer[gid][face], [offsets[face][(gid, layer)] for layer in range(len(per_layer[gid][face]))])
+                           for face in ("top", "bottom"))
+            offset = row_for_hoop_corner(design, top, bottom)
+            if offset is None:
+                continue
+            raised_rows[gid] = {"from_in": raised_rows.get(gid, {}).get("from_in", bottom[1][1]), "to_in": offset}
+            offsets["bottom"][(gid, 1)], moved = offset, True
+            if controls is not None:
+                controls[("bottom", gid, 1)] = {"by": "hoop_closure_corner", "offset_in": offset}
+        return moved
+
     sweeps = 0
     for face in ("top", "bottom"):
         plans = [sequence(kind, face) for kind in types]
@@ -426,6 +451,8 @@ def arrangement(controls=None):
             sweeps += 1
             if not any([_place(order, offsets[face], depth_of, fixed, None if controls is None else (controls, face, kind))
                         for (order, depth_of), kind in zip(plans, types)]):
+                if lap_room and face == "bottom" and make_lap_room():
+                    continue
                 break
         else:
             raise mg.GroupedStateError(f"The {face} beam bar layers did not settle in {MAX_SWEEPS} sweeps over the joints; "
@@ -449,6 +476,8 @@ def arrangement(controls=None):
         # Recorded only where the joint inventory lowers a lane, so every other design's rows keep their earlier form.
         result["_basis"]["joint_inventory"] = {"rule": JOINT_INVENTORY_RULE_ID, "count": len(inventory_effect),
                                                "joints_with_fewer_lanes": inventory_effect[:24]}
+    if lap_room:
+        result["_basis"]["lap_room"] = {"method": lap_room, "second_bottom_rows_raised": raised_rows}
     if len(_CACHE) > 8192:
         _CACHE.clear()
     _CACHE[key] = result

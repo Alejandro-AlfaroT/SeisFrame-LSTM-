@@ -9,7 +9,7 @@ The importer expects a PEER search-result zip containing:
 
 It writes:
     Ground_Motions/raw/*.AT2
-    Ground_Motions/processed/*_in_per_sec2.txt
+    Ground_Motions/processed/*_in_per_sec2.txt (unit conversion only)
     Ground_Motions/metadata/record_manifest.csv
     Ground_Motions/metadata/record_sets.csv
 """
@@ -17,16 +17,17 @@ It writes:
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import csv
+from dataclasses import replace
 from datetime import datetime
-import re
-import io
 import math
+from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
 import zipfile
-from pathlib import Path
 
 
 GROUND_MOTION_DIR = Path(__file__).resolve().parent
@@ -214,20 +215,16 @@ def _pgv_cm_s(zip_file, velocity_filename):
     return max(abs(value) for value in values)
 
 
-def _relative(path):
-    return path.relative_to(GROUND_MOTION_DIR).as_posix()
-
-
 PEER_RESULT_RE = re.compile(r"PEER result_id=(\d+)")
 RSN_RE = re.compile(r"RSN=(\d+)")
 
 
-def _read_existing(path, fieldnames):
+def _read_existing(path):
     """Existing CSV rows, or an empty list when the file is absent."""
     if not path.exists():
         return []
     with path.open(newline="", encoding="utf-8-sig") as handle:
-        return [dict(row) for row in csv.DictReader(handle)]
+        return list(csv.DictReader(handle))
 
 
 def _existing_state(manifest_path, sets_path):
@@ -239,8 +236,8 @@ def _existing_state(manifest_path, sets_path):
     every existing dataset root pair records by, so a collision silently
     repoints old plans at new records.
     """
-    manifest = _read_existing(manifest_path, MANIFEST_COLUMNS)
-    sets = _read_existing(sets_path, SET_COLUMNS)
+    manifest = _read_existing(manifest_path)
+    sets = _read_existing(sets_path)
 
     rsns, max_result_id = set(), 0
     for row in manifest:
@@ -273,9 +270,10 @@ def _backup(path):
 def _manifest_has_records(path):
     if not path.exists():
         return False
-    with path.open(newline="") as file:
-        rows = list(csv.reader(file))
-    return len(rows) > 1
+    with path.open(newline="", encoding="utf-8-sig") as file:
+        rows = csv.reader(file)
+        next(rows, None)  # Header
+        return next(rows, None) is not None
 
 
 def import_peer_zip(
@@ -286,13 +284,11 @@ def import_peer_zip(
     if not zip_path.exists():
         raise FileNotFoundError(zip_path)
 
-    raw_dir = GROUND_MOTION_DIR / "raw"
-    processed_dir = GROUND_MOTION_DIR / "processed"
     metadata_dir = GROUND_MOTION_DIR / "metadata"
     manifest_path = metadata_dir / "record_manifest.csv"
     sets_path = metadata_dir / "record_sets.csv"
 
-    if _manifest_has_records(manifest_path) and not (overwrite or merge):
+    if not (overwrite or merge) and _manifest_has_records(manifest_path):
         raise RuntimeError(
             f"{manifest_path} already contains records. Re-run with --merge to "
             "add these records to it, or --overwrite to replace it entirely."
@@ -300,37 +296,22 @@ def import_peer_zip(
     if overwrite and merge:
         raise RuntimeError("--merge and --overwrite are mutually exclusive.")
 
-    existing_manifest, existing_sets, held_rsns, max_result_id = (
+    existing_manifest, existing_sets, held_rsns, result_id_offset = (
         _existing_state(manifest_path, sets_path) if merge else ([], [], set(), 0)
     )
-    result_id_offset = max_result_id if merge else 0
-    skipped_rsns = []
-
-    raw_dir.mkdir(parents=True, exist_ok=True)
-    processed_dir.mkdir(parents=True, exist_ok=True)
-    metadata_dir.mkdir(parents=True, exist_ok=True)
-
-    # A dry run still has to read each trace to report npts, PGA and duration,
-    # but must not leave anything in the catalog. Stage the extraction in a
-    # temporary directory so "wrote nothing" is actually true -- the first
-    # version reported that while quietly populating raw/ and processed/.
-    staging = tempfile.TemporaryDirectory() if dry_run else None
-    write_raw_dir = Path(staging.name) / "raw" if dry_run else raw_dir
-    write_processed_dir = Path(staging.name) / "processed" if dry_run else processed_dir
-    if dry_run:
-        write_raw_dir.mkdir(parents=True, exist_ok=True)
-        write_processed_dir.mkdir(parents=True, exist_ok=True)
-
+    skipped_rsns = set()
     manifest_rows = []
     set_rows = []
 
-    with zipfile.ZipFile(zip_path) as zip_file:
+    # Exercise the same trace conversion in a dry run, including error paths,
+    # without creating any catalog directories or leaving temporary files.
+    destination = tempfile.TemporaryDirectory() if dry_run else nullcontext(GROUND_MOTION_DIR)
+    with destination as root, zipfile.ZipFile(zip_path) as zip_file:
         selected_rows, search_report = _read_peer_search_rows(zip_file)
         available = set(zip_file.namelist())
-
-        if not dry_run:
-            search_report_path = metadata_dir / "_SearchResults.csv"
-            search_report_path.write_text(search_report, encoding="utf-8")
+        root = Path(root)
+        for folder in ("raw", "processed"):
+            (root / folder).mkdir(parents=True, exist_ok=True)
 
         for selected in selected_rows:
             raw_result_id = _clean(selected[SEARCH_COLUMNS["result_id"]])
@@ -340,7 +321,7 @@ def import_peer_zip(
             # would duplicate the manifest row and, worse, give the same RSN two
             # different result_ids -- so the pair lookup could return either.
             if merge and rsn.isdigit() and int(rsn) in held_rsns:
-                skipped_rsns.append(int(rsn))
+                skipped_rsns.add(int(rsn))
                 continue
 
             # PEER numbers result_id from 1 in every download. Offsetting past
@@ -370,29 +351,29 @@ def import_peer_zip(
                 start=1,
             ):
                 filename = _clean(selected[column])
+                if not filename or filename in (".", "..") or any(char in filename for char in "/\\:"):
+                    raise ValueError(f"Expected a PEER component filename without a path: {filename!r}")
                 if filename not in available:
                     raise FileNotFoundError(f"{filename} is listed but not in zip.")
 
-                raw_path = write_raw_dir / filename
-                processed_path = (
-                    write_processed_dir / f"{Path(filename).stem}_in_per_sec2.txt"
-                )
-                # The manifest records where the files belong in the catalog,
-                # which is not where a dry run stages them.
-                catalog_raw_path = raw_dir / filename
-                catalog_processed_path = (
-                    processed_dir / f"{Path(filename).stem}_in_per_sec2.txt"
-                )
+                record_id = Path(filename).stem
+                raw_file = f"raw/{filename}"
+                processed_file = f"processed/{record_id}_in_per_sec2.txt"
+                raw_path = root / raw_file
 
                 with zip_file.open(filename) as src, raw_path.open("wb") as dst:
                     shutil.copyfileobj(src, dst)
 
                 record = read_peer_at2(
                     raw_path,
-                    record_id=Path(filename).stem,
+                    record_id=record_id,
                     scale_factor=scale_factor if scale_factor != "" else 1.0,
                 )
-                write_acceleration_file(record, processed_path, units="in/sec^2")
+                # The writer applies the record's factor. Keep it for the manifest
+                # and its PGA, but let the loader scale either source exactly once.
+                write_acceleration_file(
+                    replace(record, scale_factor=1.0), root / processed_file, units="in/sec^2"
+                )
 
                 duration_5_95 = peer_duration
                 if duration_5_95 == "" or not math.isfinite(float(duration_5_95)):
@@ -426,8 +407,8 @@ def import_peer_zip(
                     "arias_intensity": arias_intensity,
                     "significant_duration_5_95_sec": duration_5_95,
                     "scale_factor": record.scale_factor,
-                    "raw_file": _relative(catalog_raw_path),
-                    "processed_file": _relative(catalog_processed_path),
+                    "raw_file": raw_file,
+                    "processed_file": processed_file,
                     "scaled_file": "",
                     "download_url": "",
                     "citation": "PEER NGA-West2 ground motion database",
@@ -458,40 +439,35 @@ def import_peer_zip(
         "mode": "merge" if merge else ("overwrite" if overwrite else "fresh"),
         "new_horizontal_components": len(manifest_rows),
         "new_record_pairs": len(manifest_rows) // 2,
-        "skipped_existing_rsns": sorted(set(skipped_rsns)),
+        "skipped_existing_rsns": sorted(skipped_rsns),
         "result_id_offset": result_id_offset,
         "set_name": set_name,
         "total_manifest_rows": len(final_manifest),
         "manifest_path": str(manifest_path),
         "record_sets_path": str(sets_path),
-        "raw_dir": str(raw_dir),
-        "processed_dir": str(processed_dir),
+        "raw_dir": str(GROUND_MOTION_DIR / "raw"),
+        "processed_dir": str(GROUND_MOTION_DIR / "processed"),
     }
 
     if dry_run:
         summary["dry_run"] = True
         summary["wrote_nothing"] = True
-        # _relative() resolved these against the staging directory; report the
-        # paths the records would actually land in.
-        summary["raw_dir"] = str(raw_dir)
-        summary["processed_dir"] = str(processed_dir)
-        staging.cleanup()
         return summary
 
-    # Back up before touching either file. A merge that goes wrong is far
-    # cheaper to undo than a re-download against a rate-limited quota.
+    # Leave existing metadata intact until all traces have been read.
+    metadata_dir.mkdir(parents=True, exist_ok=True)
     summary["manifest_backup"] = str(_backup(manifest_path) or "")
     summary["record_sets_backup"] = str(_backup(sets_path) or "")
+    (metadata_dir / "_SearchResults.csv").write_text(search_report, encoding="utf-8")
 
-    with manifest_path.open("w", newline="", encoding="utf-8") as file:
-        writer = csv.DictWriter(file, fieldnames=MANIFEST_COLUMNS)
-        writer.writeheader()
-        writer.writerows(final_manifest)
-
-    with sets_path.open("w", newline="", encoding="utf-8") as file:
-        writer = csv.DictWriter(file, fieldnames=SET_COLUMNS)
-        writer.writeheader()
-        writer.writerows(final_sets)
+    for path, columns, rows in (
+        (manifest_path, MANIFEST_COLUMNS, final_manifest),
+        (sets_path, SET_COLUMNS, final_sets),
+    ):
+        with path.open("w", newline="", encoding="utf-8") as file:
+            writer = csv.DictWriter(file, fieldnames=columns)
+            writer.writeheader()
+            writer.writerows(rows)
 
     return summary
 

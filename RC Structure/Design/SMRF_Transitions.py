@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import math
 
+from Design import ACI_Edition as aci
+
 RULES_ID = "column_transition_rules_v4_physical_details"
 OFFSET_BEND_FACE_STEP_LIMIT_IN = 3.0       # ACI 318-19 10.7.4.2
 OFFSET_BEND_SLOPE = 6.0                    # 10.7.4.1: 1 in 6
@@ -341,8 +343,9 @@ def column_transition(lower, upper, *, fy_ksi, clear_cover_in, upper_clear_heigh
                               "ld_larger_bar_in": development_length_in(max(lower.bar_size, upper.bar_size), fc, fy_ksi, favourable),
                               "ld_smaller_bar_in": development_length_in(min(lower.bar_size, upper.bar_size), fc, fy_ksi, favourable)},
               "basis": "18.7.4.4 (center half, tension lap, enclosed by hoops); 25.5.2.2 (bars of different size); "
-                       "25.5.1.1 (no laps above No. 11); 25.5.1.3 (non-contact lap); Table 25.4.2.3 (ld); 18.2.7 Type 2 "
-                       "mechanical otherwise"}
+                       "25.5.1.1 (no laps above No. 11); 25.5.1.3 (non-contact lap); Table 25.4.2.3 (ld); "
+                       + ("mechanical candidates require separate 25.5.7 class and 18.2.7 placement evidence"
+                          if aci.is_2025() else "18.2.7 Type 2 mechanical otherwise")}
 
     # ---- coordinates, pairing and one path per lower bar ----
     lower_bars, upper_bars = bar_coordinates(lower, clear_cover_in), bar_coordinates(upper, clear_cover_in)
@@ -509,5 +512,11 @@ def column_transition(lower, upper, *, fy_ksi, clear_cover_in, upper_clear_heigh
                                         lower_hoop_spacing_in=lower_hoop_spacing_in, physical_context=physical_context,
                                         lap_allowed=False)
         if alternative["physical_detail"]["status"] == "pass":
+            return alternative
+        if (aci.is_2025() and alternative["physical_detail"]["status"] == "not_evaluated"
+                and "mechanical_splice_product" in alternative["physical_detail"]["unknown_rules"]):
+            # The lap failed in the modeled overlap zone. The mechanically spliced alternative
+            # has no demonstrated 318-25 product class and cannot receive a physical pass.
+            alternative["physical_detail"]["rejected_lap"] = finished["physical_detail"]
             return alternative
     return finished

@@ -99,7 +99,7 @@ def column_clear_height_in(member, convention="uniform_face_to_face"):
     depths = [joint[key].design.h_in for key in ("beam_x_minus", "beam_x_plus", "beam_y_minus", "beam_y_plus") if joint[key] is not None]
     if convention not in ("uniform_face_to_face", "physical_base"):
         raise ValueError(f"Unknown clear-height convention {convention!r}.")
-    return sp.STORY_H - max(depths)
+    return sp.story_height_in(member.story_or_floor) - max(depths)
 
 
 # ---- beam flange and flexural section -----------------------------------------------------------------
@@ -189,8 +189,9 @@ def column_self_weight_kip_per_in(member):
         _validate_slab_state(member)
         overlap = footprint.column_overlap_area_in2(footprint.physical_floor(member.story_or_floor),
                     member.grid_i * sp.BAY_X, member.grid_j * sp.BAY_Y, design.h_in, design.b_in)
-        volume = design.b_in * design.h_in * sp.STORY_H - overlap * sp.SLAB_THICKNESS_IN
-        return _unit_weight_kci() * volume / sp.STORY_H
+        height = sp.story_height_in(member.story_or_floor)
+        volume = design.b_in * design.h_in * height - overlap * sp.SLAB_THICKNESS_IN
+        return _unit_weight_kci() * volume / height
     return sp.CONCRETE_UNIT_WEIGHT_KCI * design.b_in * design.h_in
 
 
@@ -245,7 +246,7 @@ def member_self_weight_kip_per_in(member):
 
 
 def member_length_in(member):
-    return sp.STORY_H if member.is_column else beam_span_in(member)
+    return sp.story_height_in(member.story_or_floor) if member.is_column else beam_span_in(member)
 
 
 def member_self_weight_kip(member):
@@ -316,7 +317,7 @@ def floor_member_volume_ledger(floor):
                           "start": start + fi, "end": start + beam_span_in(member) - fj,
                           "b_in": d.b_in, "h_in": d.h_in})
     return footprint.member_volume_ledger(footprint.geometry(), footprint.physical_floor(floor),
-                   columns, beams, float(sp.SLAB_THICKNESS_IN or 0.), sp.STORY_H)
+                   columns, beams, float(sp.SLAB_THICKNESS_IN or 0.), sp.story_height_in(floor))
 
 
 def roof_extension_weight_kip(floor, i, j):
@@ -465,7 +466,7 @@ def concrete_volume_in3(member):
     """Modeled concrete volume of a member: a column over the story height, a beam's full section between its joint faces."""
     design = member.design
     if member.is_column:
-        return design.b_in * design.h_in * sp.STORY_H
+        return design.b_in * design.h_in * sp.story_height_in(member.story_or_floor)
     return design.b_in * design.h_in * beam_clear_span_in(member)
 
 
@@ -574,7 +575,48 @@ def exterior_end_anchorage_inputs(member):
     return result
 
 
-def exterior_end_anchorage(member, layout):
+def _local_mat_hooks(member, inventory, inputs, end, datum):
+    """Ordinary fy hook check for every installed parallel bar in this flange.
+
+    The two exterior face datums can have different embedment. Integrity
+    designation at 1.25fy is a separate floor check on the bottom bars.
+    """
+    from Design.SMRF_Actual_Bar_Development import hook_tension
+    from Design.SMRF_Joint_Mat_Physical import global_mat_placement
+    slab = (sp.SLAB_REINFORCEMENT or {}).get("inputs", {}).get("slab", {})
+    if inventory.get("status") != "pass" or not slab.get("fc_ksi"):
+        return {"status": "unknown", "reason": "Missing physical mat inventory or slab material."}
+    floor = global_mat_placement()["floors"][str(member.story_or_floor)]
+    axis = beam_axis(member)
+    cross = "y" if axis == "x" else "x"
+    footprint = floor["footprint"]
+    right = int(end == "j")
+    extent = (sp.NUM_BAY_X * sp.BAY_X if axis == "x" else sp.NUM_BAY_Y * sp.BAY_Y)
+    half = inputs["perimeter_beam_b_in" if datum == "support_face" else "joint_depth_in"] / 2
+    checks = []
+    for bar in inventory["bars"]:
+        mat = floor["layers"][axis + "_" + bar["face"]]
+        db = bar["db_in"]
+        transverse = bar["global_transverse_coordinate_in"]
+        side = min(transverse - footprint[cross + "_min_in"], footprint[cross + "_max_in"] - transverse) - db/2
+        cover = min(mat["centroid_from_top_in"] - db/2, mat["hook_tail_depth_limit_in"]
+                    + sp.BEAM_CLEAR_COVER_IN - mat["hook_tail_depth_in"])
+        far = mat["hook_vertical_axes_in"][right]
+        available = half + (far - extent if right else -far) + db/2
+        proof = hook_tension(db_in=db, bar_size=bar["bar_size"], fy_ksi=sp.SLAB_FY_KSI,
+                             fc_ksi=min(slab["fc_ksi"], inputs["perimeter_beam_fc_ksi"]),
+                             minimum_hook_spacing_in=mat["minimum_spacing_in"], side_cover_in=side,
+                             top_bottom_cover_in=cover, radius_in=mat["hook_radius_in"],
+                             extension_in=mat["hook_extension_in"], tail_fits=mat["hook_tail_fits"],
+                             available_in=available)
+        checks.append({"id": bar["id"], "status": proof["status"], "available_in": available,
+                       "ldh_required_in": proof.get("ldh_required_in"), "side_cover_in": side,
+                       "minimum_spacing_in": mat["minimum_spacing_in"]})
+    status = min((c["status"] for c in checks), key=("fail", "unknown", "pass").index, default="pass")
+    return {"status": status, "bars": checks}
+
+
+def exterior_end_anchorage(member, layout, inventory=None):
     """{end: record} of the perimeter hook at each exterior end, at both datums (empty without a slab layout).
 
     The support face is the perimeter beam's inner face (embedment: its width less the far cover and hoop); the
@@ -595,6 +637,14 @@ def exterior_end_anchorage(member, layout):
         joint_embedment = (0.5 * inputs["joint_depth_in"] + 0.5 * inputs["perimeter_beam_b_in"] - sp.BEAM_CLEAR_COVER_IN
                            - inputs["perimeter_beam_hoop_db_in"])
         joint = bss.perimeter_slab_bar_anchorage(*common, corner=inputs["corner"], embedment_available_in=joint_embedment)
+        if bss.local_continuous(layout):
+            if inventory is None:
+                from Design.SMRF_Joint_Mat_Physical import member_slab_inventory
+                inventory = member_slab_inventory(member, effective_flange(member))
+            for record in (support, joint):
+                proof = _local_mat_hooks(member, inventory, inputs, end, record["datum"])
+                record["local_hooks"] = proof
+                record["developed"] = record["developed"] and proof["status"] == "pass"
         tag = {"perimeter_beam_group": inputs["perimeter_beam_group"]}
         result[end] = {"support_face": {**support, **tag}, "joint_face": {**joint, **tag}, "rule": ANCHORAGE_RULE,
                        "developed_support_face": support["developed"], "developed_joint_face": joint["developed"],
@@ -635,7 +685,7 @@ def beam_strengths(member, fy_factor=1.0, slab_thickness_in=None):
     family = composite_beam_strengths(beam, {"thickness_in": thickness, "fy_ksi": fy_factor * sp.SLAB_FY_KSI},
                                       layout, None, axis, position, flange={**flange,"member_tag":member.member_tag})
     exterior = exterior_ends(member)
-    by_end = exterior_end_anchorage(member, layout)
+    by_end = exterior_end_anchorage(member, layout, family.get("slab_physical_inventory"))
     if by_end:
         # The record the existing readers take: the support face at the governing exterior end.
         anchorage = next((r["support_face"] for r in by_end.values() if not r["developed_support_face"]),

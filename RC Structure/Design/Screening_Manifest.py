@@ -37,8 +37,10 @@ _CASE_ID = re.compile(r"^case_\d{4}$")
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9_.\-]+$")
 
 
-def _problem_list(manifest, ranges, sites, increment_ft):
+def _problem_list(manifest, ranges, sites, increment_ft, population=None):
     import Structure_Parameters as sp
+    from Geometry_Populations import default_population
+    population = default_population() if population is None else population
     from Model.Analysis_Profile import PROFILES
     problems = []
     if manifest.get("schema") != MANIFEST_SCHEMA:
@@ -63,10 +65,13 @@ def _problem_list(manifest, ranges, sites, increment_ft):
         code = [min(ranges[key]), max(ranges[key])]
         if declared is not None and [float(v) for v in declared] != [float(v) for v in code]:
             problems.append(f"design_basis.{key} is {declared}; the population range is {code}")
-    from Generate_Parameterized_Dataset import MAX_HEIGHT_TO_WIDTH_RATIO, height_to_width_ratio
+    MAX_HEIGHT_TO_WIDTH_RATIO = population.max_height_to_width_ratio
     declared_cap = basis.get("max_height_to_width_ratio")
     if declared_cap is not None and abs(float(declared_cap) - MAX_HEIGHT_TO_WIDTH_RATIO) > 1e-12:
         problems.append(f"design_basis.max_height_to_width_ratio is {declared_cap}; the population cap is {MAX_HEIGHT_TO_WIDTH_RATIO}")
+    declared_sites = basis.get("seismic_sites")
+    if declared_sites is not None and list(declared_sites) != list(sites):
+        problems.append(f"design_basis.seismic_sites is {declared_sites}; the population's sites are {list(sites)}")
     declared_profile = manifest.get("nonlinear_profile") or {}
     if profile_id in PROFILES:
         settings = PROFILES[profile_id]["settings"]
@@ -114,11 +119,11 @@ def _problem_list(manifest, ranges, sites, increment_ft):
                 problems.append(f"{where}: {key} = {value} ft is not a level of the population "
                                 f"({min(ranges[key])}..{max(ranges[key])} ft in {increment_ft}-ft steps)")
         try:
-            ratio = height_to_width_ratio(**{key: case[key] for key in ("num_bay_x", "num_bay_y", "num_floor",
-                                                                        "story_height_ft", "bay_x_width_ft", "bay_y_width_ft")})
+            problems += [f"{where}: {text}" for text in population.ground_story_problems(case)]
+            ratio = population.height_to_width_ratio(case)
             if ratio > MAX_HEIGHT_TO_WIDTH_RATIO + 1e-12:
                 problems.append(f"{where}: height over least plan width {ratio:.2f} exceeds the population cap "
-                                f"{MAX_HEIGHT_TO_WIDTH_RATIO} (user decision 2026-10-14)")
+                                f"{MAX_HEIGHT_TO_WIDTH_RATIO} (user decision {population.cap_decision})")
         except (KeyError, TypeError, ValueError):
             pass
         if case.get("seismic_site") not in sites:
@@ -135,19 +140,21 @@ def _problem_list(manifest, ranges, sites, increment_ft):
 def load_manifest(path):
     """Read and validate a screening manifest; return the launch description. A contradiction raises."""
     import Structure_Parameters as sp
-    from Generate_Parameterized_Dataset import GEOMETRY_INCREMENT_FT, POPULATION_BASIS, RANGES, SEISMIC_SITES
+    from Generate_Parameterized_Dataset import GEOMETRY_INCREMENT_FT
+    from Geometry_Populations import population_of_manifest
     from Model.Analysis_Profile import PROFILES
     path = Path(path).resolve()
     raw = path.read_bytes()
     manifest = json.loads(raw.decode("utf-8"))
-    problems = _problem_list(manifest, RANGES, SEISMIC_SITES, GEOMETRY_INCREMENT_FT)
+    population = population_of_manifest(manifest)
+    problems = _problem_list(manifest, population.ranges, population.seismic_sites, GEOMETRY_INCREMENT_FT, population)
     if problems:
         raise ValueError(f"Screening manifest {path} is not valid for the running code:\n  - " + "\n  - ".join(problems))
     cases = []
     for case in manifest["cases"]:
         entry = {key: case[key] for key in CASE_KEYS}
         entry["geometry_name"] = case["geometry_name"]
-        for key in ("label", "purpose"):
+        for key in ("ground_story_height_ft", "label", "purpose"):
             if key in case:
                 entry[key] = case[key]
         cases.append(entry)
@@ -159,10 +166,10 @@ def load_manifest(path):
         "initial_workers": execution["initial_workers"], "subsequent_max_workers": execution["subsequent_max_workers"],
         "max_section_iter": execution["max_section_iter"], "output_root": execution.get("output_root"),
         "fresh_root_required": bool(execution.get("fresh_root_required")),
-        "design_basis": sp.seismic_design_basis(), "population_basis": POPULATION_BASIS,
+        "design_basis": sp.seismic_design_basis(), "population_basis": population.basis,
         "sampling": {"method": "explicit_manifest_cases_v1", "seed": None,
                      "selection": "the cases listed in the manifest, in manifest order; not sampled",
-                     "bounds": {key: [min(values), max(values)] for key, values in RANGES.items()},
+                     "bounds": {key: [min(values), max(values)] for key, values in population.ranges.items()},
                      "discrete_mapping": f"every case lies on the population grid ({GEOMETRY_INCREMENT_FT}-ft length steps, integer counts)",
                      "manifest_sha256": hashlib.sha256(raw).hexdigest()},
         "status_in_manifest": manifest.get("status"), "scope": manifest.get("scope"),
@@ -220,7 +227,8 @@ def design_overview(record):
     return {
         "geometry": {**geometry, "bay_x_ft": None if geometry.get("bay_x_in") is None else geometry["bay_x_in"] / 12.0,
                      "bay_y_ft": None if geometry.get("bay_y_in") is None else geometry["bay_y_in"] / 12.0,
-                     "story_h_ft": None if geometry.get("story_h_in") is None else geometry["story_h_in"] / 12.0},
+                     "story_h_ft": None if geometry.get("story_h_in") is None else geometry["story_h_in"] / 12.0,
+                     **({"ground_story_h_ft": geometry["ground_story_h_in"] / 12.0} if "ground_story_h_in" in geometry else {})},
         "hazard": {key: seismic.get(key) for key in ("site_label", "sds", "sd1", "s1", "r")},
         "design_basis": {"risk_category": seismic.get("risk_category"), "importance_factor": seismic.get("importance_factor"),
                          "drift": {key: (basis.get("drift") or {}).get(key) for key in (

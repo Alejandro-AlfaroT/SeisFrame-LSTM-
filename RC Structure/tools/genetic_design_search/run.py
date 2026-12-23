@@ -25,6 +25,11 @@ its plan must resolve on the seed's floors; the configuration it implies enters 
 status, asserted flag and identity sha256 the generation_v3 basis, so the cache, the registry and a resume follow it.
 Without it the run keeps the unreviewed
 defaults (single-mesh slab actions, nothing asserted). --plan-only prints the request with the profile's summary.
+
+``--design-objective staged_design_objective_v1`` (generation_v3 with --grouping system_three_story_corner_v1;
+Design.Genetic_Objective) keeps the first accepted design and goes on: the strong-column and axial targets, then the
+practical alternatives around the designs that meet them, until the sweep is complete or a limit is reached. Its limits
+default to 128 evaluations, 42 generations and 86400 s, with a saved comparison at 96 evaluations.
 """
 from __future__ import annotations
 
@@ -42,6 +47,8 @@ for path in (RC_DIR, RC_DIR / "Data_Generation"):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
+from Design import ACI_Edition as aci
+
 ENGINES = ("heuristic_v2", "generation_v3")
 # Options of one engine only: None means "not given", so the other engine can refuse it. The generation_v3 names
 # are chosen so that no heuristic_v2 option, full or abbreviated as the earlier runner accepted it, changes meaning.
@@ -56,11 +63,16 @@ V3_ONLY = {"offspring_per_generation": None, "proposal_budget": 400, "max_wall_s
            "jump_max_sections": 8, "jump_max_seconds": 15.0, "jump_partial_tolerance": .02, "jump_min_gain": .02,
            "preferred_severe_utilization": 1.25, "preferred_share": .80, "drift_jumps": "none",
            "selection_policy": "seisframe_ga_selection_v2", "cycle_repair": "none", "joint_route": "core_only",
-           "beam_companion": "none", "column_order": "both_offered_v1"}
+           "beam_companion": "none", "column_order": "both_offered_v1", "weak_story": "none", "design_objective": "none",
+           "objective_corner_cap": 2.0, "objective_reinforcement": "upper", "objective_checkpoint": 96}
+# The per-design limits agreed on 2026-12-15 for a run under a design objective; a given option replaces its own.
+OBJECTIVE_LIMITS = {"max_evaluations": 128, "max_generations": 42, "max_wall_seconds": 86400.0}
 EXIT_ERROR_BOUND = 3                      # generation_v3 stopped at its evaluation-error bound (see the first error)
 
 
 def parser():
+    from Design.SMRF_Staggered_Laps import CHOICES as LAP_CHOICES, METHOD as STAGGERED_LAPS
+    from Design.Story_Strength_Choice import METHODS as TOP_COLUMN_BARS
     from Design.Grouped_Runner import GROUPINGS, DEFAULT_GROUPING
     from Design.Genetic_Generation import INITIALIZATION_POLICIES
     from Design.Genetic_Jumps import POLICIES as JUMP_POLICIES
@@ -68,6 +80,19 @@ def parser():
     from Design.Genetic_Population import SELECTION_POLICIES as SURVIVAL_POLICIES
     result = argparse.ArgumentParser(description=__doc__)
     result.add_argument("--engine", choices=ENGINES, default="heuristic_v2")
+    result.add_argument("--aci-edition", choices=aci.EDITIONS, default=aci.LEGACY,
+                        help="Concrete checks. Use 318-25 for the redesign pilot with US errata 2026-09-24. "
+                             "Default 318-19 preserves the historical methodology.")
+    result.add_argument("--slab-placement", choices=(aci.LOCAL_PLACEMENT,), default=None,
+                        help="Allow locally repositioned and supplemental continuous slab bars on the 318-25 grouped path.")
+    result.add_argument("--beam-laps", choices=(STAGGERED_LAPS,), default=None,
+                        help="Stagger the beam laps along the span on the 318-25 grouped path. Default: the current laps.")
+    result.add_argument("--beam-lap-choice", action="append", choices=tuple(LAP_CHOICES), default=None, metavar="CHOICE",
+                        help="An open code reading the staggered laps may use, one per flag; every one is off by default: "
+                             + "; ".join(f"{name} ({text})" for name, text in LAP_CHOICES.items()).replace("%", "%%"))
+    result.add_argument("--top-column-bars", choices=TOP_COLUMN_BARS, default=None,
+                        help="Choose the bars of the top frame columns with the strength of the story below the top in view "
+                             "(ASCE 7-22 12.3.3; meant for Seismic Design Categories E and F). Default: the choice does not read it.")
     source = result.add_mutually_exclusive_group(required=True)
     source.add_argument("--manifest", type=Path, help="Existing screening manifest")
     source.add_argument("--case-file", type=Path, help="JSON object describing one case")
@@ -94,7 +119,7 @@ def parser():
                              "role_concrete_grades_v2 (columns 6-10 ksi, one grade per floor on 6-8 ksi, gravity "
                              "columns 4-8 ksi; the beam seed must then be on the 6-8 ksi ladder)")
     result.add_argument("--population-size", type=int, default=None, help="heuristic_v2: 8; generation_v3: 4")
-    result.add_argument("--max-evaluations", type=int, default=24)
+    result.add_argument("--max-evaluations", type=int, default=None, help="24; 128 under a design objective")
     result.add_argument("--max-generations", type=int, default=None,
                         help="heuristic_v2: offspring generations after the initial population (10); generation_v3: 6")
     result.add_argument("--random-seed", type=int, default=20261030)
@@ -166,6 +191,22 @@ def parser():
                              "a higher concrete grade left; the drift and stability route is untouched) or "
                              "grade_first_v2 (v1, and a threading blockage at a column short of its own strength "
                              "raises that column's grade before it grows)")
+    result.add_argument("--weak-story", choices=("none", "top_columns_down_v1"), default=None,
+                        help="generation_v3: none (default) or top_columns_down_v1 (where the story below the top is weaker "
+                             "than ASCE 7-22 12.3.3.1 permits, propose the next two smaller sizes of the top frame columns; "
+                             "meant for Seismic Design Categories E and F)")
+    result.add_argument("--design-objective", choices=("none", "staged_design_objective_v1"), default=None,
+                        help="generation_v3: none (default) or staged_design_objective_v1 (keep the first accepted design, "
+                             "meet the strong-column and axial targets, then compare practical alternatives; needs "
+                             "--grouping system_three_story_corner_v1 and no accepted-design target)")
+    result.add_argument("--objective-corner-cap", type=float, default=None,
+                        help="generation_v3, design objective: the trial upper limit of the corner strong-column ratio (2.0; "
+                             "provisional, a research target and not a code limit)")
+    result.add_argument("--objective-reinforcement", choices=("upper", "central", "off"), default=None,
+                        help="generation_v3, design objective: the reinforcement preference among designs with equal form "
+                             "counts (upper: the excess over the family's P90 steel ratio)")
+    result.add_argument("--objective-checkpoint", type=int, default=None,
+                        help="generation_v3, design objective: the evaluation count at which its state is saved (96)")
     result.add_argument("--jump-target-dcr", type=float, default=None,
                         help="generation_v3, demand_sized_v1: the DCR a jump is sized to on frozen demand (0.85)")
     result.add_argument("--jump-max-sections", type=int, default=None,
@@ -243,6 +284,12 @@ def engine_options(args):
     for key, default in own.items():
         if getattr(args, key, None) is None:
             setattr(args, key, default)
+    if args.engine == "generation_v3" and args.design_objective != "none":
+        for key, limit in OBJECTIVE_LIMITS.items():
+            if getattr(args, key, None) is None:
+                setattr(args, key, limit)
+    if getattr(args, "max_evaluations", None) is None:
+        args.max_evaluations = 24
     if args.population_size is None:
         args.population_size = 8 if args.engine == "heuristic_v2" else 4
     if args.max_generations is None:
@@ -274,12 +321,20 @@ def generation_config(args):
         preferred_severe_utilization=option("preferred_severe_utilization"), preferred_share=option("preferred_share"),
         drift_jump_policy=option("drift_jumps"), selection_policy=option("selection_policy"),
         cycle_repair_policy=option("cycle_repair"), joint_route_policy=option("joint_route"),
-        beam_companion_policy=option("beam_companion"), column_order_policy=option("column_order"))
+        beam_companion_policy=option("beam_companion"), column_order_policy=option("column_order"),
+        weak_story_policy=option("weak_story"),
+        design_objective=option("design_objective"), objective_corner_cap=option("objective_corner_cap"),
+        objective_reinforcement=option("objective_reinforcement"), objective_checkpoint=option("objective_checkpoint"))
     config.validate()
     return config
 
 
 def prepare(args):
+    with aci.use(getattr(args, "aci_edition", aci.LEGACY)):
+        return _prepare(args)
+
+
+def _prepare(args):
     from Design import Design_Driver as driver, Genetic_Search as ga, Grouped_Record as gr
     from Design.Config import BEAM_PRACTICAL_RATIO_AUTHORIZED_MAX, DesignConfig, with_beam_practical_ratio
     from Design.Screening_Manifest import load_manifest
@@ -366,6 +421,12 @@ def prepare(args):
                                                      "default": cfg.demands.stability_beta_basis}
         cfg = _replace_policy(cfg, demands=_replace_policy(cfg.demands, stability_beta_basis=declared_stability))
     declared_joints = getattr(args, "gravity_joint_basis", None)
+    if aci.is_2025():
+        from Design.SMRF_Capacity_Design import GRAVITY_JOINT_CHAPTER_15_TABLE
+        if declared_joints not in (None, GRAVITY_JOINT_CHAPTER_15_TABLE):
+            raise ValueError("318-25 requires the Chapter 15 gravity joint basis")
+        declared_joints = GRAVITY_JOINT_CHAPTER_15_TABLE
+        aci.check_floor_path(cfg)
     if declared_joints is not None and declared_joints != cfg.capacity.gravity_joint_strength_basis:
         # The strength basis of the gravity joint directions of this run (2026-11-14), recorded with the other
         # configuration overrides before the evaluation identity is taken.
@@ -400,6 +461,29 @@ def prepare(args):
         overrides["demands.lateral_design_basis"] = {"value": declared_lateral,
                                                      "default": cfg.demands.lateral_design_basis}
         cfg = _replace_lateral(cfg, demands=_replace_lateral(cfg.demands, lateral_design_basis=declared_lateral))
+    if getattr(args, "slab_placement", None) is not None:
+        from dataclasses import replace
+        overrides = dict(overrides or {})
+        overrides["floor_analysis.slab_placement"] = {"value": args.slab_placement, "default": None}
+        cfg = replace(cfg, floor_analysis=replace(cfg.floor_analysis, slab_placement=args.slab_placement))
+        aci.check_floor_path(cfg)
+    lap_method, lap_choices = getattr(args, "beam_laps", None), getattr(args, "beam_lap_choice", None)
+    if lap_method is not None or lap_choices:
+        # The staggered beam laps and the open choices of this run (2026-12-21), recorded with the other overrides.
+        from dataclasses import replace
+        from Design.SMRF_Staggered_Laps import CHOICES as LAP_CHOICES
+        ordered = tuple(name for name in LAP_CHOICES if name in (lap_choices or ()))
+        overrides = dict(overrides or {})
+        overrides["capacity.beam_lap_method"] = {"value": lap_method, "default": None}
+        overrides["capacity.beam_lap_choices"] = {"value": list(ordered), "default": []}
+        cfg = replace(cfg, capacity=replace(cfg.capacity, beam_lap_method=lap_method, beam_lap_choices=ordered))
+        aci.check_floor_path(cfg)
+    if getattr(args, "top_column_bars", None) is not None:
+        # The choice of the top column bars of this run (2026-12-22), recorded with the other overrides.
+        from dataclasses import replace
+        overrides = dict(overrides or {})
+        overrides["rebar.top_column_bars"] = {"value": args.top_column_bars, "default": None}
+        cfg = replace(cfg, rebar=replace(cfg.rebar, top_column_bars=args.top_column_bars))
     grouping = mg.default_system_policy(case.get("seismic_site")) if args.grouping == "auto" else args.grouping
     state, seed = gr.seed_from_sections(args.seed_column, args.seed_beam, policy_id=grouping,
                                         gravity_column=getattr(args, "seed_gravity_column", None),
@@ -441,6 +525,8 @@ def prepare(args):
         "runner_sha256": file_sha256(Path(__file__)),
         "grouping": mg.policy_of(grouping), "seed": seed, "seed_state": state.to_record(),
     }
+    if aci.is_2025():
+        request["design_basis"] = aci.basis()
     if overrides is not None:
         request["design_config_overrides"] = overrides
     if args.engine == "heuristic_v2":
@@ -452,6 +538,9 @@ def prepare(args):
         from Design import Genetic_Generation as gen, Grouped_Design  # noqa: F401 -- loaded before the sources are hashed
         import Structure_Parameters as sp
         config = generation_config(args)
+        if config.design_objective != "none":
+            from Design import Genetic_Objective
+            Genetic_Objective.require_grouping(state.policy_id)
         policy = config
         request.update(version=gen.VERSION, generation_config=asdict(config),
                        basis=generation_basis(request, state, sp, config, cfg), loaded_sources_sha256=loaded_sources())
@@ -487,19 +576,51 @@ def generation_basis(request, state, sp, config=None, cfg=None):
     from Design import Code_Check_Contract as contract, Grouped_Design as gd
     evidence = request.get("design_evidence") or {}
     basis = {"evaluation_identity_sha256": request["evaluation_identity"]["sha256"],
-             "evaluation_version": gd.EVALUATION_VERSION, "contract_version": contract.CONTRACT_VERSION,
+             "evaluation_version": gd.EVALUATION_VERSION, "contract_version": contract.contract_version(),
              "case": request["case"], "profile": request["profile"], "grouping": request["grouping"]["id"],
              "seed_state_identity": state.identity(), "longitudinal_fy_ksi": sp.FY_KSI,
              "design_evidence": {k: evidence.get(k) for k in ("schema", "profile_id", "kind", "review_status", "asserted",
                                                               "identity_sha256", "procedure_status",
                                                               "procedure_identity_sha256")}}
+    if aci.is_2025():
+        basis["design_basis"] = aci.basis()
     if config is not None:
         from Design import Genetic_Generation as gen
         basis["proposal_policy"] = gen.proposal_policy(config, cfg)
     return basis
 
 
+def _validate_prepared_basis(request, cfg, engine):
+    """Public engine entry points can be called after prepare() has restored the caller's edition."""
+    expected = aci.basis() if aci.is_2025() else None
+    identity = request.get("evaluation_identity") or {}
+    if (request.get("design_basis") != expected or
+            (identity.get("policy") or {}).get("design_basis") != expected):
+        raise ValueError("The request and evaluation identity must match the selected ACI edition and errata")
+    if engine == "generation_v3":
+        from Design import Code_Check_Contract as contract
+        basis = request.get("basis") or {}
+        if (basis.get("design_basis") != expected or
+                (aci.is_2025() and (basis.get("contract_version") != contract.contract_version() or
+                                    basis.get("evaluation_identity_sha256") != identity.get("sha256")))):
+            raise ValueError("The generation basis does not match the selected ACI edition and evaluation identity")
+    if aci.is_2025():
+        from Design.SMRF_Capacity_Design import GRAVITY_JOINT_CHAPTER_15_TABLE
+        aci.check_floor_path(cfg)
+        if cfg.capacity.gravity_joint_strength_basis != GRAVITY_JOINT_CHAPTER_15_TABLE:
+            raise ValueError("318-25 requires the Chapter 15 gravity joint basis")
+        body = {k: v for k, v in request.items() if k != "sha256"}
+        if request.get("engine") != engine or hashlib.sha256(dump(body).encode("utf-8")).hexdigest() != request.get("sha256"):
+            raise ValueError("The prepared 318-25 request or engine changed before execution")
+
+
 def run_v2(args, state, cfg, policy, request):
+    with aci.use(getattr(args, "aci_edition", aci.LEGACY)):
+        _validate_prepared_basis(request, cfg, "heuristic_v2")
+        return _run_v2(args, state, cfg, policy, request)
+
+
+def _run_v2(args, state, cfg, policy, request):
     from Design import Genetic_Search as ga
     out = args.output_dir.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -539,6 +660,12 @@ def directory_refusal(kind, out):
 
 
 def run_v3(args, state, cfg, config, request):
+    with aci.use(getattr(args, "aci_edition", aci.LEGACY)):
+        _validate_prepared_basis(request, cfg, "generation_v3")
+        return _run_v3(args, state, cfg, config, request)
+
+
+def _run_v3(args, state, cfg, config, request):
     """Exit codes: 0 the search stopped (any stop reason; see result.json), 1 the controller raised (error.json) or
     releasing the lease failed after the run finished (result.json holds the run, no error.json is written),
     EXIT_ERROR_BOUND the search stopped at its evaluation-error bound (the first error is printed).
@@ -592,6 +719,11 @@ def run_v3(args, state, cfg, config, request):
 
 
 def run(args):
+    with aci.use(getattr(args, "aci_edition", aci.LEGACY)):
+        return _run(args)
+
+
+def _run(args):
     state, cfg, policy, request = prepare(args)
     if args.plan_only:
         print(dump(request), end="")

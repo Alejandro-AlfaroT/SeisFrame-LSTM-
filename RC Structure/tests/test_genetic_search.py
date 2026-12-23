@@ -14,6 +14,7 @@ import contract_fixture as cf
 import grouped_fixture as gf
 import Structure_Parameters as sp
 from Design import Concrete_Grades as cg, Genetic_Search as ga, Grouped_Record as gr, Grouped_Search as gs
+from Design.Config import DesignConfig
 from Model import Member_Groups as mg
 from test_grouped_search import Stub
 
@@ -25,6 +26,7 @@ class GeneticSearch(unittest.TestCase):
         common = set(gs.beam_rungs("beam_x")) & set(gs.beam_rungs("beam_y"))
         self.beam = min(common, key=lambda r: abs(r[0] - 16) + abs(r[1] - 30))
         self.seed, _ = gr.seed_from_sections((26, 26, 6), (*self.beam, 5), policy_id="system_three_story_v1")
+        self.cfg = DesignConfig()
         self.space = ga.DesignSpace(self.seed)
 
     def tearDown(self):
@@ -32,7 +34,7 @@ class GeneticSearch(unittest.TestCase):
 
     def run_search(self, stub=None, **kwargs):
         stub = stub or Stub(lambda s: True)
-        return ga.search(self.seed, None, evaluator=stub.evaluate, verbose=False, **kwargs)
+        return ga.search(self.seed, self.cfg, evaluator=stub.evaluate, verbose=False, **kwargs)
 
     def test_budget_reproducibility_unique_evaluations_and_crossover(self):
         policy = ga.GeneticPolicy(population_size=4, max_evaluations=12, max_generations=8,
@@ -155,10 +157,12 @@ class GeneticSearch(unittest.TestCase):
         starts = []
         def evaluate(state, *args, **kwargs):
             starts.append({k: getattr(sp, k) for k in keys})
+            # Build the contract rows with valid slab settings, then leave the caller a dirty environment.
+            record = stub.evaluate(state, *args, **kwargs)
             for k in keys:
                 setattr(sp, k, 99)
-            return stub.evaluate(state, *args, **kwargs)
-        ga.search(self.seed, None, evaluator=evaluate, policy=ga.GeneticPolicy(max_evaluations=3), verbose=False)
+            return record
+        ga.search(self.seed, self.cfg, evaluator=evaluate, policy=ga.GeneticPolicy(max_evaluations=3), verbose=False)
         self.assertEqual(starts, [original] * 3)
         self.assertEqual({k: getattr(sp, k) for k in keys}, original)
         def broken(*args, **kwargs):
@@ -168,7 +172,7 @@ class GeneticSearch(unittest.TestCase):
             log = Path(tmp) / "candidates.jsonl"
             with mg.installed(self.seed):
                 with self.assertRaisesRegex(RuntimeError, "controlled solver error"):
-                    ga.search(self.seed, None, evaluator=broken, log_path=log, verbose=False)
+                    ga.search(self.seed, self.cfg, evaluator=broken, log_path=log, verbose=False)
                 self.assertEqual(mg.active().identity(), self.seed.identity())
             self.assertEqual(json.loads(log.read_text())["decision"], "evaluation_error")
         self.assertEqual({k: getattr(sp, k) for k in keys}, original)
@@ -196,7 +200,7 @@ class GeneticSearch(unittest.TestCase):
             concrete, steel = next(values)
             raw["quantities"].update(concrete_total_in3=concrete, total_steel_in3=steel, frame_steel_in3=steel)
             return raw
-        result = ga.search(self.seed, None, evaluator=evaluate,
+        result = ga.search(self.seed, self.cfg, evaluator=evaluate,
                            policy=ga.GeneticPolicy(max_evaluations=4, heuristic_probability=0), verbose=False)
         self.assertEqual(result["representative"]["candidate_index"], 4)
         self.assertEqual({c["candidate_index"] for c in result["pareto_candidates"]}, {2, 3, 4})

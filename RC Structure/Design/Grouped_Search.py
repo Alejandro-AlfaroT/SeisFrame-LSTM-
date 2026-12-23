@@ -52,11 +52,12 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import Structure_Parameters as sp
+from Design import ACI_Edition as aci
 from Design import Concrete_Grades as cg
 from Design import Grouped_Design as gd
 from Design import Group_Selection as selection
 from Design.Section_Design import (BEAM_CONCRETE_STRENGTHS_KSI, COLUMN_CONCRETE_STRENGTHS_KSI, COLUMN_SIZES_IN,
-                                   beam_ladder)
+                                   beam_geometry_clause, beam_ladder, beam_minimum_width_in, centered_beam_projection_in)
 from Model import Member_Groups as mg
 from Model import Member_Properties as mp
 
@@ -271,12 +272,16 @@ def _dominating_rung(member_type, b, h):
     return fits[0] if fits else None
 
 
+# The gravity tie each special-frame tie may not be smaller than (decision D6, 2026-10-16).
+COUPLED_TIES = {"sfrs_column": "gravity_column", mg.CORNER_COLUMN_TIE: "gravity_column", "sfrs_beam": "gravity_beam"}
+
+
 def system_coupling_problem(state, gid, size):
     """Why an SFRS tie may not take ``size`` beside the gravity tie, or None; nothing under the band policy."""
     tie = state.tie_of(gid)
-    if tie is None or mg.tie_kind(tie) not in ("sfrs_column", "sfrs_beam"):
+    if tie is None or mg.tie_kind(tie) not in COUPLED_TIES:
         return None
-    other = state.tie_designs().get(state.related_tie(tie, "gravity_column" if mg.tie_kind(tie) == "sfrs_column" else "gravity_beam"))
+    other = state.tie_designs().get(state.related_tie(tie, COUPLED_TIES[mg.tie_kind(tie)]))
     if other is None:
         return None
     if size[0] < other.b_in - 1e-9 or size[1] < other.h_in - 1e-9:
@@ -293,10 +298,10 @@ def enforce_system_coupling(state):
         return state, changes
     for tie in sorted(designs):
         family = mg.tie_kind(tie)
-        if family not in ("sfrs_column", "sfrs_beam"):
+        if family not in COUPLED_TIES:
             continue
         sfrs = state.tie_designs()[tie]
-        gravity = state.tie_designs().get(state.related_tie(tie, family.replace('sfrs_', 'gravity_')))
+        gravity = state.tie_designs().get(state.related_tie(tie, COUPLED_TIES[family]))
         if gravity is None or (gravity.b_in <= sfrs.b_in + 1e-9 and gravity.h_in <= sfrs.h_in + 1e-9):
             continue
         b, h = max(sfrs.b_in, gravity.b_in), max(sfrs.h_in, gravity.h_in)
@@ -410,6 +415,16 @@ def enforce_banded_section_order(state):
     raise mg.GroupedStateError("The hard section-size envelope and system coupling did not settle.")
 
 
+def beam_end_projections(beam):
+    """Projection and limit at both installed joint cores, in the member's local axes."""
+    axis = mp.beam_axis(beam)
+    k, i, j = beam.story_or_floor, beam.grid_i, beam.grid_j
+    for gi, gj in (((i, j), (i + 1, j)) if axis == "x" else ((i, j), (i, j + 1))):
+        along_x, along_y = mp.joint_core_dimensions(k, gi, gj)
+        depth, width = (along_x, along_y) if axis == "x" else (along_y, along_x)
+        yield centered_beam_projection_in(beam.design.b_in, width, depth)
+
+
 def beam_size_problem(state, gid, size):
     """Why a beam group may not take ``size`` between its own end columns and over the slab, or None."""
     trial = resized(state, gid, size)
@@ -418,17 +433,26 @@ def beam_size_problem(state, gid, size):
         if problems:
             return problems[0]
     b, h = size
-    if b < min(0.3 * h, 10.0):
-        return f"width {b:g} in is below min(0.3 h, 10 in) (ACI 318-19 18.6.2.1(b))"
+    if b < beam_minimum_width_in(h):
+        gravity = aci.is_2025() and mg.is_system_policy(trial.policy_id) and trial.system_of(gid) == mg.SYSTEM_GRAVITY
+        rule = "max" if aci.is_2025() else "min"
+        return f"width {b:g} in is below {rule}(0.3 h, 10 in) ({beam_geometry_clause('b', gravity=gravity)})"
     with mg.installed(trial):
         for group in _tied_groups(trial, gid):                   # every group of the tie takes the size
             design = trial.designs[group]
+            gravity = aci.is_2025() and mg.is_system_policy(trial.policy_id) and trial.system_of(group) == mg.SYSTEM_GRAVITY
             d = h - mp.longitudinal_cover_in(design)
             for tag in trial.groups[group]["member_tags"]:
                 member = trial.member(tag)
                 clear = mp.beam_clear_span_in(member)
                 if clear < 4.0 * d:
-                    return f"clear span {clear:g} in of member {tag} is below 4 d = {4.0 * d:g} in (ACI 318-19 18.6.2.1(a))"
+                    return (f"clear span {clear:g} in of member {tag} is below 4 d = {4.0 * d:g} in "
+                            f"({beam_geometry_clause('a', gravity=gravity)})")
+                if aci.is_2025() and not gravity:
+                    for projection, limit in beam_end_projections(member):
+                        if projection > limit:
+                            return (f"projection {projection:g} in of member {tag} exceeds {limit:g} in "
+                                    f"({beam_geometry_clause('c')})")
     if sp.SLAB_THICKNESS_IN is not None and h <= sp.SLAB_THICKNESS_IN:
         return "no deeper than the slab"
     return None
@@ -605,7 +629,7 @@ def reduction_order(state):
     under the system policy: the perimeter columns, the interior columns, the perimeter beams, the interior beams)."""
     ties = state.ties()
     if ties:
-        families = ("sfrs_column", "gravity_column", "sfrs_beam", "gravity_beam")
+        families = ("sfrs_column", mg.CORNER_COLUMN_TIE, "gravity_column", "sfrs_beam", "gravity_beam")
         names = sorted(ties,key=lambda t:(-min(state.groups[ties[t][0]]['stories_or_floors']),families.index(mg.tie_kind(t))))
         return [ties[name][0] for name in names]
     bands = sorted({g["band"] for g in state.groups.values()}, reverse=True)

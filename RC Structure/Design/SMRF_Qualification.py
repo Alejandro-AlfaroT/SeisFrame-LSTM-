@@ -511,6 +511,10 @@ def _apply_capacity_design_evidence(record, checks, evidence):
 
 
 def qualify_design(record):
+    from Design import ACI_Edition as aci
+    policy = (record.get("request_identity") or {}).get("policy") or {}
+    if aci.is_2025() or policy.get("design_basis") is not None:
+        raise ValueError("Uniform design qualification cannot certify the grouped ACI 318-25 pilot")
     inputs = detailing_inputs(record)
     checks = evaluate_detailing(inputs)
     checks.extend(reinforcement_consistency_checks(record))

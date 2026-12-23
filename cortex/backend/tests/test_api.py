@@ -14,6 +14,24 @@ def test_writes_require_the_client_header(settings) -> None:
         assert bare.get("/api/stats").status_code == 200  # reads are fine
 
 
+def test_built_page_is_revalidated_but_hashed_assets_are_not(tmp_path) -> None:
+    from cortex_server.config import Settings
+
+    dist = tmp_path / "dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text('<script src="/assets/app-abc123.js"></script>', encoding="utf-8")
+    (dist / "assets" / "app-abc123.js").write_text("console.log(1)", encoding="utf-8")
+    settings = Settings(db_path=tmp_path / "c.db", backup_dir=tmp_path / "b", frontend_dist=dist)
+    with TestClient(create_app(settings)) as c:
+        for path in ("/", "/records/some-id", "/index.html"):
+            r = c.get(path)
+            assert r.status_code == 200 and "app-abc123.js" in r.text
+            assert r.headers["cache-control"] == "no-cache"
+        asset = c.get("/assets/app-abc123.js")
+        assert asset.status_code == 200
+        assert "no-cache" not in asset.headers.get("cache-control", "")
+
+
 def test_foreign_host_header_is_rejected(client) -> None:
     assert client.get("/api/health", headers={"Host": "evil.example"}).status_code == 400
 

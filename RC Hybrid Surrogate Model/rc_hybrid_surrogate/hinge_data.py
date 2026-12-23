@@ -56,6 +56,7 @@ class Graph:
     spring_joint: np.ndarray      # (springs,) node index of the spring's joint
     spring_far: np.ndarray        # (springs,) node index of the far end of the spring's member
     spring_class: np.ndarray      # (springs,) index into SPRING_CLASSES
+    spring_story: np.ndarray      # (springs,) zero-based story of a column or floor of a beam
     spring_gravity_ratio: np.ndarray
     floor_node: np.ndarray        # (floors,) node index of each floor node
     floor_elevation: np.ndarray   # (floors,) in
@@ -171,6 +172,10 @@ def build_graph(design, blocks=("base", "members"), modal_slots=None):
     far = np.where(joint == member_i[row], member_j[row], member_i[row])
     if np.any((joint != member_i[row]) & (joint != member_j[row])):
         raise DataError(f"{design.design_id}: a spring's joint is not an end of its member")
+    # Both ends of a column use the story it spans, even when the lower joint is at the base.
+    level = a["spring_level"]
+    if not np.array_equal(level, a["member_level"][row]) or not np.isin(level, np.arange(1, floors + 1)).all():
+        raise DataError(f"{design.design_id}: spring_level must match the member's level in 1..{floors}")
     is_column = a["spring_member_type"] == hs.MEMBER_TYPES.index("column")
     is_gravity = a["spring_system"] == hs.SYSTEMS.index("gravity")
     period_x, period_y = _periods(design)
@@ -183,6 +188,7 @@ def build_graph(design, blocks=("base", "members"), modal_slots=None):
         design_id=design.design_id, node_x=node_x, edge_index=edge_index.astype(np.int64), edge_attr=edge_attr,
         spring_x=table[:, keep], spring_names=tuple(names[k] for k in keep), spring_joint=joint.astype(np.int64),
         spring_far=far.astype(np.int64), spring_class=(2 * is_column + is_gravity).astype(np.int64),
+        spring_story=level.astype(np.int64) - 1,
         spring_gravity_ratio=hs.gravity_ratio(design).astype(np.float32),
         floor_node=np.arange(grid_nodes, grid_nodes + floors, dtype=np.int64),
         floor_elevation=story * np.arange(1, floors + 1, dtype=np.float64), global_x=global_x, spring_present=present,
@@ -251,12 +257,23 @@ def standardise(graph, statistics):
     return spring.astype(np.float32), edge.astype(np.float32), global_x.astype(np.float32)
 
 
+def graph_tensors(graph, statistics):
+    """Static model inputs shared by training and inference. Routing indices stay unstandardised."""
+    spring, edge, global_x = standardise(graph, statistics)
+    t = torch.from_numpy
+    return {"node_x": t(graph.node_x), "edge_index": t(graph.edge_index), "edge_attr": t(edge), "spring_x": t(spring),
+            "spring_joint": t(graph.spring_joint), "spring_far": t(graph.spring_far),
+            "spring_class": t(graph.spring_class), "spring_story": t(graph.spring_story),
+            "spring_gravity_ratio": t(graph.spring_gravity_ratio), "floor_node": t(graph.floor_node),
+            "global_x": t(global_x)}
+
+
 class HingeDataset(torch.utils.data.Dataset):
     """One item per (design folder, run id): the design's graph and the run's sequences, as tensors.
 
     Keys of an item: design_id, run_id, event; node_x, edge_index, edge_attr, spring_x, spring_joint, spring_far,
-    spring_class, spring_gravity_ratio, spring_backbone (springs, 6; hinge_sample.BACKBONE_FIELDS, read by the loss's
-    IMK terms only, never a model input), floor_node, global_x; ground_motion (rows, 2 * samples) in g; intensity (2,)
+    spring_class, spring_story, spring_gravity_ratio, spring_backbone (springs, 6; hinge_sample.BACKBONE_FIELDS,
+    read by the loss's IMK terms only), floor_node, global_x; ground_motion (rows, 2 * samples) in g; intensity (2,)
     peak ground acceleration in g; moment_ratio and plastic (rows, springs); floor_drift (rows, floors, 2) in percent
     of the floor's elevation, NaN where not recorded.
     """
@@ -282,15 +299,8 @@ class HingeDataset(torch.utils.data.Dataset):
     def _static_tensors(self, folder):
         if folder not in self._static:
             _design, graph = self.design(folder)
-            spring, edge, global_x = standardise(graph, self.statistics)
-            self._static[folder] = {
-                "node_x": torch.from_numpy(graph.node_x), "edge_index": torch.from_numpy(graph.edge_index),
-                "edge_attr": torch.from_numpy(edge), "spring_x": torch.from_numpy(spring),
-                "spring_joint": torch.from_numpy(graph.spring_joint), "spring_far": torch.from_numpy(graph.spring_far),
-                "spring_class": torch.from_numpy(graph.spring_class),
-                "spring_gravity_ratio": torch.from_numpy(graph.spring_gravity_ratio),
-                "spring_backbone": torch.from_numpy(graph.spring_backbone),
-                "floor_node": torch.from_numpy(graph.floor_node), "global_x": torch.from_numpy(global_x)}
+            self._static[folder] = {**graph_tensors(graph, self.statistics),
+                                    "spring_backbone": torch.from_numpy(graph.spring_backbone)}
         return self._static[folder]
 
     def __getitem__(self, item):

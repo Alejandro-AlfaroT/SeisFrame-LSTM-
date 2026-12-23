@@ -19,12 +19,13 @@ CASE = {"case_id": "case_9002", "num_bay_x": 2, "num_bay_y": 1, "num_floor": 2, 
         "bay_x_width_ft": 15, "bay_y_width_ft": 15, "seismic_site": "sdc_d_low",
         "geometry_name": "fixture_bx2_by1_s2_sh12ft_bwx15ft_bwy15ft_sdc_d_low"}
 PROBE_DATE = "2026-10-02"
-SEED = ["--seed-column", "20", "20", "5", "--seed-beam", "14", "20", "4"]
 
 
-def run(out_dir, *extra, feasibility=3, reduction=2, stages=("design", "gravity_modal")):
+def run(out_dir, *extra, column=(20, 20, 5), beam=(14, 20, 4), feasibility=3, reduction=2,
+        stages=("design", "gravity_modal")):
     command = [sys.executable, str(RC_DIR / "Design" / "Grouped_Runner.py"), "--case-json", json.dumps(CASE), "--profile", V2,
-               "--probe-assertions", "--probe-date", PROBE_DATE, *SEED,
+               "--probe-assertions", "--probe-date", PROBE_DATE,
+               "--seed-column", *map(str, column), "--seed-beam", *map(str, beam),
                "--max-feasibility-trials", str(feasibility), "--max-reduction-trials", str(reduction),
                "--stages", *stages, *(["--output-dir", str(out_dir)] if out_dir is not None else []), *extra]
     return subprocess.run(command, cwd=str(RC_DIR), capture_output=True, text=True, timeout=1800)
@@ -104,9 +105,15 @@ class RunnerFixture(unittest.TestCase):
         self.assertFalse(self.result["production_acceptance"]["accepted"])
         self.assertFalse(self.result["production_acceptance"]["generation_release_ready"])
         self.assertFalse(self.result["implementation_tests"]["run_here"])
-        open_items = self.result["not_evaluated_ids"]
-        self.assertIn("demands.vertical_strength_regularity", open_items)                       # M1 stays open under PROBE
-        self.assertFalse(self.record["qualification"]["accepted"])
+        # This fixture now supplies a replayable conventional story mechanism.
+        # The computed checklist can pass while independent review and release remain false.
+        checks = {row["id"]: row for row in self.record["qualification"]["checks"]}
+        self.assertEqual(checks["demands.story_evidence_recomputed"]["status"], "pass")
+        strength = checks["demands.vertical_strength_regularity"]
+        self.assertEqual(strength["status"], "pass")
+        self.assertEqual(strength["details"]["strength_model_status"], "verified")
+        self.assertEqual(self.result["not_evaluated_ids"], [])
+        self.assertTrue(self.record["qualification"]["accepted"])
 
     def test_the_stage_built_the_recorded_design(self):
         stage = self.result["stage_results"]["gravity_modal"]
@@ -140,10 +147,9 @@ class RunnerFixture(unittest.TestCase):
 
     def test_a_search_without_a_feasible_design_keeps_its_candidates_and_says_how_it_stopped(self):
         target = Path(self.tmp.name) / "attempt_budget_1"
-        # A seed no single trial can make feasible (the fixture's 20 in columns against 14 x 18 beams), yet one that
-        # evaluates. Columns under 20 in stack the crossing cages past mid-depth here (bar_rows, no constraints), so a
-        # lighter column is not the way to an evaluated infeasible seed on this frame (2026-10-17).
-        proc = run(target, "--seed-column", "20", "20", "5", "--seed-beam", "14", "18", "4", feasibility=1, reduction=0, stages=("design",))
+        # The 14 x 18 seed passes the current candidate screen. A 14 x 16 beam
+        # reaches the joint shear check and fails it within the one-trial budget.
+        proc = run(target, beam=(14, 16, 4), feasibility=1, reduction=0, stages=("design",))
         result = load(target / "result.json")
         self.assertEqual(result["status"], "no_feasible_design", proc.stderr[-1500:])
         self.assertEqual(proc.returncode, 0)
@@ -156,12 +162,15 @@ class RunnerFixture(unittest.TestCase):
         candidate = json.loads(lines[0])
         self.assertEqual(candidate["decision"], "not_feasible")
         self.assertIn("constraints", candidate["evaluation"])
+        failures = candidate["evaluation"]["constraints"]["capacity_design_failed_checks"]
+        self.assertTrue(any(row["id"] == "joint.shear_screen" and row["demand"] > row["capacity"]
+                            for row in failures))
         self.assertTrue(result["numerical_completion"]["design_search_budget_exhausted"])
         self.assertEqual(result["numerical_completion"]["design"], "completed_without_a_feasible_design")
         self.assertFalse(result["design_checks"]["accepted_by_checklist"])
         self.assertFalse(result["production_acceptance"]["accepted"])
         # a second attempt in the same directory would have to append to that log: it is refused
-        again = run(target, "--seed-column", "14", "14", "6", "--seed-beam", "12", "22", "5", feasibility=1, reduction=0, stages=("design",))
+        again = run(target, column=(14, 14, 6), beam=(12, 22, 5), feasibility=1, reduction=0, stages=("design",))
         self.assertEqual(load(target / "result.json")["status"], "error")
         self.assertIn("already exists", load(target / "result.json")["error"])
         self.assertNotEqual(again.returncode, 0)

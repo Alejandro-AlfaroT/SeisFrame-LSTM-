@@ -3,8 +3,9 @@
 The uniform checks (Design.ACI_Checks) read one column and one beam from cfg and Structure_Parameters.
 Here every member is checked on its own group's section and cage in every solved
 combination. Column checks conservatively retain the componentwise end moment
-and shear envelope at BOTH centerline axial ends; this is not a concurrent
-joint-face P-M tuple. Beam moments use their own span envelope. A group's result
+and shear envelope at BOTH centerline axial ends. The conventional 318-25 pilot
+uses concurrent end shears while retaining the moment envelope. Beam moments
+use their own span envelope. A group's result
 names its governing physical member, combination and axial end.
 
 The grouped slab-aware checks use:
@@ -22,6 +23,9 @@ import math
 import openseespy.opensees as ops
 
 import Structure_Parameters as sp
+from Design import ACI_Edition as aci
+from Design import SMRF_Conventional_Detail as conventional
+from Design.SMRF_Joints import member_shear_phi
 from Design.ACI_Checks import (DOMAIN_FAILURE_DCR, PHI_FLEX, _interpolate_pm_capacity, axial_demand_ratio, axial_limits,
                                check_shear, pm_diagram_for)
 from Design.SMRF_Beam_Steel import beam_face_steel_limits
@@ -276,24 +280,75 @@ def column_demand_rows(tags, actions):
     so the old bottom check remains and the omitted top check is added. These
     are centerline action envelopes, not a claim of concurrent face actions.
     SCWB retains its separate joint-face transport and axial-range calculation.
+    In the 2025 conventional pilot only the moments stay enveloped. Shear components
+    are concurrent at the same member end to support the 22.5.1.10-11 check.
     """
     rows = []
+    paired = aci.is_2025() and conventional.active()
     for action in actions:
         members = action["members"]
         for tag in tags:
             forces = members[str(tag)]["local_force_kip_kipin"]
             _p, *envelope = column_force_components(forces)
             for end, axial in (("i", float(forces[0])), ("j", -float(forces[6]))):
-                rows.append((tag, action["id"], axial, *envelope, end))
+                if paired:
+                    offset = 0 if end == "i" else 6
+                    rows.append((tag, action["id"], axial, *envelope[:2],
+                                 float(forces[offset+1]), float(forces[offset+2]), end))
+                else:
+                    rows.append((tag, action["id"], axial, *envelope, end))
     return rows
 
 
-def column_group_strength(design, rows, alpha=1.5):
+def column_end_shear(design, axial, vy, vz, *, shear_phi=None):
+    """318-25 22.5.1.10–11. Joint faces use separate checks. These are local end forces.
+
+    Column local z follows global X. The X shear engages bars across the b face.
+    At low compression assume the earthquake shear test in 18.7.6.2.1(a)
+    could govern and take zero concrete credit in either direction.
+    """
+    if not all(math.isfinite(value) for value in (axial, vy, vz)):
+        raise ValueError("Column shear needs a finite concurrent end action.")
+    phi = member_shear_phi() if shear_phi is None else shear_phi
+    cover = mp.longitudinal_cover_in(design)
+    legs = design.legs_by_direction or {key: design.stirrup_legs for key in mg.LEG_DIRECTIONS}
+    low_p = axial < design.gross_area_in2 * design.fc_ksi / 20.
+    directions = {}
+    for axis, shear, width, depth, key in (
+            ("x", vz, design.b_in, design.h_in, "across_b_face"),
+            ("y", vy, design.h_in, design.b_in, "across_h_face")):
+        d = depth - cover
+        av = legs[key] * sp.rebar_area(design.stirrup_bar_size)
+        if min(d, width, av, design.stirrup_spacing_in) <= 0:
+            raise ValueError("A column shear section needs positive depth, width and installed Av/s.")
+        # No use of Table 22.5.5.1(a) if the minimum web steel for that route is unverified.
+        root = math.sqrt(1000. * design.fc_ksi)
+        min_av_s = max(.75 * root, 50.) * width / (1000. * sp.FYT_KSI)
+        zero = low_p or av / design.stirrup_spacing_in < min_av_s
+        result = check_shear(abs(shear), axial, bw=width, d=d, fc_ksi=design.fc_ksi, Av=av,
+                             s=design.stirrup_spacing_in, fy_ksi=sp.FYT_KSI, h=depth, phi_shear=phi, zero_vc=zero)
+        directions[axis] = {"signed_local_kip": shear, "vu_kip": abs(shear), "phi_vn_kip": result.capacity,
+                            "dcr": result.dcr, "legs": legs[key], "av_in2": av, "d_in": d, "vc_zero": zero,
+                            "vs_limit_kip": 8. * root * width * d / 1000.}
+    ratios = {axis: row["dcr"] for axis, row in directions.items()}
+    interaction = min(ratios.values()) > .5
+    interaction_dcr = sum(ratios.values()) / 1.5 if interaction else 0.
+    axis = max(ratios, key=ratios.get)
+    return {"dcr": max(ratios[axis], interaction_dcr), "directions": directions, "ratios": ratios,
+            "interaction_required": interaction, "interaction_dcr": interaction_dcr,
+            "governs": "interaction" if interaction_dcr > ratios[axis] else axis,
+            "phi": phi, "axial_kip": axial, "single_axis": axis,
+            "vu_kip": directions[axis]["vu_kip"], "phi_vn_kip": directions[axis]["phi_vn_kip"],
+            "basis": "ACI 318-25 22.5.1.10-11, same end and combination, conservative 21.2.4.1 member phi"}
+
+
+def column_group_strength(design, rows, alpha=1.5, *, shear_phi=None):
     """Governing P-M and analysis-shear DCR of one column design over its group's demand rows."""
     diagrams = column_pm_diagrams(design)
     cover = sp.longitudinal_cover_in("column", design.bar_size, design.stirrup_bar_size)
     av = design.stirrup_legs * sp.rebar_area(design.stirrup_bar_size)
     best_pm, best_shear = None, None
+    paired = aci.is_2025() and conventional.active()
     envelope = column_pm_envelope(diagrams, rows, alpha)
     for index, (tag, combination, p, my, mz, vy, vz, *end_context) in enumerate(rows):
         axial_end = end_context[0] if end_context else None
@@ -301,6 +356,14 @@ def column_group_strength(design, rows, alpha=1.5):
             pm = column_pm_dcr(diagrams, p, my, mz, alpha)
             best_pm = {**pm, "member_tag": tag, "combination": combination, "axial_kip": p, "my_kip_in": my, "mz_kip_in": mz,
                        "axial_end": axial_end, "action_basis": "centerline_component_envelope_at_both_axial_ends_v2"}
+        if paired:
+            if axial_end not in ("i", "j"):
+                raise ValueError("318-25 interaction needs both shear components from an identified member end.")
+            result = column_end_shear(design, p, vy, vz, shear_phi=shear_phi)
+            if best_shear is None or result["dcr"] > best_shear["dcr"]:
+                best_shear = {**result, "member_tag": tag, "combination": combination, "end": axial_end,
+                              "axial_end": axial_end}
+            continue
         vu = math.hypot(vy, vz)
         shear = check_shear(vu, p, bw=design.b_in, d=design.h_in - cover, fc_ksi=design.fc_ksi, Av=av,
                             s=design.stirrup_spacing_in, fy_ksi=sp.FYT_KSI, h=design.h_in)
@@ -366,11 +429,16 @@ def beam_section_context(member):
     """Geometry/anchorage equivalence key within an installed group's fixed cage and slab layout.
 
     Used only in local call caches, never across changed designs or slab layouts. Member tags are
-    deliberately absent: an exterior end, a different adjacent web, or a different joint core changes
-    the key even where the members belong to the same design group.
+    deliberately absent for uniform layouts. Local placements can change
+    between members even when the joint core and slab pitch are identical.
     """
     if sp.SLAB_THICKNESS_IN is None:
         return ("no_slab",)
+    from Design.SMRF_Beam_Slab_Strength import local_continuous
+    if local_continuous((sp.SLAB_REINFORCEMENT or {}).get("layout")):
+        # Also used to assign actions to candidate cages before selecting a
+        # final placement. Two previously equal inventories can diverge there.
+        return ("local_slab_member", member.member_tag)
     flange = mp.effective_flange(member)
     edge = mp.perimeter_beam(member).design
     # Each exterior end's own perimeter beam, joint depth and corner hook decide its datums (2026-11-01).
@@ -414,8 +482,11 @@ def resolved_beam_flexural_strengths(member, rows):
     family = section["family"]
     by_end = section["basis"]["exterior_anchorage_by_end"]
     nominal_sections = {}
+    from Design.SMRF_Beam_Slab_Strength import local_continuous
+    missing = (local_continuous((sp.SLAB_REINFORCEMENT or {}).get("layout")) and
+               (family.get("slab_physical_inventory") or {}).get("status") != "pass")
     for where in ("i", "j", "span"):
-        undeveloped = where in by_end and not by_end[where]["developed_both"]
+        undeveloped = missing or (where in by_end and not by_end[where]["developed_both"])
         nominal_sections[where] = family["undeveloped" if undeveloped else "composite"]
     for sign in ("positive", "negative"):
         choices = []
@@ -437,13 +508,13 @@ def resolved_beam_flexural_strengths(member, rows):
     result["nominal_sections"] = {where: {sign: values[sign]["mn_kip_in"] for sign in ("positive", "negative")}
                                   for where, values in nominal_sections.items()}
     result["nominal_negative_faces_18_6_3_2"] = {
-        where: family["undeveloped" if (where in by_end and not by_end[where]["developed_either"]) else "composite"]
+        where: family["undeveloped" if missing or (where in by_end and not by_end[where]["developed_either"]) else "composite"]
         ["negative"]["mn_kip_in"] for where in ("i", "j")}
     result["basis"] = section["basis"]
     return result
 
 
-def beam_group_strength(design, rows, bar_rows, state=None):
+def beam_group_strength(design, rows, bar_rows, state=None, *, shear_phi=None, torsion_at_per_in=0.):
     """Governing flexure (each sign) and analysis-shear DCR of one beam design over its group's demand rows."""
     from Design.SMRF_Beam_Axial import installed_member_sections, capacity_at_axial, METHOD as AXIAL_METHOD
     import numpy as np
@@ -471,7 +542,13 @@ def beam_group_strength(design, rows, bar_rows, state=None):
                 'section': {s: str(values['section'][s][i]) for s in ('positive', 'negative')},
                 'phi': {s: float(values['phi'][s][i]) for s in ('positive', 'negative')},
             } for i, p in enumerate(ps)}
-    av = design.stirrup_legs * sp.rebar_area(design.stirrup_bar_size)
+    # Consistent with the concurrent torsion check: reserve At/s from each
+    # leg before assigning the same shear force to each of the remaining legs.
+    phi = member_shear_phi() if shear_phi is None else shear_phi
+    leg_area = sp.rebar_area(design.stirrup_bar_size)
+    av = design.stirrup_legs * max(0., leg_area - torsion_at_per_in * design.stirrup_spacing_in)
+    min_av_s = max(.75 * math.sqrt(1000. * design.fc_ksi), 50.) * design.b_in / (1000. * sp.FYT_KSI)
+    zero_vc = aci.is_2025() and conventional.active() and av / design.stirrup_spacing_in < min_av_s
     best = {"positive": None, "negative": None, "shear": None}
     for tag, combination, mu_pos, mu_neg, vu, *axial in rows:
         if state is not None and tag not in by_member:
@@ -511,10 +588,12 @@ def beam_group_strength(design, rows, bar_rows, state=None):
         # Do not take compression credit from a composite area in a web shear check.
         shear_axial = min(0., *axial) if axial else 0.
         shear = check_shear(vu, shear_axial, bw=design.b_in, d=d, fc_ksi=design.fc_ksi, Av=av, s=design.stirrup_spacing_in,
-                            fy_ksi=sp.FYT_KSI, h=design.h_in)
+                            fy_ksi=sp.FYT_KSI, h=design.h_in, phi_shear=phi, zero_vc=zero_vc)
         if best["shear"] is None or shear.dcr > best["shear"]["dcr"]:
             best["shear"] = {"dcr": shear.dcr, "vu_kip": vu, "phi_vn_kip": shear.capacity, "member_tag": tag,
-                             "combination": combination, 'axial_kip': shear_axial}
+                             "combination": combination, 'axial_kip': shear_axial,
+                             **({"phi": phi, "av_net_in2": av, "torsion_at_per_in": torsion_at_per_in,
+                                 "vc_zero": zero_vc} if aci.is_2025() else {})}
     return {"flexure_positive": best["positive"], "flexure_negative": best["negative"], "shear": best["shear"],
             "strengths": ({sign: by_member[best[sign]["member_tag"]][sign] for sign in ("positive", "negative")}
                           if by_member else strengths), "observations": len(rows),
@@ -545,7 +624,26 @@ def group_tags(state=None):
     return {gid: list(group["member_tags"]) for gid, group in state.groups.items()}
 
 
-def strength_checks(actions, cfg, state=None):
+def _installed_shear_inputs(capacity, gid, is_column):
+    """Read the check on the installed reinforcement from the current capacity build.
+
+    The capacity selector tries new cages. A tied group may install another
+    group's cage. Neither a trial phi nor a saved, unreproduced record can
+    establish eligibility for the installed section.
+    """
+    phi = member_shear_phi()
+    if not (aci.is_2025() and conventional.active() and capacity):
+        return phi, 0.
+    family = "columns" if is_column else "beams"
+    check = capacity.get(family, {}).get(gid, {}).get("phi_check") or {}
+    phi = check.get("installed_phi", phi)
+    reserve = 0. if is_column else check.get("torsion_at_per_in", 0.)
+    if phi not in (.60, .75) or not math.isfinite(reserve) or reserve < 0.:
+        raise ValueError(f"Invalid installed shear evidence for {gid}")
+    return phi, reserve
+
+
+def strength_checks(actions, cfg, state=None, *, capacity=None):
     """Member strength results of every group of the installed design, from solved combination actions.
 
     Returns {"groups": {gid: {...}}, "worst": {"column", "beam"}, "column_flexure_axial", ...}. A group's
@@ -559,17 +657,21 @@ def strength_checks(actions, cfg, state=None):
     groups, worst = {}, {"column": 0.0, "beam": 0.0}
     for gid, tags in group_tags(state).items():
         design = state.designs[gid]
+        phi, reserve = _installed_shear_inputs(capacity, gid, design.is_column)
         if design.is_column:
-            result = column_group_strength(design, column_demand_rows(tags, actions), alpha)
+            result = column_group_strength(design, column_demand_rows(tags, actions), alpha, shear_phi=phi)
             worst["column"] = max(worst["column"], result["pm"]["dcr"], result["shear"]["dcr"])
             groups[gid] = {"member_type": "column", **result}
         else:
-            result = beam_group_strength(design, beam_demand_rows(tags, actions), arrangement[gid], state)
+            result = beam_group_strength(design, beam_demand_rows(tags, actions), arrangement[gid], state,
+                                         shear_phi=phi, torsion_at_per_in=reserve)
             worst["beam"] = max(worst["beam"], result["flexure_positive"]["dcr"], result["flexure_negative"]["dcr"],
                                 result["shear"]["dcr"])
             groups[gid] = {"member_type": design.member_type, **result}
     return {"groups": groups, "worst": worst,
             "basis": ("every member on its own group's section and cage; columns: each combination's componentwise "
-                      "centerline moment/shear envelope checked at both end axial forces with rotated biaxial strain "
+                      + ("centerline moment envelope and simultaneous end shears (22.5.1.10-11) "
+                         if aci.is_2025() and conventional.active() else "centerline moment/shear envelope ")
+                      + "checked at both end axial forces with rotated biaxial strain "
                       "compatibility in actual-cage mode (legacy load contour without a slab); beams: each span's own sagging and hogging envelope; a "
                       "group's value is its governing member and combination")}

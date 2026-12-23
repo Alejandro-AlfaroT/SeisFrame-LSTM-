@@ -559,6 +559,8 @@ def _damage_metrics(arrays, hinge_rows, global_parameters, status):
     num_floor = int(_to_float(global_parameters.get("num_floor"), default=0.0)) or 1
     story_height = _to_float(global_parameters.get("story_h_in"), default=0.0)
     total_height = num_floor * story_height
+    if global_parameters.get("ground_story_h_in") is not None:
+        total_height += _to_float(global_parameters["ground_story_h_in"], default=story_height) - story_height
 
     peak_drift = 0.0
     residual_drift = 0.0

@@ -1,8 +1,9 @@
 """Capacity design at every joint: probable strengths, shear, joint shear, anchorage.
 
-Pure computation on an explicit ``state`` dictionary (no OpenSees, no
-Structure_Parameters); the driver assembles the state and applies the
-selected transverse steel. Everything here is ACI 318-19 Chapter 18:
+Pure computation on an explicit ``state`` dictionary. The driver assembles
+the state and applies the selected transverse steel. The grouped conventional
+318-25 pilot adds a Ktr cage filter, two-face confinement evidence and a
+conservative shear factor. The default is ACI 318-19 Chapter 18:
 
 * Beam probable moment Mpr (18.6.5.1): the developed beam-plus-slab section
   of SMRF_Beam_Slab_Strength with steel at 1.25 fy and phi = 1.
@@ -65,9 +66,10 @@ import math
 
 import numpy as np
 
+from Design import ACI_Edition as aci
 from Design.SMRF_Beam_Slab_Strength import composite_beam_strengths
 from Design.SMRF_Common import SectionAxialDomainError, make_check, not_evaluated
-from Design.SMRF_Joints import (MPR_BASIS, beam_capacity_shear_envelope, rectangular_joint_area)
+from Design.SMRF_Joints import (MPR_BASIS, beam_capacity_shear_envelope, member_shear_phi, rectangular_joint_area)
 
 METHOD_VERSION = "aci318_19_capacity_design_v3_splice_location"
 _BAR = {3: (0.375, 0.11), 4: (0.5, 0.20), 5: (0.625, 0.31), 6: (0.75, 0.44), 7: (0.875, 0.60),
@@ -121,6 +123,7 @@ GRAVITY_JOINT_STRENGTH_BASES = (GRAVITY_JOINT_ROW_18_8_4_3, GRAVITY_JOINT_CHAPTE
 CHAPTER_15_JOINT_TABLE = "ACI CODE-318-25 Table 15.5.2.1 (ACI 318-19 Table 15.4.2.3)"
 # The same table cited under the declared edition first (2026-11-14 reconciliation; the corrected design basis).
 CHAPTER_15_JOINT_TABLE_ACI_318_19 = "ACI 318-19 Table 15.4.2.3 (coefficients read from ACI CODE-318-25 Table 15.5.2.1)"
+CHAPTER_15_JOINT_TABLE_25 = "ACI 318-25 Table 15.5.2.1"
 JOINT_SHEAR_GAMMA_CHAPTER_15 = {("continuous", "continuous", True): 24.0, ("continuous", "continuous", False): 20.0,
                                 ("continuous", "other", True): 20.0, ("continuous", "other", False): 15.0,
                                 ("other", "continuous", True): 20.0, ("other", "continuous", False): 15.0,
@@ -571,7 +574,7 @@ def design_beam_shear(state, strengths, transfer):
 
 def select_beam_hoops(bw, d, fc, fy, bar_size, clear_cover_in, top_bars, bot_bars, worst_ve, worst_mechanism,
                       grid_in=_GRID_OMITTED, transverse_rule=BEAM_TRANSVERSE_SFRS, torsion_at_per_in=0.0,
-                      torsion_spacing_limit_in=None):
+                      torsion_spacing_limit_in=None, phi_check=None):
     """Transverse steel of one beam cage for its governing capacity shear (18.6.5, 22.5.1.2).
 
     ``transverse_rule`` BEAM_TRANSVERSE_SFRS: hinge-zone hoops at <= min(d/4, 6 db or 5 db, 6 in) (18.6.4.4).
@@ -591,12 +594,23 @@ def select_beam_hoops(bw, d, fc, fy, bar_size, clear_cover_in, top_bars, bot_bar
     # Hinge-zone concrete contribution (18.6.5.2): beams carry no axial load.
     vc_zero = worst_mechanism >= 0.5 * worst_ve
     vc = 0.0 if vc_zero else 2.0 * math.sqrt(fc * 1000.0) * bw * d / 1000.0
-    vs_required = max(0.0, worst_ve / PHI_SHEAR - vc)
     vs_limit = 8.0 * math.sqrt(fc * 1000.0) * bw * d / 1000.0
+    phi = member_shear_phi()
+    # Propose 0.75 only when a cage could meet the nominal comparison.
+    # Impose that comparison on the spacing search itself and verify it on
+    # the selected cage after the torsion reservation and grid rounding.
+    conventional_25 = phi == .60
+    target = (phi_check or {}).get("max_vmn_kip")
+    trial_075 = (conventional_25 and (phi_check or {}).get("status") == "evaluated"
+                 and target is not None and 0 < target <= vs_limit)
+    if trial_075:
+        phi = .75
+    vs_required = max(0.0, worst_ve / phi - vc)
+    vs_selection = max(vs_required, target) if trial_075 else vs_required
     db = _BAR[bar_size][0]
     if transverse_rule == BEAM_TRANSVERSE_SFRS:
         bounds = {"d_over_4": d / 4.0, "bar_diameters": _hoop_bar_factor() * db, "absolute": 6.0}   # 18.6.4.4: 6 db (Grade 60), 5 db (Grade 80)
-    elif vs_required > 0.5 * vs_limit:                                                              # Table 9.7.6.2.2, Vs > 4 sqrt(f'c) bw d
+    elif vs_selection > 0.5 * vs_limit:                                                             # Table 9.7.6.2.2, Vs > 4 sqrt(f'c) bw d
         bounds = {"d_over_4": d / 4.0, "absolute": 12.0}
     else:
         bounds = {"d_over_2": d / 2.0, "absolute": 24.0}                                            # 18.14.3.2(a); Table 9.7.6.2.2
@@ -616,21 +630,34 @@ def select_beam_hoops(bw, d, fc, fy, bar_size, clear_cover_in, top_bars, bot_bar
         if strongest is None or av > strongest["av_in2"]:
             strongest = {"bar_size": bar, "legs": legs, "av_in2": av, "spacing_in": SPACING_MIN_IN,
                          "vs_kip": av * fy * d / SPACING_MIN_IN}
-        s_shear = av * fy * d / vs_required if vs_required > 0 else float("inf")
+        s_shear = av * fy * d / vs_selection if vs_selection > 0 else float("inf")
         s_cap = min(s_shear, *bounds.values())
         if torsion_at_per_in > 0.0:
             # An outer leg carries its share of the shear steel plus one leg of torsion steel (22.7.6.1, 9.5.4.3).
-            shear_per_leg = vs_required / (fy * d * legs) if vs_required > 0 else 0.0
+            shear_per_leg = vs_selection / (fy * d * legs) if vs_selection > 0 else 0.0
             s_cap = min(s_cap, _BAR[bar][1] / (torsion_at_per_in + shear_per_leg))
             if torsion_spacing_limit_in is not None:
                 s_cap = min(s_cap, torsion_spacing_limit_in)
         spacing = _grid_down(s_cap)
         if spacing is not None:
+            provided = av * fy * d / spacing
+            if conventional_25:
+                from Design.SMRF_Beam_Shear_Phi import net_vs
+                provided = net_vs(_BAR[bar][1], legs, spacing, torsion_at_per_in, fy, d)
+                if trial_075 and provided < target:
+                    continue
+            counted = min(provided, vs_limit) if aci.is_2025() else provided
             selected = {"bar_size": bar, "legs": legs, "spacing_in": spacing, "av_in2": av,
-                        "spacing_from_shear_in": s_shear, "phi_vs_kip": PHI_SHEAR * av * fy * d / spacing,
-                        "phi_vn_kip": PHI_SHEAR * (vc + av * fy * d / spacing), "crossties": legs - 2}
+                        "spacing_from_shear_in": s_shear, "phi_vs_kip": phi * av * fy * d / spacing,
+                        **({"vs_net_kip": provided} if conventional_25 else {}),
+                        "phi_vn_kip": phi * (vc + counted), "crossties": legs - 2}
             cage = trial
             break
+    if cage is None and trial_075:
+        # An unproven 0.75 trial cannot size or rate the fallback detail.
+        return select_beam_hoops(bw, d, fc, fy, bar_size, clear_cover_in, top_bars, bot_bars,
+                                 worst_ve, worst_mechanism, grid_in, transverse_rule,
+                                 torsion_at_per_in, torsion_spacing_limit_in)
     if cage is None:
         first = beam_cage(bw, cover, _BAR[STIRRUP_LADDER[0][0]][0], db, top_bars, bot_bars, grid_in=grid)
         detail = (f"no hoop in the ladder is constructible: bars allow {first['legs_max']} legs, "
@@ -652,6 +679,7 @@ def select_beam_hoops(bw, d, fc, fy, bar_size, clear_cover_in, top_bars, bot_bar
                 "<= min(d/2, 24 in), or min(d/4, 12 in) where Vs > 4 sqrt(f'c) bw d (Table 9.7.6.2.2), and Av fyt d / Vs; "
                 "the 18.6.5 shear kept (18.14.3.3(b)); hoops per 18.7.5.2 only where Pu > Ag f'c / 10"))
     return {"ve_kip": worst_ve, "mechanism_shear_kip": worst_mechanism,
+            **({"phi": phi} if aci.is_2025() else {}),
             "vc_zero_hinge_zone": vc_zero, "vc_kip": vc, "vs_required_kip": vs_required,
             "vs_limit_kip": vs_limit, "vs_four_root_fc_kip": 0.5 * vs_limit, "section_adequate": vs_required <= vs_limit,
             "cage": cage, "spacing_bounds_in": bounds, "hoops": selected,
@@ -1120,7 +1148,7 @@ def _stationary_depths(a, b, e, x0, x1, newton_steps=8):
 
 def probable_moment_over_axial_range(section, p_min, p_max, n_pts=PROBABLE_CURVE_POINTS,
                                      refined_pts=PROBABLE_CURVE_REFINED_POINTS, dense_check_points=0,
-                                     tolerance=EXACT_SECTION_TOLERANCE):
+                                     tolerance=EXACT_SECTION_TOLERANCE, *, peak_only=False):
     """Largest probable moment of one section and bending sense over an axial range, branch-aware.
 
     ``section`` = {b_in, h_in, fc_ksi, fy_ksi (already factored), es_ksi,
@@ -1148,7 +1176,9 @@ def probable_moment_over_axial_range(section, p_min, p_max, n_pts=PROBABLE_CURVE
     its roots reproduces the moment) and, when ``dense_check_points`` > 0,
     a dense sweep of the raw model restricted to the range whose maximum
     must not exceed the envelope. The legacy 160-point and refined curve
-    peaks are reported for comparison.
+    peaks are reported for comparison. With peak_only=True return just the
+    exact (moment, axial load) pair before computing the diagnostic curves.
+    Section fy is explicit, so the same solver can evaluate nominal strength.
     """
     b, h, fc = section["b_in"], section["h_in"], section["fc_ksi"]
     fy, es, layers = section["fy_ksi"], section["es_ksi"], section["layers"]
@@ -1228,6 +1258,8 @@ def probable_moment_over_axial_range(section, p_min, p_max, n_pts=PROBABLE_CURVE
     if not candidates:
         raise RuntimeError(f"no neutral-axis depth of the section model gives an axial force in [{p_min}, {p_max}] kip")
     best_m, best_c, best_p, best_branch, best_kind = max(candidates, key=lambda item: item[0])
+    if peak_only:
+        return best_m, best_p
     # An interior maximum (a stationary point of the closed form, or the fallback search's) is located
     # 'interior'; the raw kind of the winning candidate is reported beside it (candidate_kind).
     location = {"stationary": "interior", "fallback_search": "interior"}.get(best_kind, best_kind)
@@ -1287,7 +1319,15 @@ def _mirrored(layers, depth):
     return sorted((area, depth - d) for area, d in layers)
 
 
-def design_column_shear(state, strengths, method=None):
+def design_column_shear(state, strengths, method=None, *, phi_context=None):
+    """Keep the conservative default unless the selected cage establishes eligibility."""
+    if phi_context is None:
+        return _design_column_shear(state, strengths, method, member_shear_phi())
+    from Design.Column_Shear_Phi import design_with_phi
+    return design_with_phi(phi_context, lambda phi: _design_column_shear(state, strengths, method, phi))
+
+
+def _design_column_shear(state, strengths, method, phi_shear):
     """Column Ve per story and direction; hoops from shear, confinement and spacing limits.
 
     The two frame directions are designed separately (18.7.6.1.1 Ve, 18.7.5.4
@@ -1377,6 +1417,18 @@ def design_column_shear(state, strengths, method=None):
     strength_basis = (f"probable flexural strength: fibre section with steel at {PROBABLE_FY_FACTOR:g} fy = {fy_pr:g} ksi, "
                       f"phi = 1, ecu 0.003, Whitney block (ACI 318-19 18.7.6.1.1, 18.6.5.1 / R18.7.6.1); exact neutral-axis "
                       f"solution at the maximizing axial load of each range")
+    if aci.is_2025():
+        strength_basis = strength_basis.replace("ACI 318-19", "ACI 318-25")
+
+    def concrete_shear(p, width, depth):
+        # 22.5.5.1, with the signed axial envelope including tension in the pilot.
+        nu_psi = (p if aci.is_2025() else max(0.0, p)) * 1000.0 / ag
+        root = math.sqrt(fc * 1000.0)
+        stress = 2.0 * root + min(nu_psi / 6.0, 0.05 * fc * 1000.0)
+        if aci.is_2025():
+            stress = min(5.0 * root, max(0.0, stress))
+        return stress * width * depth / 1000.0
+
     stories, worst = {}, {}
     for axis, spec in directions.items():
         d = spec["depth_in"] - offset
@@ -1498,9 +1550,8 @@ def design_column_shear(state, strengths, method=None):
                 if clear_heights is not None:
                     ln_basis += "; from the beams framing at this column's own joints"
             vc_zero = mechanism >= 0.5 * ve and p_min < ag * fc / 20.0
-            nu_psi = max(0.0, p_min) * 1000.0 / ag
-            vc = 0.0 if vc_zero else (2.0 * math.sqrt(fc * 1000.0) + min(nu_psi / 6.0, 0.05 * fc * 1000.0)) * width * d / 1000.0
-            vs_required = max(0.0, ve / PHI_SHEAR - vc)
+            vc = 0.0 if vc_zero else concrete_shear(p_min, width, d)
+            vs_required = max(0.0, ve / phi_shear - vc)
             entry = {"axis": axis, "story": story, "method": method,
                      "axial_min_kip": p_min, "axial_max_kip": p_max,
                      "mpr_column_kip_in": mpr_col, "ve_own_kip": ve_own_legacy, "ve_joint_limited_kip": ve_joint_limited,
@@ -1515,7 +1566,7 @@ def design_column_shear(state, strengths, method=None):
                      "vc_basis": ("Vc = 0: the earthquake-induced mechanism shear is at least half of Ve and Pu,min < Ag f'c / 20 "
                                   "(18.7.6.2.1 (a), (b))" if vc_zero else
                                   "Vc per 22.5.5.1 with axial load (18.7.6.2.1 conditions not both met)"),
-                     "phi": PHI_SHEAR, "vs_required_kip": vs_required, "roof_story": top_is_roof,
+                     "phi": phi_shear, "vs_required_kip": vs_required, "roof_story": top_is_roof,
                      "column_own": {
                          "axial_by_end_kip": {end: {"min_kip": ends[end][0], "max_kip": ends[end][1]} for end in ("i", "j")},
                          "axial_sources": end_sources, "axial_range_basis": end_basis,
@@ -1547,14 +1598,17 @@ def design_column_shear(state, strengths, method=None):
     # Beyond l0 the Vc = 0 assumption of 18.7.6.2.1 does not apply: the same Ve with Vc per 22.5.5.1 (2026-11-07).
     def _vs_beyond_l0(entry, spec):
         depth = spec["depth_in"] - offset
-        nu_psi = max(0.0, entry["axial_min_kip"]) * 1000.0 / ag
-        vc_full = (2.0 * math.sqrt(fc * 1000.0) + min(nu_psi / 6.0, 0.05 * fc * 1000.0)) * spec["width_in"] * depth / 1000.0
-        return max(0.0, entry["ve_kip"] / PHI_SHEAR - vc_full)
+        vc_full = concrete_shear(entry["axial_min_kip"], spec["width_in"], depth)
+        return max(0.0, entry["ve_kip"] / phi_shear - vc_full)
     vs_beyond_l0 = {axis: max(_vs_beyond_l0(entry, directions[axis]) for entry in stories[axis].values())
                     for axis in stories if stories[axis]}
     vs_limit = {axis: 8.0 * math.sqrt(fc * 1000.0) * spec["width_in"] * (spec["depth_in"] - offset) / 1000.0
                 for axis, spec in directions.items()}
-    governing = max(worst.values(), key=lambda w: w["vs_required_kip"]) if worst else None
+    if aci.is_2025() and worst:
+        # A rectangular column can have different section limits in the two directions.
+        governing = max(worst.values(), key=lambda w: w["vs_required_kip"] / vs_limit[w["axis"]])
+    else:
+        governing = max(worst.values(), key=lambda w: w["vs_required_kip"]) if worst else None
     section_adequate = all(worst[axis]["vs_required_kip"] <= vs_limit[axis] for axis in worst)
     # Confinement (18.7.5.4) per direction, with every face bar tied by a leg or crosstie.
     ach = (b - 2.0 * cc) * (h - 2.0 * cc)
@@ -1622,6 +1676,9 @@ def design_column_shear(state, strengths, method=None):
             s_shear = min(v["spacing_from_shear_in"] for v in per_direction.values())
             s_conf = min(v["spacing_from_confinement_in"] for v in per_direction.values())
             spacing = _grid_down(min(s_shear, s_conf, *bounds.values()))
+            if spacing is not None and aci.is_2025() and state.get("require_column_ktr"):
+                if not _ktr_trial_ok(col["bar_size"], fy, col["top_bars"], col["side_bars"], bar, legs, spacing):
+                    continue
             if spacing is not None:
                 priced.append((spacing, legs, trial, per_direction, bounds, s_shear, s_conf))
         if not priced:
@@ -1630,8 +1687,9 @@ def design_column_shear(state, strengths, method=None):
             priced, key=lambda item: (item[0], -sum(item[1].values()), -max(item[1].values())))
         for axis, v in per_direction.items():
             v["ash_provided_per_in"] = v["av_in2"] / spacing
-            v["phi_vn_kip"] = PHI_SHEAR * ((worst[axis]["vc_kip"] if axis in worst else 0.0)
-                                           + v["av_in2"] * fyt * v["d_in"] / spacing)
+            provided = v["av_in2"] * fyt * v["d_in"] / spacing
+            counted = min(provided, vs_limit[axis]) if aci.is_2025() else provided
+            v["phi_vn_kip"] = phi_shear * ((worst[axis]["vc_kip"] if axis in worst else 0.0) + counted)
         selected = {"bar_size": bar, "legs": legs, "spacing_in": spacing,
                     # Scalars for the single-value consumers (IMK rho_sh, legacy Av): the lighter direction.
                     "legs_model": min(legs.values()),
@@ -1711,7 +1769,14 @@ def seismic_column_compression_kip(actions, tags):
     return max(values) if values else None
 
 
-def column_hoop_feasibility(design, p_max_kip):
+def _ktr_trial_ok(bar_size, fy, top, side, hoop, legs, spacing):
+    """Preliminary catalog filter. The group check must still verify the installed steel."""
+    from Design.ACI_Checks import column_ktr_bound
+    bound = column_ktr_bound(bar_size, fy, top, side, hoop, legs, spacing, projection=1.)
+    return bound["ktr_in"] >= bound["required_in"]
+
+
+def column_hoop_feasibility(design, p_max_kip, *, require_ktr=False):
     """(feasible, detail): whether hoops of the catalog can confine this column cage under the axial ``p_max_kip``.
 
     The hoop loop of design_column_shear without its shear term (Ve needs the probable moments): the same core cover,
@@ -1753,6 +1818,9 @@ def column_hoop_feasibility(design, p_max_kip):
                 limits = (min(b, h) / 4.0, _hoop_bar_factor(fy) * db,
                           max(4.0, min(6.0, 4.0 + (14.0 - trial["hx_in"]) / 3.0)), 4.0)
                 spacing = _grid_down(min(s_conf, *limits))
+                if spacing is not None and aci.is_2025() and require_ktr:
+                    if not _ktr_trial_ok(design.bar_size, fy, design.top_bars, design.side_bars, bar, legs, spacing):
+                        continue
                 if spacing is not None:
                     return True, {**detail, "hoop_bar": bar, "legs": legs, "spacing_in": spacing}
     return False, {**detail, "hoop_bars": list(COLUMN_HOOP_BARS),
@@ -1775,7 +1843,8 @@ def column_shear_screen(stories, hoops, vs_limit, fy):
         vs_provided = direction["av_in2"] * fy * direction["d_in"] / hoops["spacing_in"]
         counted = min(vs_provided, vs_limit[axis])
         for story, entry in per_story.items():
-            phi_vn = PHI_SHEAR * (entry["vc_kip"] + counted)
+            phi = entry["phi"] if "phi" in entry else member_shear_phi()
+            phi_vn = phi * (entry["vc_kip"] + counted)
             rows.setdefault(axis, {})[story] = {
                 "ve_kip": entry["ve_kip"], "vc_kip": entry["vc_kip"], "vs_provided_kip": vs_provided,
                 "vs_limit_kip": vs_limit[axis], "vs_counted_kip": counted, "phi_vn_capped_kip": phi_vn,
@@ -1809,9 +1878,30 @@ def joint_kinds(num_bay_x, num_bay_y):
     return kinds
 
 
+def _confinement_25(transverse_faces, face_width, shear_beam_depth):
+    """15.5.2.5, flush top and centered webs. Each opposing beam must qualify independently."""
+    details = []
+    for face in transverse_faces:
+        width = min(face["width_in"], face_width) / face_width
+        area = width * min(face["depth_in"], shear_beam_depth) / shear_beam_depth
+        details.append({**face, "width_ratio": width, "area_ratio": area,
+                        "width_ok": width >= .75, "area_ok": area >= .75,
+                        "extends": face["clear_in"] >= face["depth_in"]})
+    pair = len(details) == 2 and details[0]["tag"] != details[1]["tag"]
+    def both(key):
+        return pair and all(f[key] is True for f in details)
+    return {"confined": all(both(k) for k in ("width_ok", "area_ok", "extends", "bars_ok", "stirrups_ok")),
+            "two_transverse_beams": pair, "transverse_beams": len(details), "faces": details,
+            "width_ratio": min((r["width_ratio"] for r in details), default=0.),
+            "width_ok": both("width_ok"), "area_ok": both("area_ok"),
+            "extends_beyond_joint": both("extends"), "continuous_top_and_bottom_bars": both("bars_ok"),
+            "stirrups_ok": both("stirrups_ok"), "reference_depth_in": shear_beam_depth,
+            "basis": "ACI 318-25 15.5.2.5: centered webs, aligned tops, width and overlap on each transverse face"}
+
+
 def classify_joint_shear_inputs(level, beams_in_direction, transverse_beams, beam_width_in, transverse_face_width_in,
                                 beam_depth_in, column_depth_in, clear_span_in, transverse_clear_span_in,
-                                column_clear_height_in, beam_bars, beam_stirrup_bar_size, continuity):
+                                column_clear_height_in, beam_bars, beam_stirrup_bar_size, continuity, *, transverse_faces=None):
     """The three inputs of ACI 318-19 Table 18.8.4.3, each with the evidence it rests on.
 
     ``continuity`` is the design's declaration of reinforcement continuity
@@ -1878,6 +1968,22 @@ def classify_joint_shear_inputs(level, beams_in_direction, transverse_beams, bea
     else:
         beam_state = "other"
         beam_basis = "terminating beam: one beam in the direction of Vu (Table 18.8.4.3 Other)"
+    if aci.is_2025():
+        # Without both face records take the unconfined row. A width-only record cannot establish confinement.
+        confinement = _confinement_25(transverse_faces or (), transverse_face_width_in, beam_depth_in)
+        if transverse_beams != 2 or not confinement["two_transverse_beams"]:
+            confinement["confined"] = False
+        if beam_depth_in > 2 * column_depth_in:
+            unevaluated.append("15.3.1 deep joint requires Chapter 23 analysis")
+        confined = confinement["confined"]
+        gamma = JOINT_SHEAR_GAMMA[(column_state, beam_state, confined)]
+        return {"table": "ACI 318-25 Table 18.8.4.3",
+                "column": {"state": column_state, "basis": column_basis.replace("15.2.6", "15.5.2.3")},
+                "beam": {"state": beam_state, "basis": beam_basis.replace("15.2.7", "15.5.2.4")},
+                "confinement": confinement, "gamma": gamma,
+                "gamma_basis": (f"ACI 318-25 Table 18.8.4.3: column {column_state}, beam {beam_state}, "
+                                f"{'confined' if confined else 'not confined'} -> gamma {gamma:g}"),
+                "unevaluated_evidence": unevaluated, "evidence_complete": not unevaluated}
     width_ratio = beam_width_in / transverse_face_width_in
     width_ok = width_ratio >= CONFINING_BEAM_WIDTH_RATIO - 1e-12
     two_beams = transverse_beams >= 2

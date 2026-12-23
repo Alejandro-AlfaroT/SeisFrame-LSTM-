@@ -259,7 +259,7 @@ class Declaration(unittest.TestCase):
         self.assertEqual(ops.COLUMN_ORDER_POLICIES, ("both_offered_v1", "grade_first_v1", "grade_first_v2"))
         self.assertEqual(ops.COLUMN_ORDER_GRADE_FIRST_POLICIES, ("grade_first_v1", "grade_first_v2"))
         self.assertEqual(ops.STRENGTH_SHORT_REASONS, ("column_pm", "column_line_exhausted"))
-        self.assertEqual((ops.VERSION, gen.VERSION), ("seisframe_ga_operators_v16", "seisframe_ga_generation_v3_13"))
+        self.assertEqual((ops.VERSION, gen.VERSION), ("seisframe_ga_operators_v16", "seisframe_ga_generation_v3_14"))
 
     def test_the_controller_accepts_it_and_declares_it_only_when_used(self):
         default = gen.GenerationConfig()

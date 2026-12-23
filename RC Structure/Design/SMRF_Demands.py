@@ -1073,7 +1073,8 @@ def evaluate_demand_basis(record, strength_families=None):
     regularity = basis.get("regularity") or {}
     torsion = basis.get("torsion") or {}
     edition = basis.get("code_edition") or CODE_EDITION
-    height_ft = geometry.get("num_floor", 0) * geometry.get("story_h_in", 0.0) / 12.0
+    from Structure_Parameters import recorded_building_height_in
+    height_ft = recorded_building_height_in(geometry) / 12.0
     # The torsion items are derived from the validated per-row primitives
     # only: stored scalars and a stored classification are compared with the
     # recomputation and any disagreement, missing row, missing case or
@@ -1699,7 +1700,11 @@ def reconstruct_drift_checks(drift_screen, num_floor, story_height_in, num_bay_x
                            for f in strength_story_forces)):
                 raise ValueError(f"the record's strength-level story forces are not {num_floor} finite values")
             strength_shears = {k: sum(strength_story_forces[k - 1:]) for k in range(1, num_floor + 1)}
-        height = _number(story_height_in, "story_height_in", positive=True)
+        # One height, or one per story from the ground up (a building with a taller ground story).
+        heights = (list(story_height_in) if isinstance(story_height_in, (list, tuple)) else [story_height_in] * num_floor)
+        if len(heights) != num_floor:
+            raise ValueError(f"{len(heights)} story heights for {num_floor} stories")
+        heights = [_number(value, "story_height_in", positive=True) for value in heights]
     except (ValueError, TypeError, KeyError) as exc:
         problems.append(f"drift basis: {exc}")
         limit = None
@@ -1735,7 +1740,7 @@ def reconstruct_drift_checks(drift_screen, num_floor, story_height_in, num_bay_x
             for key, value in (("allowable_drift_ratio", limit), ("cd", cd), ("importance_factor", ie)):
                 if key in row and not _close(row.get(key), value):
                     differences.append(f"{loc}: the row's {key} {row.get(key)!r} is not the rebuilt {value!r}")
-            drifts = row.get("node_drifts_in")
+            drifts, height = row.get("node_drifts_in"), heights[story - 1]
             try:
                 if not _close(row.get("height_in", height), height):
                     raise ValueError(f"the row's story height {row.get('height_in')!r} is not the frame's {height:g}")

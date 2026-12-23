@@ -22,7 +22,23 @@ class CageClosureTests(unittest.TestCase):
         self.actions=[dict(id='D',analysis_succeeded=True,members={'1':dict(member_type='column',
             local_force_kip_kipin=[100.,0.,0.,0.,0.,0.,-100.,0.,0.,0.,0.,0.],axial_i_kip=100.,axial_j_kip=100.)})]
 
+    def use_unsnapped_cage(self):
+        # These regressions require a real centroid change. On the default
+        # grid the #5 allowance deliberately fixes the #4 and #5 bar axes.
+        self.cfg.rebar.bar_position_grid_in = None
+        sp.BAR_POSITION_GRID_IN = None
+
+    def test_gridded_cage_preserves_axes_when_hoop_changes(self):
+        self.cfg.rebar.bar_position_grid_in = sp.BAR_POSITION_GRID_IN = .5
+        offset = sp.longitudinal_cover_in('beam')
+        capacity = check_beam_flexure_pos(1., self.cfg).capacity
+        sp.BEAM_STIRRUP_BAR_SIZE = 5
+        driver._sync_cfg_to_sp(self.cfg)
+        self.assertEqual(sp.longitudinal_cover_in('beam'), offset)
+        self.assertEqual(check_beam_flexure_pos(1., self.cfg).capacity, capacity)
+
     def run_pass(self,budget):
+        self.use_unsnapped_cage()
         # Choose a demand that passes the #4-hoop cage and fails after #5
         # hoops move the longitudinal bars inward. No fake capacity formula.
         old=check_beam_flexure_pos(1.,self.cfg).capacity
@@ -59,6 +75,7 @@ class CageClosureTests(unittest.TestCase):
 
     def test_capacity_evidence_is_rebuilt_on_installed_bar_positions(self):
         from Design import SMRF_Capacity_Design as cd
+        self.use_unsnapped_cage()
         covers=[]
         def build(state):
             covers.append(state['beam']['centroid_offset_in'])

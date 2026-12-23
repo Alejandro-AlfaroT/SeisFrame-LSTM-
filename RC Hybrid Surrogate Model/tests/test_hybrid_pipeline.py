@@ -6,7 +6,6 @@ import unittest
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
 
 
 MODEL_ROOT = Path(__file__).resolve().parents[1]
@@ -14,22 +13,23 @@ if str(MODEL_ROOT) not in sys.path:
     sys.path.insert(0, str(MODEL_ROOT))
 
 from rc_hybrid_surrogate.data import (
-    HybridDataset,
     NormalizationStats,
-    collate_hybrid,
     discover_samples,
     grouped_split,
+    make_loader,
     stratified_grouped_split,
 )
 from rc_hybrid_surrogate.losses import masked_smooth_l1
-from rc_hybrid_surrogate.model import HybridGNNLSTM
+from rc_hybrid_surrogate.model import make_model
 from rc_hybrid_surrogate.embeddings import export_parameter_space
 from rc_hybrid_surrogate.plotting import LossPlotter
 from rc_hybrid_surrogate.features import (
     ENGINEERED_FEATURE_NAMES,
+    FEATURE_CACHE_VERSION,
     MOTION_FEATURE_NAMES,
     EngineeredFeatureCache,
     GRAVITY_IN_PER_SEC2,
+    load_configured_features,
     load_group_intensity_scores,
     pseudo_spectral_acceleration,
 )
@@ -117,6 +117,42 @@ class HybridPipelineTests(unittest.TestCase):
         self.assertNotIn("x_pgv_in_per_sec", selected.feature_names)
         self.assertIn("period_x_mode_1_sec", selected.feature_names)
         self.assertIn("psa_x_at_period_x_g", selected.feature_names)
+
+    def test_configured_features_preserve_checkpoint_order_and_dimension(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "cache.json"
+            self.assertIsNone(load_configured_features(path, {}))
+            path.write_text(json.dumps({
+                "version": FEATURE_CACHE_VERSION,
+                "feature_names": ENGINEERED_FEATURE_NAMES,
+                "samples": {"case": list(range(len(ENGINEERED_FEATURE_NAMES)))},
+            }), encoding="utf-8")
+            config = {
+                "engineered_feature_groups": ["interaction", "modal"],
+                "engineered_feature_dim": 10,
+            }
+            cache = load_configured_features(path, config)
+            self.assertEqual(cache.feature_names[0], "psa_x_at_period_x_g")
+            self.assertEqual(cache.vector("case")[0], ENGINEERED_FEATURE_NAMES.index("psa_x_at_period_x_g"))
+            with self.assertRaisesRegex(ValueError, "engineered_feature_dim"):
+                load_configured_features(path, {**config, "engineered_feature_dim": 9})
+
+    def test_evaluation_batch_override_keeps_training_time_sampling(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _write_sample(root, 1, 1, steps=11)
+            _write_sample(root, 2, 2, steps=7)
+            records = discover_samples([root])
+            stats = NormalizationStats.calculate(records)
+            config = {"sequence_stride": 2, "maximum_steps": 5, "batch_size": 2}
+            validation = next(iter(make_loader(records, stats, config, shuffle=False)))
+            test = list(make_loader(records, stats, config, shuffle=False, batch_size=1))
+            self.assertEqual(validation["lengths"].tolist(), [5, 4])
+            self.assertEqual(len(test), 2)
+            for i, row in enumerate(test):
+                length = row["lengths"].item()
+                self.assertEqual(validation["sample_ids"][i], row["sample_ids"][0])
+                torch.testing.assert_close(validation["target"][i, :length], row["target"][0])
 
     def test_response_spectrum_peaks_near_sine_period(self):
         dt = 0.01
@@ -298,23 +334,21 @@ class HybridPipelineTests(unittest.TestCase):
                 },
             )
             stats = NormalizationStats.calculate(records, engineered)
-            dataset = HybridDataset(records, stats, engineered_features=engineered)
-            loader = DataLoader(
-                dataset,
-                batch_size=2,
-                collate_fn=collate_hybrid,
-                shuffle=False,
-            )
+            config = {
+                "batch_size": 2,
+                "data_loader_workers": 0,
+                "sequence_stride": 1,
+                "graph_hidden_dim": 16,
+                "graph_layers": 2,
+                "condition_dim": 12,
+                "lstm_hidden_dim": 20,
+                "lstm_layers": 1,
+                "dropout": 0.0,
+                "engineered_feature_dim": 4,
+            }
+            loader = make_loader(records, stats, config, shuffle=False, engineered_features=engineered)
             batch = next(iter(loader))
-            model = HybridGNNLSTM(
-                graph_hidden_dim=16,
-                graph_layers=2,
-                condition_dim=12,
-                lstm_hidden_dim=20,
-                lstm_layers=1,
-                dropout=0.0,
-                engineered_dim=4,
-            )
+            model = make_model(config)
             prediction = model(batch)
             loss = masked_smooth_l1(prediction, batch["target"], batch["mask"])
             loss.backward()

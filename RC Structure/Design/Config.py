@@ -147,6 +147,10 @@ class RebarConfig:
     # tie-break among cages that pass; strength and the joint rule still
     # decide. Ordinary joint coordination in practice.
     col_prefer_fewest_beam_layers: bool = True
+    # The strength of the story below the top as a preference of the choice of the top frame-column bars (opt-in, 2026-12-22;
+    # Design.Story_Strength_Choice, grouped route only): None or "story_strength_v1". None leaves the choice and the request
+    # identity as they were.
+    top_column_bars: Optional[str] = None
 
     rho_col_min: float = 0.01
     rho_col_max: float = 0.06
@@ -557,6 +561,9 @@ class FloorAnalysisConfig:
     # The reinforcement detailing basis of the frame-plus-transfer route (2026-11-07): closed-form code rules
     # (Design.SMRF_Conventional_Detail); "physical_3d_v2" selects the 3D bar inventory, which the computed route uses.
     detail_basis: str = "conventional_detailing_v1"
+    # Optional through-running supplemental bars for the 318-25 grouped pilot.
+    # None preserves the earlier uniform-layer selection and request schema.
+    slab_placement: Optional[str] = None
 
 
 # The one PROBE refinement plan both probe factories (Design/Verify_Designs
@@ -643,6 +650,11 @@ class CapacityPolicy:
     # value (a record without the key is read as it, never relabelled). ``chapter_15_table_v1`` takes the Chapter 15
     # table's own coefficient for the same joint.
     gravity_joint_strength_basis: str = "table_18_8_4_3_row_v1"
+    # Beam laps staggered along the span (opt-in, 2026-12-21; Design.SMRF_Staggered_Laps, grouped 318-25 route only).
+    # The choices are open code readings, each off unless named here. None and () keep the laps of Design.SMRF_Beam_Laps
+    # and leave the request identity as it was.
+    beam_lap_method: Optional[str] = None
+    beam_lap_choices: Tuple[str, ...] = ()
 
 
 # ---------------------------------------------------------------------------

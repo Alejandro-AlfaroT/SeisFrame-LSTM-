@@ -63,6 +63,10 @@ SYSTEMS = (SYSTEM_SFRS, SYSTEM_GRAVITY)
 # beam and one interior beam, each the same at every story.
 SYSTEM_POLICY_ID = "system_uniform_v1"
 SYSTEM_BANDED_POLICY_ID = "system_three_story_v1"
+# The three-story policy with the four corner columns as their own design tie (user decision 2026-12-07, "corner
+# columns need their own set of rules"; added 2026-12-21). Bands, layout and size rules are system_three_story_v1's.
+SYSTEM_CORNER_BANDED_POLICY_ID = "system_three_story_corner_v1"
+CORNER_COLUMN_TIE = "corner_column"
 # The seismic force-resisting layout of a system policy (user proposal 2026-10-18): the four perimeter frames alone, or
 # the perimeter frames plus a centered core ring, the frames around the middle bay (odd bay count) or the two middle
 # bays (even bay count) in each direction. The core ring's beams and the columns at its nodes join the SFRS; a column
@@ -91,6 +95,17 @@ SYSTEM_DESIGN_TIES = {
 }
 
 
+def design_ties(policy_id=None):
+    """{family: {member_type, locations, system}} of a system policy's design ties: the four of SYSTEM_DESIGN_TIES, and
+    under the corner policy the corner columns as a fifth, apart from the other perimeter columns."""
+    if policy_id != SYSTEM_CORNER_BANDED_POLICY_ID:
+        return SYSTEM_DESIGN_TIES
+    frame = SYSTEM_DESIGN_TIES["sfrs_column"]
+    return {"sfrs_column": {**frame, "locations": tuple(v for v in frame["locations"] if v != "corner")},
+            CORNER_COLUMN_TIE: {**frame, "locations": ("corner",)},
+            **{name: tie for name, tie in SYSTEM_DESIGN_TIES.items() if name != "sfrs_column"}}
+
+
 def core_lines(bays):
     """The two grid lines bounding the centered core in one direction: the middle bay for an odd bay count, the two
     middle bays for an even count (the figure of 2026-10-18). Needs at least 3 bays, else the ring would lie on the
@@ -111,7 +126,8 @@ def layout_of(policy_id):
 
 def is_banded_policy(policy_id):
     """A system policy with three-story bands (user decision 2026-10-17) and the no-upward-growth rule."""
-    return policy_id in (SYSTEM_BANDED_POLICY_ID, SYSTEM_CORE_BANDED_POLICY_ID, SYSTEM_CORE_LINES_BANDED_POLICY_ID)
+    return policy_id in (SYSTEM_BANDED_POLICY_ID, SYSTEM_CORNER_BANDED_POLICY_ID, SYSTEM_CORE_BANDED_POLICY_ID,
+                         SYSTEM_CORE_LINES_BANDED_POLICY_ID)
 
 
 def layout_policy(layout, banded):
@@ -122,8 +138,8 @@ def layout_policy(layout, banded):
 def layout_ladder_next(policy_id):
     """The next system policy of the layout ladder (perimeter, core ring, core lines) with the same banding, or None
     at the top of the ladder or for a policy outside it."""
-    if not is_system_policy(policy_id):
-        return None
+    if not is_system_policy(policy_id) or policy_id == SYSTEM_CORNER_BANDED_POLICY_ID:
+        return None                                          # the corner tie is declared for the perimeter layout only
     layout = layout_of(policy_id)
     index = SFRS_LAYOUT_LADDER.index(layout)
     if index + 1 >= len(SFRS_LAYOUT_LADDER):
@@ -175,8 +191,8 @@ def stories_per_band_of(policy_id, num_floor):
 
 
 def is_system_policy(policy_id):
-    return policy_id in (SYSTEM_POLICY_ID, SYSTEM_BANDED_POLICY_ID, SYSTEM_CORE_POLICY_ID, SYSTEM_CORE_BANDED_POLICY_ID,
-                         SYSTEM_CORE_LINES_POLICY_ID, SYSTEM_CORE_LINES_BANDED_POLICY_ID)
+    return policy_id in (SYSTEM_POLICY_ID, SYSTEM_BANDED_POLICY_ID, SYSTEM_CORNER_BANDED_POLICY_ID, SYSTEM_CORE_POLICY_ID,
+                         SYSTEM_CORE_BANDED_POLICY_ID, SYSTEM_CORE_LINES_POLICY_ID, SYSTEM_CORE_LINES_BANDED_POLICY_ID)
 
 
 def active_layout():
@@ -191,7 +207,8 @@ def tie_kind(tie):
 
 
 def tie_spec(tie):
-    return SYSTEM_DESIGN_TIES[tie_kind(tie)]
+    kind = tie_kind(tie)
+    return SYSTEM_DESIGN_TIES[kind] if kind in SYSTEM_DESIGN_TIES else design_ties(SYSTEM_CORNER_BANDED_POLICY_ID)[kind]
 
 
 def bands_of(policy_id, num_floor):
@@ -200,10 +217,10 @@ def bands_of(policy_id, num_floor):
     return story_bands(num_floor, stories_per_band_of(policy_id, num_floor))
 
 
-def tie_of_location(member_type, location):
-    """The design tie of a group under the system policy, from its member type and location class."""
+def tie_of_location(member_type, location, policy_id=None):
+    """The design tie of a group under a system policy, from its member type and location class."""
     kind = "column" if member_type == "column" else "beam"
-    for name, tie in SYSTEM_DESIGN_TIES.items():
+    for name, tie in design_ties(policy_id).items():
         if tie["member_type"] == kind and location in tie["locations"]:
             return name
     raise ValueError(f"No design tie for {member_type!r} at {location!r}.")
@@ -230,6 +247,11 @@ SYSTEM_BANDED_POLICY = {**SYSTEM_POLICY, "id": SYSTEM_BANDED_POLICY_ID, "stories
     "basis": "user decision 2026-10-17: perimeter SMRF and gravity systems, one design per system per three-story band",
     "vertical_size_rule": "both section dimensions must be nonincreasing upward on every corresponding column/beam line",
     "vertical_size_rule_enforcement": "installation, evaluation, search proposals and saved-record loading; no acceptance override"}
+SYSTEM_CORNER_BANDED_POLICY = {**SYSTEM_BANDED_POLICY, "id": SYSTEM_CORNER_BANDED_POLICY_ID,
+    "design_ties": {name: {"member_type": tie["member_type"], "locations": list(tie["locations"]), "system": tie["system"]}
+                    for name, tie in design_ties(SYSTEM_CORNER_BANDED_POLICY_ID).items()},
+    "basis": "user decision 2026-12-07: system_three_story_v1 with the corner columns designed apart from the rest of the "
+             "perimeter frame lines"}
 _CORE_POLICY_TEXT = {
     "sfrs_layout": SFRS_LAYOUT_PERIMETER_CORE,
     "core_rule": ("centered core: the frames around the middle bay (odd bay count) or the two middle bays (even bay count) in "
@@ -269,6 +291,7 @@ SYSTEM_CORE_LINES_POLICY = {**SYSTEM_POLICY, **_CORE_LINES_POLICY_TEXT, "id": SY
 SYSTEM_CORE_LINES_BANDED_POLICY = {**SYSTEM_BANDED_POLICY, **_CORE_LINES_POLICY_TEXT, "id": SYSTEM_CORE_LINES_BANDED_POLICY_ID,
     "basis": "user direction 2026-10-18: more frames around the core when the ring is not enough; one design per system per three-story band"}
 POLICIES.update({POLICY_ID: POLICY, SYSTEM_POLICY_ID: SYSTEM_POLICY, SYSTEM_BANDED_POLICY_ID: SYSTEM_BANDED_POLICY,
+                 SYSTEM_CORNER_BANDED_POLICY_ID: SYSTEM_CORNER_BANDED_POLICY,
                  SYSTEM_CORE_POLICY_ID: SYSTEM_CORE_POLICY, SYSTEM_CORE_BANDED_POLICY_ID: SYSTEM_CORE_BANDED_POLICY,
                  SYSTEM_CORE_LINES_POLICY_ID: SYSTEM_CORE_LINES_POLICY, SYSTEM_CORE_LINES_BANDED_POLICY_ID: SYSTEM_CORE_LINES_BANDED_POLICY})
 
@@ -484,7 +507,7 @@ def build_assignments(nx, ny, nz, policy_id=POLICY_ID):
         entry["stories_or_floors"].add(row["story_or_floor"])
         entry["member_tags"].append(row["member_tag"])
         if is_system_policy(policy_id):
-            family = tie_of_location(row["member_type"], row["location_class"])
+            family = tie_of_location(row["member_type"], row["location_class"], policy_id)
             entry["design_tie"] = f"{row['band']}__{family}" if is_banded_policy(policy_id) else family
     group_rows = []
     for gid in sorted(groups):

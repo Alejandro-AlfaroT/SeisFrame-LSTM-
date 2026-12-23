@@ -436,8 +436,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if path.startswith("api/"):
                 raise HTTPException(404)
             candidate = (dist / path).resolve()
-            if path and candidate.is_file() and candidate.is_relative_to(dist.resolve()):
+            if path and candidate.is_file() and candidate.is_relative_to(dist.resolve()) and candidate.name != "index.html":
                 return FileResponse(candidate)
-            return FileResponse(dist / "index.html")
+            # The page names the hashed asset files of the current build, so the browser must
+            # fetch it again on every load (it is under 1 KB); otherwise a rebuilt UI can stay
+            # hidden behind a cached copy for days. The hashed assets themselves may be cached.
+            return FileResponse(dist / "index.html", headers={"Cache-Control": "no-cache"})
 
     return app

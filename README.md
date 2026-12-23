@@ -1,60 +1,107 @@
 # SeisFrame
 
-Simulation-to-dataset pipeline and hybrid GNN-LSTM surrogate (SeisFrame-LSTM) for the nonlinear seismic response of
-reinforced concrete buildings whose lateral system is a perimeter special moment frame with an interior gravity system.
+SeisFrame predicts how reinforced concrete buildings respond to earthquakes. The
+current model predicts member-end moment and plastic rotation histories together
+with story drift. Its training samples come from nonlinear time-history analysis
+(NTHA) of three-dimensional frames in OpenSeesPy.
 
-Nonlinear time-history analysis (NTHA) is the most reliable way to evaluate the seismic response of a reinforced
-concrete frame, but its cost rules it out for large-scale uses such as fragility analysis and regional risk
-assessment. SeisFrame designs code-compliant buildings automatically (ACI 318-19 and ASCE 7-22: perimeter special
-moment frames as the seismic force-resisting system, every interior beam and column as a member not designated as
-part of that system), models them in OpenSees with concentrated-plasticity Ibarra-Medina-Krawinkler (IMK) hinges at
-every member end, calibrates the ground-motion intensities, runs gravity, modal and bidirectional NTHA under PEER
-NGA-West2 ground motions, and exports every run as a graph dataset. The surrogate combines a graph neural network
-over the structural graph with an LSTM over time to predict the response history at a small fraction of the
-simulation cost. See `abstract_draft.md` for the research abstract.
+## From a building to a trained model
 
-## Repository layout
+| Stage | Where to start | What to keep |
+| --- | --- | --- |
+| Sample building geometries | [build_lhs_pilot.py](RC%20Structure/tools/build_lhs_pilot.py) | Screening manifest, sampling seed and shard assignments |
+| Design grouped members | [Genetic design search](RC%20Structure/tools/genetic_design_search/README.md) | Request, candidate records, check results and selected record |
+| Prepare earthquake inputs | [Ground motion catalog](RC%20Structure/Ground_Motions/README.md) | PEER record IDs, component files, time steps and scales |
+| Build and run a saved design | [export_design.py](RC%20Structure/tools/hinge_samples/export_design.py) | Design, gravity state, modes, paired motion, solver status and hinge histories |
+| Check the samples | [Hinge sample format](RC%20Structure/Data_Generation/Hinge_Sample.py) and [force screen](RC%20Structure/tools/hinge_samples/screen_summary.py) | Design and run files, flags, and a reviewed training inventory |
+| Train and evaluate | [ML guide](RC%20Hybrid%20Surrogate%20Model/README.md) | Inventory, split, configuration, checkpoints and validation results |
 
-| Path | Purpose |
-|---|---|
-| `RC Structure/` | The OpenSees pipeline. `Design/` holds the design automation: the grouped-design engine (`Grouped_Runner.py` is the entry point; `Grouped_Design`, `Grouped_Search`, `Grouped_Record`, `Group_Selection`, `Group_Capacity`), the two-system basis (`Perimeter_Systems.py`, `Gravity_Frame_Members.py`), the ACI 318-19 checks, capacity design, joints, slab, diaphragm and qualification modules, and the uniform route the grouped engine builds on (`Design_Driver`, `Uniform_Search`, `Section_Design`, `Verify_Designs`). `Model/` holds member groups, sections, IMK hinge calibration and the model builder. `Analysis/` holds gravity, modal, pushover, response-spectrum and NTHA drivers. `Loads/` holds gravity, ELF and ground-motion loading. `Data_Generation/` holds the parameterized dataset generator, the weighted seismic-intensity calibration and the graph and hybrid exporters. `Ground_Motions/` holds the record manifest and set definitions (raw and processed records stay out of git). `tools/` holds the roster builder, the batch driver and the multi-device calibration launchers. `tests/` holds the unit tests. `Main.py` builds, designs and analyses one frame by hand. |
-| `RC Hybrid Surrogate Model/` | The GNN-LSTM surrogate: dataset schema, feature engineering, model, losses, metrics, training and evaluation scripts, and experiment configs. Its own `README.md` documents the baseline task, leakage control and training commands. |
-| `structural-analysis-kit/` | A portable analysis workspace for inspecting and comparing generated datasets across devices, with per-device profiles kept out of git. See its `README.md`. |
-| `projector_share/` | A TensorFlow Embedding Projector bundle of surrogate embeddings for the 3,800-case dataset. |
-| `code_map/` | One node per script and one edge per import; `python code_map/build_code_map.py` regenerates it. |
-| `cortex/` | CORTEX, a local knowledge base for the project's notes, facts, decisions and sessions (FastAPI + SQLite FTS5, React + Three.js brain view), seeded from the SeisFrame Obsidian vault. See its `README.md`. |
-| `abstract_draft.md` | Research abstract. |
-| `run_rc_structure.ps1` | Windows launcher that runs `RC Structure/Main.py` in the `OpPy` conda environment. |
+The frame model uses a graph encoder and an LSTM. The hinge model uses the frame
+history to update each hinge's state. The capstone used a GRU for that step.
+Use `train_hinge_study.py` for an inventory-based study and `train_hinges.py` for
+a pilot with explicit holdouts. The earlier roof-displacement model has its own
+data format and trainer, `train.py`.
 
-## Design basis (2026-10-16)
+## Check the setup without launching a design or simulation
 
-- Perimeter special moment frames carry the seismic forces; interior beams and columns are the gravity system
-  (ACI 318-19 18.14), designed for gravity and checked for compatibility with the design displacement
-  (ASCE 7-22 12.12.5). One design per system: one perimeter column, one interior column, one perimeter beam, one
-  interior beam, the same at every story; one concrete grade per member type.
-- The iterative design moves concrete strength first, then reinforcement, then section size; columns are capped at
-  32 in. The grouping policy, the lever order and every rule version are part of each design record's request
-  identity, and qualification recomputes the evidence from the saved record.
-- The nonlinear model keeps every member with its IMK hinges; the design credits the perimeter only.
+Run these PowerShell commands from the repository root. Create the environment
+once, then activate it in each new shell.
 
-## Running
-
-Design a roster of structures (two-system basis, five cases at a time):
-
-```
-python "RC Structure/tools/build_lhs_pilot.py" --count 100 --seed <seed> --shards 1 --name <name> --out "RC Structure/pilots/<name>"
-python "RC Structure/tools/run_grouped_batch.py" --manifest "RC Structure/pilots/<name>/screening_plan.json" --output-root <new dir> --workers 5 --probe-date <YYYY-MM-DD>
+```powershell
+conda env create -f "RC Structure/environment-generation.yml"
+conda activate OpPy
+python "RC Structure/Main.py" --plan-only
+python "RC Structure/Ground_Motion_Main.py" --catalog-summary
+python "RC Structure/tools/hinge_samples/export_design.py" run --help
 ```
 
-One case by hand: `python "RC Structure/Design/Grouped_Runner.py" --manifest <plan> --case-id case_0001 --seed-column 18 18 6 --seed-beam 14 20 5 --max-feasibility-trials 16 --max-reduction-trials 6 --output-dir <new dir>`.
+On Windows, `./run_rc_structure.ps1 --plan-only` also previews a single grouped
+building. Without the flag, the launcher starts the grouped design and its
+gravity and modal checks. Use the saved-design exporter for earthquake analysis.
 
-Generation, calibration and training: `RC Structure/Data_Generation/Generate_Parameterized_Dataset.py`,
-`Run_Weighted_Seismic_Calibration.py` (with the launchers in `tools/multi_device_calibration/`), and
-`RC Hybrid Surrogate Model/train.py` (see that README).
+## Preview a redesign
 
-## Environment
+This example creates a one-case roster in a fresh directory, then checks the
+genetic search request. Choose another name if the directory already exists.
+The seed dimensions are example inputs in inches and the strengths are in ksi.
 
-The generation pipeline runs in a conda environment named `OpPy`, specified in `RC Structure/environment-generation.yml`:
-Python 3.12, NumPy, SciPy, Matplotlib, `openseespy==3.8.0.0`. The surrogate additionally needs PyTorch and PyTorch
-Geometric (`RC Hybrid Surrogate Model/requirements.txt`). Tests: `python -m unittest discover -s "RC Structure/tests"`
-from `RC Structure`.
+```powershell
+$roster = 'RC Structure/outputs/preview'
+python "RC Structure/tools/build_lhs_pilot.py" --count 1 --shards 1 --seed 42 --name preview --out $roster
+python "RC Structure/tools/genetic_design_search/run.py" --engine generation_v3 `
+  --manifest "$roster/screening_plan.json" --case-id case_0001 --grouping system_three_story_v1 `
+  --seed-column 30 30 6 --seed-beam 16 30 5 --aci-edition 318-25 `
+  --max-evaluations 128 --max-generations 42 --max-wall-seconds 86400 --plan-only
+```
+
+The example supplies the redesign limits explicitly. The controller checks
+elapsed time between steps, so an evaluation in progress may finish after the
+limit. The default concrete basis remains ACI 318-19. The 318-25 option covers
+the conventional grouped design path. A passing search candidate still needs
+engineering review before release for generation.
+
+## Reproducing a run
+
+- Use the analysis profile, risk category, grouping, lateral design basis,
+  damping policy and force screen saved for that run. The defaults differ from
+  the capstone settings. The capstone used Risk Category II,
+  `perimeter_leaning_gravity_v1`, `initial_modal_damping_cap_025_v1` and
+  `sample_peak_over_phi_vn_v1`. A force flag stays with the sample.
+- The exporter's `design` command builds a saved grouped record and writes its
+  design files. Its `run` command adds one scaled pair of horizontal components.
+  Diagnostic runs on unreleased designs retain that status. Keep the raw records,
+  outputs, checkpoints and inventories separately from Git.
+- Saved designs and calibration plans check source versions. Use
+  [source_fingerprint.py](RC%20Structure/tools/source_fingerprint.py) to compare
+  machines. Keep the original checkout and inputs for a frozen run.
+
+## Other supported workflows
+
+- [Grouped batches](RC%20Structure/tools/run_grouped_batch.py) and
+  [uniform verification](RC%20Structure/Design/Verify_Designs.py) use the
+  matching screening manifest. The checked-in pilot is historical. Generate a
+  new manifest when the population changes.
+- [Weighted intensity calibration](RC%20Structure/tools/multi_device_calibration/README.txt)
+  selects scales for saved designs. [Fixed-design diagnostics](RC%20Structure/Analysis/Fixed_Design_Diagnostics.py)
+  support directional pushovers and individual earthquake records.
+- [Parameterized generation](RC%20Structure/Data_Generation/MULTI_DEVICE_SETUP.md)
+  and the hybrid exporter support the earlier roof model.
+- [SeisFrame Studio](SeisFrame%20Studio/README.md) runs inference and displays
+  results. The [analysis kit](structural-analysis-kit/README.md) inspects saved
+  datasets. [CORTEX](cortex/README.md) manages research notes.
+
+## Development
+
+With the ML dependencies installed, run tests from the repository root.
+The structural suite uses pytest in addition to the generation dependencies.
+Some integration tests require local records or solver fixtures.
+
+```powershell
+Push-Location "RC Structure"
+try { python -m pytest tests } finally { Pop-Location }
+python -m unittest discover -s "RC Hybrid Surrogate Model/tests"
+```
+
+Run `python code_map/build_code_map.py` to refresh the [code map](code_map/CODE_MAP.md).
+It indexes imports and script references in both Python trees. Command-line
+tools can have no incoming imports and still be part of a workflow.

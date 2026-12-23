@@ -66,11 +66,7 @@ def expected_identity(case, cfg, profile_id=None):
     with _INPUT_LOCK:
         snapshot = dict(vars(sp))
         try:
-            go.apply_geometry_overrides({
-                "NUM_BAY_X": case["num_bay_x"], "NUM_BAY_Y": case["num_bay_y"],
-                "NUM_FLOOR": case["num_floor"], "STORY_H": 12.0 * case["story_height_ft"],
-                "BAY_X": 12.0 * case["bay_x_width_ft"], "BAY_Y": 12.0 * case["bay_y_width_ft"],
-            }, variant_name=case["geometry_name"], emit=False)
+            go.apply_geometry_overrides(go.overrides_of_case(case), variant_name=case["geometry_name"], emit=False)
             sp.apply_seismic_site(case["seismic_site"])
             if profile_id:
                 from Model.Analysis_Profile import apply_profile
@@ -99,6 +95,8 @@ def validate_record(record, expected):
                        ("bay_y_in", "BAY_Y"), ("story_h_in", "STORY_H")):
         if geometry.get(field) != identity["inputs"][key]:
             raise ValueError(f"Saved geometry {field} differs from request identity.")
+    if geometry.get("ground_story_h_in") != identity["inputs"].get("GROUND_STORY_H"):
+        raise ValueError("Saved geometry ground_story_h_in differs from request identity.")
 
 
 def checked_result(case, out_dir, saved, expected, probe, probe_date):

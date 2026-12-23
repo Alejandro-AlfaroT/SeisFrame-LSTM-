@@ -39,8 +39,15 @@ import copy
 from Design.SMRF_Common import SCOPE_EXCLUDED_ROWS, SCOPE_EXCLUSIONS, check_row_problems
 from Design import SMRF_Joints as joint_rules
 from Design.SMRF_Joints import SCWB_EXCEPTION_CLAUSE
+from Design import ACI_Edition as aci
 
 CONTRACT_VERSION = "grouped_code_check_contract_v7_frame_transfer_conventional"
+
+
+def contract_version():
+    return "grouped_code_check_contract_v10_aci318_25_beam_contact_laps" if aci.is_2025() else CONTRACT_VERSION
+
+
 SCOPE = {
     "id": "aci318_19_smrf_candidate_code_checks_v2",
     "basis": ["ACI 318-19 Chapter 18 special moment frames and the chapters it references (as implemented)",
@@ -89,8 +96,10 @@ SLAB_COMPLETION_REQUIRED = (("slab_strip_cover", ""), ("slab_strip_face_mat_clea
                             ("slab_integrity_bottom_bars_through_column", ""),
                             # Structural items, each resolved on its own as passing or assessed not applicable (2026-11-01).
                             ("slab_two_way_shear_applicability", ""), ("slab_column_local_minimum_steel", ""))
-COMPUTED_SLAB_COMPLETION_REQUIRED = tuple(item for item in SLAB_COMPLETION_REQUIRED
-    if item[0] not in ('slab_two_way_shear_applicability','slab_column_local_minimum_steel')) + (
+# Support reactions and couples are available only in the installed-floor check.
+STRIP_COMPLETION_REQUIRED = tuple(item for item in SLAB_COMPLETION_REQUIRED
+    if item[0] not in ('slab_two_way_shear_applicability','slab_column_local_minimum_steel'))
+COMPUTED_SLAB_COMPLETION_REQUIRED = STRIP_COMPLETION_REQUIRED + (
     ('slab_computed_physical_mat_inventory',''),) + tuple((name,layer)
     for layer in ('x_top','x_bottom','y_top','y_bottom') for name in (
         'slab_computed_layout_definition','slab_strip_minimum_flexural_steel','slab_strip_maximum_spacing',
@@ -119,6 +128,17 @@ def scope_for_common_actions(required):
             "Actual signed slab/beam/diaphragm actions, complete cases, shared steel and development, "
             "concurrent torsion, diaphragm collectors/chords, and each of the seven method dispositions; "
             "computed missing evidence blocks acceptance independently of any profile review")
+    if aci.is_2025():
+        scope["id"] = ("aci318_25_smrf_research_v1_frame_transfer" if required
+                       else "aci318_25_smrf_research_v1_frame_only")
+        scope["design_basis"] = aci.basis()
+        scope["basis"][0] = "ACI CODE-318-25, US first printing with errata through 2026-09-24, scoped candidate checks"
+        scope["excluded"]["fire_resistance"] = "Fire resistance is outside the seismic research scope"
+        if required:
+            scope["families"]["floor"] = ("Conventional floor load transfer, integrity bars and diaphragm checks "
+                                           "(ACI 318-25 Chapters 8, 12 and 18.12, ASCE 7-22 12.10)")
+        else:
+            scope["excluded"]["diaphragm"] = "Diaphragm, collector and chord checks require floor transfer"
     return scope
 
 
@@ -160,7 +180,8 @@ def realized_identity(state_identity, slab_thickness_in=None, slab_record=None):
     slab thickness and the selected slab layout with the inputs and floor context it was priced on. Changing any
     slab bar, cage, hoop or the slab changes it."""
     inputs = (slab_record or {}).get("inputs") if isinstance(slab_record, dict) else None
-    return _sha({"member_groups": state_identity, "slab_thickness_in": slab_thickness_in,
+    return _sha({**({"design_basis": aci.basis()} if aci.is_2025() else {}),
+                 "member_groups": state_identity, "slab_thickness_in": slab_thickness_in,
                  "slab_layout": (slab_record or {}).get("layout") if isinstance(slab_record, dict) else None,
                  "slab_inputs": (inputs or {}).get("slab"), "slab_context": (inputs or {}).get("context")})
 
@@ -169,11 +190,17 @@ def compact_row(family, check):
     """One check row as the contract keeps it: identity, status, numbers and the reason codes, with its family."""
     if not isinstance(check, dict):
         return {"family": family, "id": None, "location": "", "status": None, "row_problems": ["not_a_record"]}
+    if not aci.matches_row(check):
+        raise ValueError("Refusing to convert evidence from another or unspecified concrete code basis")
     details = check.get("details") if isinstance(check.get("details"), dict) else {}
     kept = {key: details[key] for key in DETAIL_KEYS if key in details}
+    if aci.is_2025() and (family == "floor" or check.get("id") == "member.shear_phi"):
+        # Preserve the controlling case and the assumptions needed to audit it.
+        kept = dict(details)
     if isinstance(details.get("upstream_reasons"), list):
         kept["upstream_reasons"] = details["upstream_reasons"][:6]
-    return {"family": family, "id": check.get("id"), "clause": check.get("clause"), "location": check.get("location", ""),
+    return {**({"basis_id": aci.REDESIGN_ID} if aci.is_2025() else {}),
+            "family": family, "id": check.get("id"), "clause": check.get("clause"), "location": check.get("location", ""),
             "status": check.get("status"), "demand": check.get("demand"), "capacity": check.get("capacity"),
             "comparison": check.get("comparison"), "units": check.get("units", ""), "details": kept}
 
@@ -277,6 +304,8 @@ def evaluation_inventory(evaluation, cfg=None):
     if thickness is not None and (type(thickness) not in (int, float) or not math.isfinite(thickness) or thickness <= 0):
         raise ValueError("the final slab thickness must be positive and finite, or explicitly None for no slab")
     basis = evaluation.get("detail_basis")
+    if aci.is_2025() and basis != _config(cfg).floor_analysis.detail_basis:
+        raise ValueError("Missing or inconsistent 318-25 detailing basis")
     previous = (sp.SLAB_THICKNESS_IN, sp.SLAB_REINFORCEMENT, sp.DETAIL_BASIS)
     try:
         sp.SLAB_THICKNESS_IN = thickness
@@ -304,6 +333,11 @@ def expected_inventory(state, cfg=None):
     from Design import Group_Capacity as gc
     from Model import Member_Groups as mg
     cfg = _config(cfg)
+    aci.check_floor_path(cfg)
+    if aci.is_2025() and mg.is_system_policy(state.policy_id):
+        from Design.SMRF_Capacity_Design import GRAVITY_JOINT_CHAPTER_15_TABLE
+        if cfg.capacity.gravity_joint_strength_basis != GRAVITY_JOINT_CHAPTER_15_TABLE:
+            raise ValueError("318-25 requires the Chapter 15 gravity joint basis for system policies")
     counts = state.counts
     nx, ny, nf = counts["num_bay_x"], counts["num_bay_y"], counts["num_floor"]
     if (sp.NUM_BAY_X, sp.NUM_BAY_Y, sp.NUM_FLOOR) != (nx, ny, nf):
@@ -316,6 +350,8 @@ def expected_inventory(state, cfg=None):
     for gid, group in sorted(state.groups.items()):
         design = state.designs[gid]
         exact.add(("strength", "member.strength", gid))
+        if aci.is_2025():
+            exact.add(("capacity", "member.shear_phi", gid))
         exact.add(("capacity", "detailing.splice_location", gid))
         exact.add(("capacity", "detailing.splice_physical_detail", gid))
         if system and state.system_of(gid) == mg.SYSTEM_GRAVITY:
@@ -323,6 +359,9 @@ def expected_inventory(state, cfg=None):
         if design.is_column:
             for name in ("column.capacity_shear_section", "column.hoops_selected", "column.supported_bar_spacing",
                          "column.cage_layout", "column.bar_bond_development"):
+                if aci.is_2025() and gid in gravity_groups and name == "column.bar_bond_development":
+                    not_applicable.append(("capacity", name, gid, "Non-SFRS column, ACI 318-25 18.14.3.2(b) / 18.14.3.3(c)"))
+                    continue
                 exact.add(("capacity", name, gid))
         else:
             for name in ("beam.capacity_shear_section", "beam.hoops_selected", "beam.cage_layout","beam.slab_physical_inventory","beam.torsion_concurrent"):
@@ -415,7 +454,8 @@ def expected_inventory(state, cfg=None):
             exact.update(floor_row_inventory())
         exact.add(("slab", "slab.reinforcement_designed", ""))
         exact.add(("slab", "slab.evidence_current", ""))
-        slab_required=COMPUTED_SLAB_COMPLETION_REQUIRED if computed else SLAB_COMPLETION_REQUIRED
+        slab_required = STRIP_COMPLETION_REQUIRED if aci.is_2025() else (
+            COMPUTED_SLAB_COMPLETION_REQUIRED if computed else SLAB_COMPLETION_REQUIRED)
         conditional.append({"trigger": ("slab", "slab.reinforcement_designed", ""),
                             "requires": [("slab", name, location) for name, location in slab_required],
                             "description": "the completion and development checks of a selected slab layout"})
@@ -488,7 +528,8 @@ def violation(row):
 def _is_scwb_exception(row):
     """Whether a strong-column row claims the 18.7.3.1 exception (its clause, or its recorded flag)."""
     details = row.get("details") if isinstance(row.get("details"), dict) else {}
-    return row.get("clause") == SCWB_EXCEPTION_CLAUSE or details.get("roof_exemption_applied") is True
+    return (row.get("clause") in (SCWB_EXCEPTION_CLAUSE, SCWB_EXCEPTION_CLAUSE.replace("318-19", "318-25"))
+            or details.get("roof_exemption_applied") is True)
 
 
 def code_check_result(rows, expected):
@@ -504,6 +545,9 @@ def code_check_result(rows, expected):
     own identities and reasons; a failing duplicate stays among the known failures.
     """
     exact = expected["exact"]
+    expected_basis = (expected.get("scope_definition") or {}).get("design_basis")
+    if expected_basis != (aci.basis() if aci.is_2025() else None):
+        raise ValueError("The required inventory belongs to a different concrete code basis")
     governed = {(family, name) for family, name, _ in exact}
     permitted = {tuple(key.split("|", 1)) if isinstance(key, str) else tuple(key): set(items)
                  for key, items in (expected.get("review_permitted") or {}).items()}
@@ -516,8 +560,12 @@ def code_check_result(rows, expected):
     excluded = {(f, n, l): item for f, n, l, item in expected.get("excluded", [])}
     applicable_rows = []
     for row in rows:
+        if not isinstance(row, dict) or any(not isinstance(row.get(k, ""), str) for k in ("family", "id", "location")):
+            invalid.append({"state": "invalid", "problems": ["malformed check row or identity"]})
+            continue
         key = (row.get("family"), row.get("id"), row.get("location", ""))
-        if key in not_applicable and row.get("status") == "not_evaluated":
+        wrong_basis = not aci.matches_row(row)
+        if not wrong_basis and key in not_applicable and row.get("status") == "not_evaluated":
             continue
         if key in seen:
             duplicates.append({"family": key[0], "id": key[1], "location": key[2], "status": row.get("status")})
@@ -526,6 +574,8 @@ def code_check_result(rows, expected):
             continue
         seen[key] = row
         state, problems = classify_row(row)
+        if wrong_basis:
+            state, problems = "invalid", ["mismatched or missing concrete code basis"]
         if key in excluded and state != "invalid":
             label = (row.get("details") or {}).get("scope_exclusion")
             if state == "unknown" and isinstance(label, dict) and label.get("item") == excluded[key]:
@@ -575,6 +625,7 @@ def code_check_result(rows, expected):
                  for state in ("fail", "unknown", "review")}
     witnesses["fail"] += duplicate_failures
     counts = {state: sum(1 for s in states.values() if s == state) for state in ("pass", "fail", "unknown", "review", "invalid")}
+    counts["invalid"] = len(invalid)
     counts.update(missing=len(missing) + len(pattern_problems), duplicates=len(duplicates), unexpected=len(unexpected),
                   rows=len(rows), required=len(exact))
     families = {}
@@ -592,7 +643,8 @@ def code_check_result(rows, expected):
     for item in witnesses["review"]:
         name = (item.get("review_dependency") or {}).get("item") or "unnamed_review"
         reviews.setdefault(name, []).append(f"{item['id']}@{item['location']}" if item["location"] else item["id"])
-    return {"contract_version": CONTRACT_VERSION, "scope_id": expected.get("scope", SCOPE["id"]), "status": status, "accepted": status == "passed",
+    return {**({"design_basis": aci.basis()} if aci.is_2025() else {}),
+            "contract_version": contract_version(), "scope_id": expected.get("scope", SCOPE["id"]), "status": status, "accepted": status == "passed",
             "complete": not (missing or pattern_problems or counts["unknown"] or invalid or duplicates or unexpected),
             "counts": counts, "families": families,
             "known_failures": witnesses["fail"], "unknown": witnesses["unknown"],
@@ -606,7 +658,8 @@ def code_check_result(rows, expected):
                           "sum": sum(violation(r) for r in applicable_rows),
                           "basis": "dimensionless exceedances of the known failures only"},
             "not_applicable": [{"family": f, "id": n, "location": l, "basis": b} for (f, n, l), b in not_applicable.items()],
-            "excluded": [{"family": f, "id": n, "location": l, "item": item, "basis": SCOPE["excluded"].get(item)}
+            "excluded": [{"family": f, "id": n, "location": l, "item": item,
+                          "basis": (expected.get("scope_definition") or SCOPE)["excluded"].get(item)}
                          for (f, n, l), item in excluded.items()]}
 
 
@@ -670,7 +723,7 @@ def assess_evaluation(evaluation, submitted_identity=None, cfg=None, submitted_s
     "objectives", "nonlinear_performance", "accepted"}.
     """
     problems = []
-    result = {"contract_version": CONTRACT_VERSION, "valid": False, "problems": problems, "classification": "invalid",
+    result = {"contract_version": contract_version(), "valid": False, "problems": problems, "classification": "invalid",
               "numerical_completion": {"complete": False, "flags": {}, "problems": []},
               "preliminary_screen": None, "code_check": None, "known_failures": [], "review_dependencies": [],
               "objectives": {}, "nonlinear_performance": dict(NONLINEAR_STATUS), "accepted": False}
@@ -719,8 +772,11 @@ def assess_evaluation(evaluation, submitted_identity=None, cfg=None, submitted_s
                                     "meaning": "no recorded failure in the screened families and a settled pass; "
                                                "not evidence that every required check passed"}
     block = evaluation.get("code_checks")
-    if not isinstance(block, dict) or block.get("contract_version") != CONTRACT_VERSION:
-        problems.append(f"the code-check rows are missing or not of contract {CONTRACT_VERSION}")
+    if not isinstance(block, dict) or block.get("contract_version") != contract_version():
+        problems.append(f"the code-check rows are missing or not of contract {contract_version()}")
+        return result
+    if block.get("design_basis") != (aci.basis() if aci.is_2025() else None):
+        problems.append("the code-check block belongs to a different ACI edition or errata revision")
         return result
     if block.get("state_identity") != identity:
         problems.append("the code-check rows are bound to another design state")
@@ -745,6 +801,9 @@ def assess_evaluation(evaluation, submitted_identity=None, cfg=None, submitted_s
         problems.append(f"the code-check rows are invalid: {len(recomputed['invalid'])} malformed or mislabelled, "
                         f"{len(recomputed['duplicates'])} duplicated, {len(recomputed['unexpected'])} unexpected")
     reported = evaluation.get("code_check")
+    if aci.is_2025() and (block.get("scope") != expected["scope"] or not isinstance(reported, dict)
+                         or any(reported.get(k) != recomputed[k] for k in ("scope_id", "contract_version", "design_basis", "accepted"))):
+        problems.append("the reported candidate scope, basis or acceptance disagrees with the 2025 readback")
     if not isinstance(reported, dict) or reported.get("status") != recomputed["status"] \
             or reported.get("counts") != recomputed["counts"]:
         problems.append("the evaluator's reported code-check result does not follow from its rows and the "

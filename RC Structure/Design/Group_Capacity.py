@@ -37,13 +37,17 @@ from __future__ import annotations
 import math
 
 import Structure_Parameters as sp
+from Design import ACI_Edition as aci
 from Design import SMRF_Capacity_Design as cd
+from Design import SMRF_Staggered_Laps as staggered
+from Design.Gravity_Frame_Members import gravity_bond_exempt
 from Design.SMRF_Beam_Slab_Strength import CageArrangementError
 from Design.SMRF_Common import SectionAxialDomainError, action_inventory_problems, make_check, not_evaluated
 from Design.SMRF_Joint_Adapter import nominal_rectangular_capacity
 from Design.SMRF_Joints import (MPR_BASIS, JOINT_SHEAR_BASES, JOINT_SHEAR_PHI, BEAM_SHEAR_NO_HOOP,
                                 BEAM_SHEAR_SECTION_INADEQUATE, beam_capacity_shear_envelope, rectangular_joint_area)
 from Design.SMRF_Slab_Reinforcement import slab_strength_eligibility
+from Design.SMRF_Beam_Slab_Strength import local_continuous
 from Design.SMRF_Transitions import column_transition
 from Loads import Perimeter_Strip as perimeter_strip
 from Model import Member_Bar_Layers as bar_layers
@@ -52,6 +56,12 @@ from Model import Member_Properties as mp
 from RC_Design_Check import _design_col_steel_layers
 
 METHOD_VERSION = "aci318_19_group_capacity_design_v6_common_torsion_readback"
+
+
+def method_version():
+    return "aci318_25_group_capacity_design_v3_beam_contact_laps" if aci.is_2025() else METHOD_VERSION
+
+
 # The beam axial applicability and the splice placement are the shared ones of Design.SMRF_Capacity_Design.
 splice_placement, splice_location_check, beam_axial_check = cd.splice_placement, cd.splice_location_check, cd.beam_axial_check
 GRAVITY_FAMILIES = (("seismic_high_gravity", lambda sds: 1.2 + 0.2 * sds, 1.0),
@@ -66,6 +76,8 @@ JOINT_RULE_SFRS = "18.8"
 JOINT_RULE_GRAVITY = "chapter_15"
 JOINT_RULE_CLAUSE = {JOINT_RULE_SFRS: "ACI 318-19 18.8.4",
                      JOINT_RULE_GRAVITY: "ACI 318-19 15.4.2 (15.4.1.1(b) nominal beam strengths; Table 15.4.2.3; Table 21.2.1(b))"}
+JOINT_RULE_CLAUSE_25 = {JOINT_RULE_SFRS: "ACI 318-25 18.8.4, 21.2.4.4",
+                        JOINT_RULE_GRAVITY: "ACI 318-25 15.4.2.1(b) nominal beam strengths, 15.5.2, Table 21.2.1(b)"}
 
 
 def joint_rule(entry, axis, state=None):
@@ -175,19 +187,24 @@ def is_gravity_beam_group(state, gid):
             and state.system_of(gid) == mg.SYSTEM_GRAVITY)
 
 
-def beam_group_capacity(gid, state, transfers, sds, strips=None):
+def beam_group_capacity(gid, state, transfers, sds, strips=None, *, actions=None, expected_ids=None, compatibility=None,
+                        outer_row_legs=False):
     """Capacity shear of every member of one beam group and the group's transverse steel: hinge-zone hoops for a
     perimeter-frame group, stirrups throughout at <= d/2 for a gravity-system group (18.14.3.2(a), 2026-10-18).
-    ``strips`` is the {floor: perimeter strip pieces} store one capacity build shares between its groups."""
+    ``strips`` is the {floor: perimeter strip pieces} store one capacity build shares between its groups.
+    ``outer_row_legs`` counts the hoop legs on the bars closest to each face (18.6.4.2), an open choice of the staggered
+    beam laps (Design.SMRF_Staggered_Laps, 2026-12-21); False counts every bar of the face as if in one row."""
     strips = {} if strips is None else strips
     transverse_rule = cd.BEAM_TRANSVERSE_GRAVITY if is_gravity_beam_group(state, gid) else cd.BEAM_TRANSVERSE_SFRS
     design = state.designs[gid]
     rows = bar_layers.group_rows(gid)
     d = design.h_in - max(rows["top"]["centroid_in"], rows["bottom"]["centroid_in"])
     members, worst_ve, worst_mechanism = [], 0.0, 0.0
+    by_tag = {}
     for tag in state.groups[gid]["member_tags"]:
         member = state.member(tag)
         strengths = beam_probable_strengths(member)
+        by_tag[tag] = strengths
         transfer = None if transfers is None else transfers if 'physical_gravity_member_actions' in transfers else transfers[member.story_or_floor]
         for family_name, dead_of, live in GRAVITY_FAMILIES:
             dead = dead_of(sds)
@@ -205,12 +222,24 @@ def beam_group_capacity(gid, state, transfers, sds, strips=None):
             members.append(data)
             worst_ve = max(worst_ve, data["governing_ve_kip"])
             worst_mechanism = max(worst_mechanism, envelope["mechanism_shear_positive_kip"], envelope["mechanism_shear_negative_kip"])
-    result = {"group_id": gid, "members": members, "effective_depth_in": d,
-              **cd.select_beam_hoops(design.b_in, d, design.fc_ksi, sp.FYT_KSI, design.bar_size, sp.BEAM_CLEAR_COVER_IN,
-                                     design.top_bars, design.bot_bars, worst_ve, worst_mechanism, transverse_rule=transverse_rule,
-                                     torsion_at_per_in=float((((sp.BEAM_TORSION_DESIGN or {}).get(gid) or {}).get("at_per_in2")) or 0.0),
-                                     torsion_spacing_limit_in=((sp.BEAM_TORSION_DESIGN or {}).get(gid) or {}).get("spacing_limit_in"))}
     from Design import SMRF_Conventional_Detail as conventional
+    torsion = (sp.BEAM_TORSION_DESIGN or {}).get(gid) or {}
+    phi_check = None
+    if aci.is_2025() and conventional.active():
+        from Design.SMRF_Beam_Shear_Phi import beam_phi_demand, finish_beam_phi
+        phi_check = beam_phi_demand(state, by_tag, members, actions, expected_ids, compatibility,
+                                    is_gravity_beam_group(state, gid), torsion)
+    top_legs, bottom_legs = ((rows["top"]["per_layer"][0], rows["bottom"]["per_layer"][0]) if outer_row_legs else
+                             (design.top_bars, design.bot_bars))
+    result = {"group_id": gid, "members": members, "effective_depth_in": d,
+              **({"hoop_leg_bars": {"outer_row": [top_legs, bottom_legs], "all_bars": [design.top_bars, design.bot_bars]}}
+                 if outer_row_legs else {}),
+              **cd.select_beam_hoops(design.b_in, d, design.fc_ksi, sp.FYT_KSI, design.bar_size, sp.BEAM_CLEAR_COVER_IN,
+                                     top_legs, bottom_legs, worst_ve, worst_mechanism, transverse_rule=transverse_rule,
+                                     torsion_at_per_in=float(torsion.get("at_per_in2") or 0.0),
+                                     torsion_spacing_limit_in=torsion.get("spacing_limit_in"), phi_check=phi_check)}
+    if phi_check is not None:
+        finish_beam_phi(phi_check, result, design, d)
     if not conventional.active():
         from Design.SMRF_Actual_Hoop_Selection import beam_selection
         from Design.SMRF_Splice_Physical import group_beam_lanes
@@ -249,12 +278,14 @@ def beam_shear_fields(result):
     # Without a selected hoop the member has no transverse steel (2026-11-08 review): Av = 0 < Av,min, so the Vc of
     # Table 22.5.5.1(a) does not apply and the hinge zones lack the hoops 18.6.4.1 requires; nothing is credited.
     vc = result["vc_kip"] if selected else 0.0
-    vs_provided = selected["phi_vs_kip"] / cd.PHI_SHEAR if selected else 0.0
-    strength = cd.PHI_SHEAR * (vc + min(vs_provided, result["vs_limit_kip"]))
+    phi = result.get("phi", cd.member_shear_phi())
+    vs_provided = selected.get("vs_net_kip", selected["phi_vs_kip"] / phi) if selected else 0.0
+    strength = phi * (vc + min(vs_provided, result["vs_limit_kip"]))
     fields["phi_vn_left_kip"] = fields["phi_vn_right_kip"] = strength
     fields["shear_capacity_outcome"] = {
         "status": BEAM_SHEAR_SECTION_INADEQUATE if not result["section_adequate"] else BEAM_SHEAR_NO_HOOP,
-        "phi": cd.PHI_SHEAR, "phi_vn_kip": strength, "vc_kip": vc, "vs_provided_kip": vs_provided,
+        "phi": phi, "phi_vn_kip": strength, "vc_kip": vc, "vs_provided_kip": vs_provided,
+        **({"max_vmn_kip": result["phi_check"]["max_vmn_kip"]} if "phi_check" in result else {}),
         "vs_required_kip": result["vs_required_kip"], "vs_limit_kip": result["vs_limit_kip"],
         "hoop_search": result.get("hoop_search"),
         "basis": ("the strength the member has as detailed: phi (Vc + min(Vs provided, 8 sqrt(f'c) bw d)); "
@@ -282,22 +313,24 @@ def column_clear_heights(member):
     from Design.Group_Checks import joint_beam_depth_in
     k, i, j = member.story_or_floor, member.grid_i, member.grid_j
     top, bottom = joint_beam_depth_in(k, i, j), joint_beam_depth_in(k - 1, i, j)
-    physical = sp.STORY_H - 0.5 * top - 0.5 * bottom
-    face = physical if k > 1 else sp.STORY_H - top
+    height = sp.story_height_in(k)
+    physical = height - 0.5 * top - 0.5 * bottom
+    face = physical if k > 1 else height - top
     return {"face": face, "physical": physical}
 
 
-def column_group_capacity(gid, state, actions, cfg):
+def column_group_capacity(gid, state, actions, cfg, *, expected_ids=None, compatibility=None):
     """Capacity shear, confinement and hoops of one column group on its own members' envelopes."""
     design, group = state.designs[gid], state.groups[gid]
     tags = group["member_tags"]
     filtered = [{"id": a["id"], "analysis_succeeded": a.get("analysis_succeeded"),
                  "members": {str(tag): a["members"][str(tag)] for tag in tags}} for a in actions]
     envelopes = cd.column_action_envelopes(filtered, (sp.NUM_BAY_X + 1) * (sp.NUM_BAY_Y + 1))
-    heights = {}
+    heights, member_heights = {}, {}
     for tag in tags:
         member = state.member(tag)
         value = column_clear_heights(member)
+        member_heights[tag] = (member.story_or_floor, value)
         current = heights.setdefault(member.story_or_floor, value)
         heights[member.story_or_floor] = {key: min(current[key], value[key]) for key in value}
     policy = getattr(cfg, "capacity", None)
@@ -318,14 +351,22 @@ def column_group_capacity(gid, state, actions, cfg):
         "column_clear_height_convention": getattr(policy, "column_clear_height_convention", None),
         "stories": sorted(group["stories_or_floors"]), "clear_heights_in": heights,
     }
+    if aci.is_2025() and not gravity_bond_exempt(state, gid):
+        local["require_column_ktr"] = not column_group_bar_bond(gid, state)["length_passes"]
     declared = getattr(policy, "column_shear_method", None)
     if declared not in (None, cd.COLUMN_SHEAR_METHOD_COLUMN_OWN):
         raise mg.GroupedStateError(f"Column shear method {declared!r} is not defined for a grouped design: it splits the beam "
                                    "moments equally between the columns above and below a joint. Use "
                                    f"{cd.COLUMN_SHEAR_METHOD_COLUMN_OWN!r}.")
     try:
-        result = cd.design_column_shear(local, None)
         from Design import SMRF_Conventional_Detail as conventional
+        if aci.is_2025() and conventional.active():
+            from Design.Column_Shear_Phi import column_phi_context
+            context = column_phi_context(local, member_heights, design, actions, expected_ids,
+                                         state.system_of(gid) == mg.SYSTEM_GRAVITY, compatibility)
+            result = cd.design_column_shear(local, None, phi_context=context)
+        else:
+            result = cd.design_column_shear(local, None)
         if not conventional.active():
             from Design.SMRF_Actual_Hoop_Selection import column_selection
             result=column_selection(design,sp.COL_CLEAR_COVER_IN,result,mp.longitudinal_cover_in(design))
@@ -354,7 +395,8 @@ def joint_inventory(state=None):
     state = state or mg.active()
     from Model.Floor_Footprint import physical_floor
     footprints={floor:physical_floor(floor,state) for floor in range(1,sp.NUM_FLOOR+1)}
-    mat_layers=((sp.SLAB_REINFORCEMENT or {}).get("layout") or {}).get("layers",{})
+    mat_layout=(sp.SLAB_REINFORCEMENT or {}).get("layout") or {}
+    mat_layers=mat_layout.get("layers",{})
     joints, types = [], {}
     for level in range(1, sp.NUM_FLOOR + 1):
         for j in range(sp.NUM_BAY_Y + 1):
@@ -380,6 +422,13 @@ def joint_inventory(state=None):
                 footprint=footprints[level]
                 physical_key=((i==0,i==sp.NUM_BAY_X,j==0,j==sp.NUM_BAY_Y),local_phases,
                               tuple(footprint[k] for k in ("x_min_in","x_max_in","y_min_in","y_max_in")))
+                if local_continuous(mat_layout):
+                    # Equal pitch and groups no longer imply the same parallel
+                    # bars. Never query mat placement here: it calls this inventory.
+                    physical_key = (level, i, j)
+                elif sp.has_ground_story():
+                    # The first floor's columns have two heights, so its joints are not those of the floors above.
+                    physical_key = (*physical_key, level == 1)
                 key = (core.group_id, None if above is None else above.group_id,
                        tuple(sorted({b.group_id for b in beams["x"]})) if beams["x"] else None, len(beams["x"]),
                        tuple(sorted({b.group_id for b in beams["y"]})) if beams["y"] else None, len(beams["y"]),physical_key)
@@ -416,7 +465,35 @@ def joint_transition(entry, column_hoops=None, column_axial=None):
     return column_transition(core.design,above.design,**kwargs,physical_context=context)
 
 
-def joint_shear(entry, axis, strengths, transition, beam_hoops, rule=JOINT_RULE_SFRS, gravity_basis=None, reconciled=False):
+def _transverse_faces(transverse, beam_hoops, beam_capacity):
+    """Evidence for each incident beam, including the transverse line's own continuity."""
+    continuous = len(transverse) == 2 and len({b.group_id for b in transverse}) == 1
+    faces = []
+    for b in transverse:
+        design = b.design
+        hoops = beam_hoops.get(b.group_id) or {}
+        data = (beam_capacity or {}).get(b.group_id) or {}
+        # Use the full section depth as a conservative upper bound on d for minimum flexural steel.
+        minimum = sp.beam_rho_min_code(design.fc_ksi, sp.FY_KSI) * design.b_in * design.h_in
+        count = min(design.top_bars, design.bot_bars)
+        bars_ok = continuous and count >= 2 and count * sp.rebar_area(design.bar_size) >= minimum
+        d, vs, threshold = (data.get(k) for k in ("effective_depth_in", "vs_required_kip", "vs_four_root_fc_kip"))
+        s, av = hoops.get("spacing_in"), hoops.get("av_in2")
+        stirrups_ok = False
+        if all(v is not None and math.isfinite(v) and v >= 0 for v in (d, vs, threshold, s, av)) and s > 0:
+            # Tables 9.6.3.4 and 9.7.6.2.2. Full width bounds all interleg gaps from above.
+            av_min = max(.75 * math.sqrt(design.fc_ksi * 1000.), 50.) * design.b_in / (sp.FYT_KSI * 1000.)
+            along, across = ((min(d / 4., 12.), min(d / 2., 12.)) if vs > threshold else
+                             (min(d / 2., 24.), min(d, 24.)))
+            stirrups_ok = ((hoops.get("bar_size") or 0) >= 3 and av / s >= av_min
+                           and s <= along and design.b_in <= across)
+        faces.append({"tag": b.member_tag, "group": b.group_id, "width_in": design.b_in, "depth_in": design.h_in,
+                      "clear_in": mp.beam_clear_span_in(b), "bars_ok": bool(bars_ok), "stirrups_ok": bool(stirrups_ok)})
+    return faces
+
+
+def joint_shear(entry, axis, strengths, transition, beam_hoops, rule=JOINT_RULE_SFRS, gravity_basis=None, reconciled=False,
+                beam_capacity=None):
     """Vj against phi Vn for one joint and direction, from its real incident members.
 
     ``rule`` JOINT_RULE_SFRS: 18.8.4, beam steel at 1.25 fy and the column shear from the probable moments.
@@ -450,23 +527,40 @@ def joint_shear(entry, axis, strengths, transition, beam_hoops, rule=JOINT_RULE_
         return s[f"{moment_key}_negative_kip_in"] if sign == "hogging" else s[f"{moment_key}_positive_kip_in"]
 
     multiplier = 2.0 if level == "roof" else 1.0
+    # Points of inflection at mid-height of the columns above and below: Vcol = Mpr / mean story height (one column at the
+    # roof, hence the multiplier). At the first floor under a taller ground story the mean is proposed, not decided
+    # (open item of 2026-12-01).
+    column_height = sp.STORY_H
+    if sp.has_ground_story():
+        column_height = sp.story_height_in(entry["level"])
+        if level != "roof":
+            column_height = 0.5 * (column_height + sp.story_height_in(entry["level"] + 1))
     if len(beams) == 2:
         # Either sway: one beam hogging at its face, the other sagging.
         sways = []
         for hog, sag in ((beams[0], beams[1]), (beams[1], beams[0])):
             forces = [tension(hog, "hogging"), tension(sag, "sagging")]
-            vcol = (mpr(hog, "hogging") + mpr(sag, "sagging")) / sp.STORY_H * multiplier
+            vcol = (mpr(hog, "hogging") + mpr(sag, "sagging")) / column_height * multiplier
             sways.append((abs(sum(forces) - vcol), forces, vcol, hog.member_tag))
+        vj, forces, vcol, hogging_beam = max(sways, key=lambda item: item[0])
+    elif aci.is_2025():
+        # The face force and the balancing column shear must belong to the same sign.
+        beam = beams[0]
+        sways = []
+        for sign in ("hogging", "sagging"):
+            force = tension(beam, sign)
+            vcol = mpr(beam, sign) / column_height * multiplier
+            sways.append((abs(force - vcol), [force], vcol, beam.member_tag if sign == "hogging" else None))
         vj, forces, vcol, hogging_beam = max(sways, key=lambda item: item[0])
     else:
         beam = beams[0]
         sign = "hogging" if tension(beam, "hogging") >= tension(beam, "sagging") else "sagging"
         forces = [max(tension(beam, "hogging"), tension(beam, "sagging"))]
-        vcol = max(mpr(beam, "hogging"), mpr(beam, "sagging")) / sp.STORY_H * multiplier
+        vcol = max(mpr(beam, "hogging"), mpr(beam, "sagging")) / column_height * multiplier
         vj, hogging_beam = abs(sum(forces) - vcol), beam.member_tag if sign == "hogging" else None
     mixed = bool((entry.get("mixed") or {}).get(axis))
     bw = min(b.design.b_in for b in beams)                       # the lesser web at a mixed joint (conservative aj)
-    beam_depth = max([b.design.h_in for b in beams] + [b.design.h_in for b in transverse])
+    beam_depth = max(b.design.h_in for b in (beams if aci.is_2025() else beams + transverse))
     clear = min(mp.beam_clear_span_in(b) for b in beams)
     transverse_clear = min((mp.beam_clear_span_in(b) for b in transverse), default=0.0)
     above = entry["above"]
@@ -487,7 +581,8 @@ def joint_shear(entry, axis, strengths, transition, beam_hoops, rule=JOINT_RULE_
         level, len(beams), len(transverse),
         transverse_design.b_in if transverse_design is not None else bw, depth, beam_depth, depth, clear, transverse_clear,
         column_clear, None if transverse_design is None else (transverse_design.top_bars, transverse_design.bot_bars),
-        None if hoops is None else hoops.get("bar_size"), continuity)
+        None if hoops is None else hoops.get("bar_size"), continuity,
+        transverse_faces=_transverse_faces(transverse, beam_hoops, beam_capacity) if aci.is_2025() else None)
     gamma = classification["gamma"]
     capacity_basis, declared_basis = JOINT_SHEAR_BASES[rule], {}
     if rule == JOINT_RULE_GRAVITY and cd.gravity_joint_strength_basis_id(gravity_basis) == cd.GRAVITY_JOINT_CHAPTER_15_TABLE:
@@ -495,7 +590,8 @@ def joint_shear(entry, axis, strengths, transition, beam_hoops, rule=JOINT_RULE_
         row = gamma
         key = (classification["column"]["state"], classification["beam"]["state"], classification["confinement"]["confined"])
         gamma = cd.JOINT_SHEAR_GAMMA_CHAPTER_15[key]
-        table = cd.CHAPTER_15_JOINT_TABLE_ACI_318_19 if reconciled else cd.CHAPTER_15_JOINT_TABLE
+        table = (cd.CHAPTER_15_JOINT_TABLE_25 if aci.is_2025() else
+                 cd.CHAPTER_15_JOINT_TABLE_ACI_318_19 if reconciled else cd.CHAPTER_15_JOINT_TABLE)
         classification = {**classification, "table": table, "gamma": gamma,
                           "gamma_basis": (f"{table}: column {key[0]}, beam {key[1]}, "
                                           f"{'confined' if key[2] else 'not confined'} -> gamma {gamma:g} "
@@ -505,6 +601,8 @@ def joint_shear(entry, axis, strengths, transition, beam_hoops, rule=JOINT_RULE_
     parallel = len(beams) if bw >= cd.CONFINING_BEAM_WIDTH_RATIO * width else 0
     perpendicular = (len(transverse) if transverse_design is not None
                      and transverse_design.b_in >= cd.CONFINING_BEAM_WIDTH_RATIO * depth else 0)
+    if aci.is_2025():
+        perpendicular = sum(b.design.b_in >= cd.CONFINING_BEAM_WIDTH_RATIO * depth for b in transverse)
     # A reduced column's drawn confinement cannot justify using the entire
     # larger lower-column area. Use the lesser physical section dimensions;
     # retain the classification calculated above so shrinking the area cannot
@@ -526,7 +624,8 @@ def joint_shear(entry, axis, strengths, transition, beam_hoops, rule=JOINT_RULE_
             "nominal_vn_kip": vn, "capacity_basis": capacity_basis,
             'joint_area_dimensions_in': {'parallel': area_depth, 'transverse': area_width},
             'joint_area_basis': 'lesser actual lower/upper section; original classification retained; physical confinement checked separately',
-            "rule": rule, "clause": JOINT_RULE_CLAUSE[rule], "steel_stress_factor": steel_factor,
+            "rule": rule, "clause": (JOINT_RULE_CLAUSE_25 if aci.is_2025() else JOINT_RULE_CLAUSE)[rule],
+            "steel_stress_factor": steel_factor,
             "beam_moment_basis": "probable (1.25 fy)" if rule == JOINT_RULE_SFRS else "nominal (fy)",
             "capacity_topology_and_confinement_checked": False,
             "gamma": gamma, "gamma_basis": classification["gamma_basis"], "classification": classification,
@@ -783,7 +882,11 @@ def scwb_evidence(inventory, actions, expected_ids, state=None, slab_eligibility
                                 "support_face_embedment_in": hook["support_face"]["embedment_available_in"],
                                 "joint_face_embedment_in": hook["joint_face"]["embedment_available_in"],
                                 "confinement_required_25_4_3_4": hook["support_face"]["confinement_required_25_4_3_4"]})
-                        if not eligibility.get("layout_selected"):
+                        physical = family.get("slab_physical_inventory")
+                        if local_continuous(_layout()) and (physical or {}).get("status") != "pass":
+                            cap.update(slab_reason_code="local_inventory_unverified",
+                                       slab_reason="No verified installed bars in the physical flange of this member.")
+                        elif not eligibility.get("layout_selected"):
                             cap.update(slab_reason_code=eligibility.get("reason_code") or "no_slab_layout",
                                        slab_reason="Developed beam-plus-slab section compatibility evidence is missing: "
                                                    + str(eligibility.get("reason")))
@@ -845,6 +948,42 @@ def beam_torsion_evidence(state,expected_ids,beam_capacity,common_torsion=None,c
     return evidence(state,expected_ids,beam_capacity,common_torsion,common_actions=common_actions)
 
 
+def _shear_evidence(data):
+    """Keep the sizing and installed-cage factors visible on each section row."""
+    if not aci.is_2025() or "phi_check" not in data:
+        return {}
+    return {"phi": data["phi"], "installed_phi": data["phi_check"]["installed_phi"],
+            "phi_basis": "ACI 318-25 Table 21.2.1(b) and 21.2.4.1"}
+
+
+def _member_phi_check(gid, tags, data, is_column):
+    """A trial cage and the installed (possibly tied) cage must justify the factor.
+
+    With incomplete evidence only the conservative 0.60 is available. Keep
+    this visible independently of the section-size and strength checks.
+    """
+    clause = "ACI 318-25 Table 21.2.1(b), 21.2.4.1"
+    info = data.get("phi_check") or {}
+    if data.get("phi") not in (.60, .75) or info.get("installed_phi") not in (.60, .75):
+        return not_evaluated("member.shear_phi", clause, "Missing selected or installed shear factor", gid)
+    if is_column:
+        expected = {(int(tag), axis) for tag in tags for axis in ("x", "y")}
+        rows = [((r["member_tag"], axis), r["phi"], r["installed"]["phi"])
+                for axis, stories in data["stories"].items() for entry in stories.values()
+                for r in entry["phi_checks"]]
+    else:
+        expected = {str(tag) for tag in tags}
+        rows = [(tag, r["phi"], r["installed_phi"]) for tag, r in info["members"].items()]
+    complete = bool(expected) and len(rows) == len(expected) and {row[0] for row in rows} == expected
+    selected = min(row[1] for row in rows) if complete else .60
+    installed = min(row[2] for row in rows) if complete else .60
+    ok = data["phi"] <= min(selected, installed) and info["installed_phi"] == installed
+    return make_check("member.shear_phi", clause, int(ok), 1, "==", location=gid,
+                      details={**_shear_evidence(data), "eligible_selected_phi": selected,
+                               "eligible_installed_phi": installed, "member_directions": len(rows),
+                               "expected_member_directions": len(expected), "complete_inventory": complete})
+
+
 def build_group_capacity_design(actions, expected_ids, cfg, transfers=None, state=None, compatibility=None,
                                 slab_eligibility=None, common_torsion=None,common_actions=None):
     """Capacity-design evidence and checks of the installed grouped design.
@@ -872,20 +1011,27 @@ def build_group_capacity_design(actions, expected_ids, cfg, transfers=None, stat
     sds = sp.ASCE_SDS
     from Design import SMRF_Conventional_Detail as conventional
     detail_conventional = conventional.active()
+    # The staggered beam laps and their open choices, when this run declares them (2026-12-21); None otherwise.
+    lap_choices = staggered.declared_choices(cfg)
+    if lap_choices is not None and not detail_conventional:
+        raise ValueError("The staggered beam laps need the conventional detailing basis.")
     torsion_designs = None
     if detail_conventional:
         from Design.SMRF_Conventional_Floor import group_torsion_designs, torsion_rows
         torsion_designs = group_torsion_designs(state, actions)
         sp.BEAM_TORSION_DESIGN = torsion_designs
     strips = {}                     # each floor's perimeter strip pieces, built once for this build (2026-11-06)
-    beams = {gid: beam_group_capacity(gid, state, transfers, sds, strips)
+    beams = {gid: beam_group_capacity(gid, state, transfers, sds, strips, actions=actions,
+                                      expected_ids=expected_ids, compatibility=compatibility,
+                                      outer_row_legs=staggered.OUTER_ROW_LEGS in (lap_choices or ()))
              for gid, group in sorted(state.groups.items()) if group["member_type"] != "column"}
     for gid, data in beams.items():
         # Frame beams (18.6): the signed axial envelope of the strength combinations. Gravity beams keep their own
         # 18.14.3.2(a) axial branch in Design.Perimeter_Systems.gravity_frame_evidence.
         if not is_gravity_beam_group(state, gid):
             data["axial"] = beam_axial_envelope(gid, state, [("strength", a) for a in actions], expected_ids=expected_ids)
-    columns = {gid: column_group_capacity(gid, state, actions, cfg)
+    columns = {gid: column_group_capacity(gid, state, actions, cfg, expected_ids=expected_ids,
+                                         compatibility=compatibility)
                for gid, group in sorted(state.groups.items()) if group["member_type"] == "column"}
     beam_hoops = {gid: data["hoops"] or {} for gid, data in beams.items()}
     column_spacing = {gid: (data["hoops"] or {}).get("spacing_in") for gid, data in columns.items()}
@@ -939,7 +1085,7 @@ def build_group_capacity_design(actions, expected_ids, cfg, transfers=None, stat
             aggregate['supported'] = all(item['supported'] for item in aggregate['contexts'].values())
             aggregate['physically_verified'] = all(item.get('physically_verified', False) for item in aggregate['contexts'].values())
         shear = {axis: joint_shear(entry, axis, strengths, transition, beam_hoops, joint_rule(entry, axis, state),
-                                   gravity_basis=gravity_basis, reconciled=reconciled)
+                                   gravity_basis=gravity_basis, reconciled=reconciled, beam_capacity=beams)
                  for axis in ("x", "y") if entry["beams"][axis]}
         hoop_bar = (columns[entry["core"].group_id]["hoops"] or {}).get("bar_size")
         joint_types[type_id] = {
@@ -969,8 +1115,13 @@ def build_group_capacity_design(actions, expected_ids, cfg, transfers=None, stat
     else:
         torsion=beam_torsion_evidence(state,expected_ids,beams,common_torsion,common_actions)
     checks = list(torsion['checks'])
+    if aci.is_2025():
+        for family, is_column in ((beams, False), (columns, True)):
+            for gid, data in family.items():
+                checks.append(_member_phi_check(gid, state.groups[gid]["member_tags"], data, is_column))
+    local_mats = local_continuous(_layout())
     for gid, data in beams.items():
-        if detail_conventional:
+        if detail_conventional and not local_mats:
             mat_inventory=[]
         else:
             from Design.SMRF_Joint_Mat_Physical import member_slab_inventory
@@ -978,7 +1129,7 @@ def build_group_capacity_design(actions, expected_ids, cfg, transfers=None, stat
                            for tag in state.groups[gid]["member_tags"]] if _layout() is not None else []
         data["slab_physical_inventory"]=mat_inventory
         statuses=[r["status"] for r in mat_inventory]
-        if detail_conventional and _layout() is not None:
+        if detail_conventional and not local_mats and _layout() is not None:
             physical_row=make_check("beam.slab_physical_inventory","ACI 318-19 6.3.2;18.7.3.2;25.4",1,1,"==",location=gid)
         elif "fail" in statuses:
             physical_row=make_check("beam.slab_physical_inventory","ACI 318-19 6.3.2;18.7.3.2;25.4",0,1,"==",location=gid)
@@ -991,7 +1142,8 @@ def build_group_capacity_design(actions, expected_ids, cfg, transfers=None, stat
         physical_row["details"].update(member_inventories=mat_inventory)
         checks.append(physical_row)
         checks.append(make_check("beam.capacity_shear_section", "ACI 318-19 22.5.1.2 with 18.6.5.1 Ve",
-                                 data["vs_required_kip"], data["vs_limit_kip"], "<=", "kip", gid))
+                                 data["vs_required_kip"], data["vs_limit_kip"], "<=", "kip", gid,
+                                 details=_shear_evidence(data)))
         checks.append(make_check("beam.hoops_selected", "ACI 318-19 18.6.4.4 / 18.6.5", int(data["hoops"] is not None), 1, "==",
                                  location=gid))
         checks.append(_cage_check("beam", data["cage"], gid))
@@ -1001,17 +1153,19 @@ def build_group_capacity_design(actions, expected_ids, cfg, transfers=None, stat
         checks.append(make_check("column.capacity_shear_section", "ACI 318-19 22.5.1.2 with 18.7.6.1.1 Ve",
                                  data["governing"]["vs_required_kip"] if data["governing"] else 0.0, data["vs_limit_kip"],
                                  "<=", "kip", gid, details={"column_shear_method": data["column_shear_method"],
-                                                           "clear_height_convention": data["clear_height_convention"]}))
+                                                           "clear_height_convention": data["clear_height_convention"],
+                                                           **_shear_evidence(data)}))
         checks.append(make_check("column.hoops_selected", "ACI 318-19 18.7.5.3 / 18.7.5.4 / 18.7.6",
                                  int(data["hoops"] is not None), 1, "==", location=gid))
         checks.append(make_check("column.supported_bar_spacing", "ACI 318-19 18.7.5.2",
                                  int(data["confinement"]["hx_within_8in_when_required"]), 1, "==", location=gid))
         checks.append(_cage_check("column", data["cage"], gid))
-        bond = column_group_bar_bond(gid, state)
+        if gravity_bond_exempt(state, gid):
+            # Both 18.14.3 branches omit this gate. Perimeter_Systems records the exact branch.
+            continue
+        bond = column_group_bar_bond(gid, state, data)
         data["bar_bond"] = bond
-        checks.append(make_check("column.bar_bond_development", bond["clause"], bond["factored_ld_in"], bond["half_clear_height_in"],
-                                 "<=", "in", gid, details={key: bond[key] for key in (
-                                     "bar_size", "cb", "ktr_in", "confinement_ratio", "ld_in", "clear_height_in", "clear_height_basis")}))
+        checks.append(_column_bond_check(gid, bond))
     for key, transition in sorted(transitions.items()):
         checks.append(make_check("column.transition", "ACI 318-19 10.7.4, 10.7.6.4, 15.2.6, 18.7.4.4, 25.5 (declared rules "
                                  f"{transition['rules']})", int(transition["supported"]), 1, "==", location=key,
@@ -1054,6 +1208,8 @@ def build_group_capacity_design(actions, expected_ids, cfg, transfers=None, stat
             table_clause = ("ACI 318-19 Table 15.4.2.3; 15.2.6-15.2.8"
                             if reconciled and (item.get("classification") or {}).get("table") == cd.CHAPTER_15_JOINT_TABLE_ACI_318_19
                             else "ACI 318-19 Table 18.8.4.3; 15.2.6-15.2.8")
+            if aci.is_2025():
+                table_clause = item["classification"]["table"] + "; 15.5.2.3-15.5.2.5"
             if item["evidence_complete"]:
                 checks.append(make_check("joint.classification_evidence", table_clause, 1, 1, "==",
                                          location=item["id"], details={"gamma_basis": item["gamma_basis"],
@@ -1095,7 +1251,7 @@ def build_group_capacity_design(actions, expected_ids, cfg, transfers=None, stat
     branches = {gid: row.get("branch") for gid, row in ((gravity or {}).get("groups") or {}).items()}
     splices = group_splices(state, beam_hoops={gid: (data.get("hoops") or {}).get("spacing_in") for gid, data in beams.items()},
                             gravity_branches=branches, transitions=transitions,
-                            column_hoops={gid: data.get("hoops") for gid, data in columns.items()})
+                            column_hoops={gid: data.get("hoops") for gid, data in columns.items()}, lap_choices=lap_choices)
     for gid, splice in splices.items():
         checks.append(splice_location_check(gid, splice))
         physical=splice.get("physical_detail") or {}
@@ -1120,7 +1276,7 @@ def build_group_capacity_design(actions, expected_ids, cfg, transfers=None, stat
                                                "detailing.transition_splice_location); coupler product qualification is "
                                                "a review"}))
     hoops = {gid: data["hoops"] for gid, data in {**beams, **columns}.items()}
-    return {"method_version": METHOD_VERSION, "column_shear_method": cd.COLUMN_SHEAR_METHOD_COLUMN_OWN,
+    return {"method_version": method_version(), "column_shear_method": cd.COLUMN_SHEAR_METHOD_COLUMN_OWN,
             "slab_eligibility_signature": scwb["slab_eligibility"].get("signature"),
             "slab_eligibility_reason_code": scwb["slab_eligibility"].get("reason_code"),
             "beams": beams, "columns": columns, "beam_strengths": strengths, "joint_types": joint_types,
@@ -1128,6 +1284,7 @@ def build_group_capacity_design(actions, expected_ids, cfg, transfers=None, stat
             "gravity_frame": gravity,"beam_torsion":torsion,"common_torsion_input":common_torsion,
             "joint_rules": {type_id: {axis: item["rule"] for axis, item in kind["shear"].items()} for type_id, kind in joint_types.items()},
             **({} if gravity_basis == cd.GRAVITY_JOINT_ROW_18_8_4_3 else {"gravity_joint_strength_basis": gravity_basis}),
+            **({} if lap_choices is None else {"beam_lap_policy": staggered.policy_record(lap_choices, splices, beams)}),
             "joint_evidence": {"beam_capacity_shear": [m for data in beams.values() for m in data["governing_members"]],
                                "joint_shear": [item for kind in joint_types.values() for item in kind["shear"].values()]},
             "checks": checks, "accepted": all(c["status"] == "pass" for c in checks)}
@@ -1143,18 +1300,53 @@ def _cage_check(member, cage, gid):
                                "hx_in": cage.get("hx_in"), "failing": [c for c in cage.get("checks", []) if not c.get("passes")]})
 
 
-def column_group_bar_bond(gid, state):
-    """ACI 318-19 18.7.4.3 for one column group: 1.25 ld (Eq. 25.4.2.4a, own cb, Ktr = 0) within half the least
-    face-to-face clear height of its members."""
+def _installed_column_ktr(design, capacity):
+    """Do not use seed hoops, a proposed replacement or an unverified 3D projection."""
+    from Design.ACI_Checks import column_ktr_bound
+    from Design.SMRF_Cage_Layout import cage_passes
+    from Design import SMRF_Conventional_Detail as conventional
+    hoops = (capacity or {}).get("hoops") or {}
+    cage = (capacity or {}).get("cage") or {}
+    legs = design.legs_by_direction
+    if (not legs or not cage_passes(cage) or legs != cage.get("legs") or legs != hoops.get("legs")
+            or design.stirrup_bar_size != hoops.get("bar_size")
+            or design.stirrup_spacing_in != hoops.get("spacing_in")):
+        return None
+    projection = 1. if conventional.active() else (cage.get("physical_geometry") or {}).get("hoop_leg_horizontal_projection_factor")
+    if projection is None or not (0 < projection <= 1):
+        return None
+    return column_ktr_bound(design.bar_size, sp.FY_KSI, design.top_bars, design.side_bars,
+                            design.stirrup_bar_size, legs, design.stirrup_spacing_in, projection=projection)
+
+
+def _column_bond_check(gid, bond):
+    details = {key: bond[key] for key in (
+        "bar_size", "cb", "ktr_in", "confinement_ratio", "ld_in", "clear_height_in", "clear_height_basis")}
+    demand, capacity = bond["factored_ld_in"], bond["half_clear_height_in"]
+    if aci.is_2025():
+        if not bond["length_passes"] and not bond.get("installed_ktr"):
+            return not_evaluated("column.bar_bond_development", bond["clause"],
+                                 "Length route exceeded. Installed crossing steel has not been verified.", gid)
+        details.update(method=bond["method"], length_dcr=bond["length_dcr"], installed_ktr=bond.get("installed_ktr"))
+        if bond["method"] == "ktr":
+            demand, capacity = bond["ktr_required_in"], bond["ktr_in"]
+    return make_check("column.bar_bond_development", bond["clause"], demand, capacity, "<=", "in", gid, details=details)
+
+
+def column_group_bar_bond(gid, state, capacity=None):
+    """Least face-to-face height. ACI 318-25 also allows verified transverse steel."""
     from Design.ACI_Checks import column_bar_bond_18_7_4_3, column_bar_cb_in
     design, group = state.designs[gid], state.groups[gid]
     lu = min(column_clear_heights(state.member(tag))["face"] for tag in group["member_tags"])
     cb = column_bar_cb_in(design.b_in, design.h_in, sp.COL_CLEAR_COVER_IN, design.stirrup_bar_size, design.bar_size,
                           design.top_bars, design.side_bars)
-    result = column_bar_bond_18_7_4_3(design.bar_size, design.fc_ksi, sp.FY_KSI, cb["cb_in"], lu)
+    ktr = _installed_column_ktr(design, capacity) if aci.is_2025() and capacity else None
+    result = column_bar_bond_18_7_4_3(design.bar_size, design.fc_ksi, sp.FY_KSI, cb["cb_in"], lu,
+                                      ktr_in=ktr["ktr_in"] if ktr else 0.)
     return {**result, "cb": cb,
             "clear_height_basis": "least face-to-face clear height of the group's own members (column_clear_heights)",
-            "ktr_basis": "Ktr = 0: no transverse reinforcement credit (25.4.2.4 permits it)"}
+            **({"installed_ktr": ktr, "ktr_basis": "25.4.2.4b, both face pairs at the clear-height spacing bound"}
+               if ktr else {"ktr_basis": "Ktr = 0: no transverse reinforcement credit (25.4.2.4 permits it)"})}
 
 
 def special_splice_rules(state, gid, gravity_branches=None):
@@ -1168,7 +1360,7 @@ def special_splice_rules(state, gid, gravity_branches=None):
     return (gravity_branches or {}).get(gid) != BRANCH_WITHIN_STRENGTH
 
 
-def group_splices(state, beam_hoops=None, gravity_branches=None, transitions=None, column_hoops=None):
+def group_splices(state, beam_hoops=None, gravity_branches=None, transitions=None, column_hoops=None, *, lap_choices=None):
     """Splice type, permitted interval and proposed location of every group's own bars (18.6.3.3, 18.7.4.4, 25.5, 18.2.7).
 
     A Type 2 mechanical splice is selected when the lap does not fit or the bar is too large to lap (25.5.1.1); the
@@ -1177,7 +1369,12 @@ def group_splices(state, beam_hoops=None, gravity_branches=None, transitions=Non
     (18.6.3.3); ``beam_hoops`` {gid: spacing} gives the spacing the capacity design selected (the installed spacing
     otherwise), and a lap that would need closer hoops than the uniform ones gives way to a Type 2 splice.
     ``gravity_branches`` {gid: 18.14 branch} decides which gravity groups take the special rules.
+    ``lap_choices`` (Design.SMRF_Staggered_Laps.declared_choices) selects the staggered beam laps; None keeps the laps
+    of Design.SMRF_Beam_Laps.
     """
+    from Design import SMRF_Conventional_Detail as conventional
+    detail_conventional = conventional.active()
+    beam_laps = detail_conventional and aci.is_2025()
     result = {}
     for gid, group in sorted(state.groups.items()):
         design = state.designs[gid]
@@ -1194,7 +1391,8 @@ def group_splices(state, beam_hoops=None, gravity_branches=None, transitions=Non
                            "splice_type": kind,
                            "longitudinal_grade_ksi": sp.FY_KSI,
                            "splice_rule": ("Class B lap in the centre half of the clear height (18.7.4.4)" if fits else
-                                           "Type 2 mechanical splice (ACI 318-19 18.2.7; Class S in 318-25): "
+                                           ("Mechanical splice awaiting class and location evidence (ACI 318-25 18.2.7, 25.5.7): "
+                                            if aci.is_2025() else "Type 2 mechanical splice (ACI 318-19 18.2.7; Class S in 318-25): ")
                                            + ("lap splices are not permitted for bars larger than No. 11 (25.5.1.1)" if not permitted
                                               else "the Class B lap does not fit the centre half of the clear height")),
                            "placement": splice_placement("column", clear, max(design.b_in, design.h_in), sp.FY_KSI, kind,
@@ -1210,14 +1408,19 @@ def group_splices(state, beam_hoops=None, gravity_branches=None, transitions=Non
             length_fits = permitted and max(lap_top, lap_bot) <= available
             d = design.h_in - max(rows["top"]["centroid_in"], rows["bottom"]["centroid_in"])
             enclosure_limit = min(d / 4.0, 4.0)
+            # A system tie can install closer hoops than this group's selection.
+            # The 2025 contact layout uses the installed steel throughout.
             spacing = (beam_hoops or {}).get(gid) or design.stirrup_spacing_in
+            if beam_laps:
+                spacing = design.stirrup_spacing_in
             enclosed = spacing is not None and spacing <= enclosure_limit + 1e-9
             fits = length_fits and (enclosed or not sfrs)
             kind = "class_B_lap_outside_hinge_zones" if fits else "type_2_mechanical_18.2.7"
             reason = ("lap splices are not permitted for bars larger than No. 11 (25.5.1.1)" if not permitted else
                       "the Class B lap does not fit between the hinge zones" if not length_fits else
                       f"a Class B lap needs hoops over it at <= min(d/4, 4 in) = {enclosure_limit:.2f} in (18.6.3.3); the "
-                      f"hoops are at {spacing:g} in along the member")
+                      + (f"hoops are at {spacing:g} in along the member" if spacing is not None
+                         else "installed hoop spacing is missing"))
             result[gid] = {"class_b_lap_top_in": lap_top, "class_b_lap_bottom_in": lap_bot,
                            "available_between_hinge_zones_in": available,
                            "lap_splice_permitted_25.5.1.1": permitted, "lap_splice_feasible": fits,
@@ -1227,12 +1430,17 @@ def group_splices(state, beam_hoops=None, gravity_branches=None, transitions=Non
                            "splice_type": kind,
                            "longitudinal_grade_ksi": sp.FY_KSI,
                            "splice_rule": ("Class B lap outside 2h of the joint faces with hoops over the lap (18.6.3.3)" if fits else
-                                           "Type 2 mechanical splice (ACI 318-19 18.2.7; Class S in 318-25): " + reason),
+                                           ("Mechanical splice awaiting class and location evidence (ACI 318-25 18.2.7, 25.5.7): "
+                                            if aci.is_2025() else "Type 2 mechanical splice (ACI 318-19 18.2.7; Class S in 318-25): ") + reason),
                            "placement": splice_placement("beam", clear, design.h_in, sp.FY_KSI, kind,
                                                          max(lap_top, lap_bot), db, sfrs)}
-    from Design import SMRF_Conventional_Detail as conventional
-    detail_conventional=conventional.active()
-    if not detail_conventional:
+    if beam_laps:
+        from Design.SMRF_Beam_Laps import slab_obstacles
+        from Design.SMRF_Joint_Mat_Physical import global_mat_placement
+        from Design.SMRF_Splice_Physical import group_beam_lanes
+        lanes = group_beam_lanes(state)
+        mats = global_mat_placement(state) if sp.SLAB_THICKNESS_IN is not None else None
+    elif not detail_conventional:
         from Design.SMRF_Splice_Physical import group_beam_lanes,verify_beam_mechanical_splice
         from Design.SMRF_Transition_Physical import verify_mechanical_splice
         lanes=group_beam_lanes(state)
@@ -1278,11 +1486,16 @@ def group_splices(state, beam_hoops=None, gravity_branches=None, transitions=Non
             shear_spacing=(hoops_record.get("spacing_from_shear_beyond_l0_in",hoops_record.get("spacing_from_shear_in"))
                            if design.is_column else None)
             cache=(design,clear,spacing,shear_spacing)
+            obstacles = None
             if not design.is_column:
                 cache+=(gid,)
+                if beam_laps:
+                    obstacles = slab_obstacles(member, mats)
+                    cache += (obstacles,)
             if cache not in memo:
                 if detail_conventional:
-                    detail=_conventional_member_splice(design,gid,record,clear,spacing,shear_spacing=shear_spacing)
+                    detail=_conventional_member_splice(design,gid,record,clear,spacing,shear_spacing=shear_spacing,
+                        lane=lanes.get(gid) if beam_laps else None, mats=obstacles, lap_choices=lap_choices)
                 elif design.is_column:
                     detail=verify_mechanical_splice(design,fy_ksi=sp.FY_KSI,clear_cover_in=sp.COL_CLEAR_COVER_IN,
                         clear_height_in=clear,spacing_in=spacing,specification=sp.REINFORCEMENT_SPECIFICATION,
@@ -1300,10 +1513,22 @@ def group_splices(state, beam_hoops=None, gravity_branches=None, transitions=Non
             if detail_conventional and detail.get("splice")=="class_b_lap":
                 lap_kind="class_B_lap_center_half" if design.is_column else "class_B_lap_outside_hinge_zones"
                 lap_length=record["class_b_lap_in"] if design.is_column else max(record["class_b_lap_top_in"],record["class_b_lap_bottom_in"])
+                by_face = detail.get("lap_lengths_in")                       # the staggered laps: one length per face
+                if by_face:
+                    lap_length = max(by_face.values())
+                placement = splice_placement("column" if design.is_column else "beam",clear,
+                    max(design.b_in,design.h_in) if design.is_column else design.h_in,sp.FY_KSI,lap_kind,lap_length,
+                    sp.rebar_diameter(design.bar_size),special_splice_rules(state,gid,gravity_branches))
+                if detail.get("pairs"):
+                    start, end = detail["proposed_interval_in"]
+                    low, high = placement["permitted_interval_in"]
+                    placement.update(proposed_interval_in=[start, end], splice_length_in=end-start,
+                        individual_lap_in=lap_length, length_basis="Envelope of actual Class B contact lap intervals",
+                        legal_placement=all(low-1e-9 <= a < b <= high+1e-9
+                                            and abs(b-a-(by_face[face] if by_face else lap_length))<1e-6
+                                            for face,(a,b) in ((pair["face"],pair["z_interval_in"]) for pair in detail["pairs"])))
                 contexts.append({"member_tag":tag,"owner":"ordinary_member_splice","clear_length_in":clear,"physical_detail":detail,
-                                 "placement":splice_placement("column" if design.is_column else "beam",clear,
-                                     max(design.b_in,design.h_in) if design.is_column else design.h_in,sp.FY_KSI,lap_kind,lap_length,
-                                     sp.rebar_diameter(design.bar_size),special_splice_rules(state,gid,gravity_branches)),
+                                 "placement":placement,
                                  "splice_type":lap_kind,"quantity_owner":"ordinary_member_splice"})
                 continue
             placement=_actual_device_placement(splice_placement("column" if design.is_column else "beam",clear,
@@ -1327,13 +1552,27 @@ def group_splices(state, beam_hoops=None, gravity_branches=None, transitions=Non
                                     "members":len(contexts),"failed_members":[v["member_tag"] for v in contexts if v["physical_detail"].get("status")=="fail"],
                                     "unknown_members":[v["member_tag"] for v in contexts if v["physical_detail"].get("status") not in ("pass","fail")],
                                     "context_owners":{str(v["member_tag"]):v["owner"] for v in contexts}}
+        if beam_laps and not design.is_column:
+            record["splice_rule"] = ("Class B contact laps on shared beam lanes, with permanent hoop support, "
+                                     "or a mechanical device when the required length or bar size precludes a lap.")
+            if record["splice_type"].startswith("class_B"):
+                record["lap_splice_feasible"] = None if status == "not_evaluated" else status == "pass"
+            for field in ("failure_rules", "unknown_rules"):
+                record["physical_detail"][field] = sorted({rule for ctx in contexts
+                    for rule in ctx["physical_detail"].get(field, [])})
+            if lap_choices is not None:
+                record["splice_rule"] = ("Class B contact laps staggered between the 2h end zones, one length per face, or a "
+                                         "mechanical device when the required length or bar size precludes a lap.")
+                record["physical_detail"].update(staggered.group_summary([ctx["physical_detail"] for ctx in contexts]))
     return result
 
 
-def _conventional_member_splice(design,gid,record,clear,spacing,shear_spacing=None):
-    """A member's own splice on the conventional basis: a lap where it fits and keeps its spacing, otherwise a coupler.
-    A lap in a special-frame beam takes hoops at min(d/4, 4 in) over its length (18.6.3.3); where the member's hoops are wider,
-    the extra sets over the lap are counted in the quantities."""
+def _conventional_member_splice(design,gid,record,clear,spacing,shear_spacing=None,*,lane=None,mats=None,lap_choices=None):
+    """A member's own splice on the conventional basis.
+
+    Grouped 318-25 beams retain the installed hoops, reporting any shortfall
+    or clash. Legacy scalar laps price any necessary additional hoop sets.
+    """
     from Design import SMRF_Conventional_Detail as conventional
     if design.is_column:
         lap,zone,rows=record["class_b_lap_in"],record["center_half_clear_height_in"],None
@@ -1350,10 +1589,24 @@ def _conventional_member_splice(design,gid,record,clear,spacing,shear_spacing=No
         d=design.h_in-max(rows["top"]["centroid_in"],rows["bottom"]["centroid_in"])
         cover,outside=sp.BEAM_CLEAR_COVER_IN,d/2.
         local_gap=None
-    detail=conventional.lap_or_device(design,lap_in=lap,zone_in=zone,rows=rows,clear_cover_in=cover,spacing_in=spacing,
-        fy_ksi=sp.FY_KSI,specification=sp.REINFORCEMENT_SPECIFICATION,aggregate_in=sp.AGGREGATE_MAX_SIZE_IN,outside_limit_in=outside,
-        local_gap=local_gap)
     enclosure=(record.get("lap_enclosure") or {})
+    if lap_choices is not None and not design.is_column and int(design.bar_size) <= 11:
+        detail = staggered.place_staggered_laps(design, rows, lane,
+            table_lap_in={"top": record["class_b_lap_top_in"], "bottom": record["class_b_lap_bottom_in"]},
+            top_bar=design.h_in-rows["top"]["offsets_in"][0] > 12., clear_span_in=clear, clear_cover_in=cover,
+            aggregate_in=sp.AGGREGATE_MAX_SIZE_IN, spacing_in=design.stirrup_spacing_in, mats=mats, fy_ksi=sp.FY_KSI,
+            chosen=lap_choices, enclosure_limit_in=min(4., d/4) if enclosure.get("applies", True) else None)
+        if detail is not None:
+            return detail                                 # None: no declared length fits, so a mechanical splice below
+    if aci.is_2025() and not design.is_column and int(design.bar_size) <= 11 and lap <= clear-4*design.h_in+1e-9:
+        from Design.SMRF_Beam_Laps import place_beam_laps
+        return place_beam_laps(design, rows, lane, lap_in=lap, clear_span_in=clear, clear_cover_in=cover,
+            aggregate_in=sp.AGGREGATE_MAX_SIZE_IN, spacing_in=design.stirrup_spacing_in, mats=mats,
+            enclosure_limit_in=min(4., d/4) if enclosure.get("applies", True) else None)
+    else:
+        detail=conventional.lap_or_device(design,lap_in=lap,zone_in=zone,rows=rows,clear_cover_in=cover,spacing_in=spacing,
+            fy_ksi=sp.FY_KSI,specification=sp.REINFORCEMENT_SPECIFICATION,aggregate_in=sp.AGGREGATE_MAX_SIZE_IN,outside_limit_in=outside,
+            local_gap=local_gap)
     if detail.get("splice")=="class_b_lap" and enclosure.get("applies") and not enclosure.get("satisfied"):
         required=enclosure["required_spacing_in"]
         extra=max(0,math.ceil(lap/required)-math.ceil(lap/max(spacing,1e-9)))

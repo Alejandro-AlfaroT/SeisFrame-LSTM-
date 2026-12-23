@@ -67,7 +67,7 @@ def collect_story_drift_snapshot(step, roof_disp, base_shear):
 
     for floor in range(1, sp.NUM_FLOOR + 1):
         upper_ux = floor_ux[floor]
-        drift = (upper_ux - lower_ux) / sp.STORY_H
+        drift = (upper_ux - lower_ux) / sp.story_height_in(floor)
         story_rows.append(
             {
                 "story": floor,
@@ -87,7 +87,7 @@ def collect_story_drift_snapshot(step, roof_disp, base_shear):
     return {
         "step": step,
         "roof_disp_in": roof_disp,
-        "roof_drift_ratio": roof_disp / (sp.NUM_FLOOR * sp.STORY_H),
+        "roof_drift_ratio": roof_disp / sp.building_height_in(),
         "base_shear_kip": base_shear,
         "max_story": max_story["story"],
         "max_floor_pair": max_story["floor_pair"],
@@ -321,7 +321,7 @@ class MechanismTracker:
                     **hinge,
                     "step": step,
                     "roof_disp_in": roof_disp,
-                    "roof_drift_ratio": roof_disp / (sp.NUM_FLOOR * sp.STORY_H),
+                    "roof_drift_ratio": roof_disp / sp.building_height_in(),
                     "base_shear_kip": base_shear,
                     "rotation_rad": theta,
                     "abs_rotation": abs_theta,
@@ -344,7 +344,7 @@ class MechanismTracker:
                             "threshold": threshold,
                             "step": step,
                             "roof_disp_in": roof_disp,
-                            "roof_drift_ratio": roof_disp / (sp.NUM_FLOOR * sp.STORY_H),
+                            "roof_drift_ratio": roof_disp / sp.building_height_in(),
                             "base_shear_kip": base_shear,
                             "rotation_rad": theta,
                             "abs_rotation": abs_theta,
@@ -380,7 +380,7 @@ class MechanismTracker:
                     "end": end_name,
                     "step": step,
                     "roof_disp_in": roof_disp,
-                    "roof_drift_ratio": roof_disp / (sp.NUM_FLOOR * sp.STORY_H),
+                    "roof_drift_ratio": roof_disp / sp.building_height_in(),
                     "base_shear_kip": base_shear,
                     "axial_kip": axial,
                     "moment_y_kip_in": my,

@@ -25,6 +25,7 @@ from rc_hybrid_surrogate import hinge_sample as hs  # noqa: E402
 from rc_hybrid_surrogate import hinge_study as st  # noqa: E402
 from rc_hybrid_surrogate.hinge_model import HingeModel  # noqa: E402
 import train_hinge_study as trainer  # noqa: E402
+import compare_hinge_study as compare  # noqa: E402
 
 SMALL = dict(hidden=16, graph_layers=1, frame_hidden=16, frame_layers=2, frame_out=8, hinge_embed=8, hinge_hidden=8)
 
@@ -286,6 +287,24 @@ class ResumableTraining(unittest.TestCase):
         return ["--inventory", self.inventory, "--output", output, "--hinge-cell", cell, "--seed", 3, "--epochs", epochs,
                 "--device", "cpu", "--springs-per-step", 6, "--hidden", 16, "--graph-layers", 1, "--frame-hidden", 16,
                 "--frame-out", 8, "--hinge-embed", 8, "--hinge-hidden", 8, "--checkpoint-every", 1, "--no-evaluate-train"]
+
+    def test_comparison_uses_full_inventory_identity_before_writing(self):
+        gru, lstm = self.root / "gru", self.root / "lstm"
+        for run in (gru, lstm):
+            self.run_main(*self.base(run, cell=run.name, epochs=1))
+        with contextlib.redirect_stdout(io.StringIO()):
+            compare.main([str(self.root / "paired"), str(gru), str(lstm)])
+        self.assertIn("1 pair(s)", (self.root / "paired.md").read_text(encoding="utf-8"))
+
+        config_path = lstm / "config.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        digest = config["settings"]["inventory_sha256"]
+        # Different inventory with the same twelve characters shown in the report.
+        config["settings"]["inventory_sha256"] = digest[:-1] + ("0" if digest[-1] != "0" else "1")
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        with self.assertRaisesRegex(SystemExit, "different inventories"):
+            compare.main([str(self.root / "mixed"), str(gru), str(lstm)])
+        self.assertFalse(list(self.root.glob("mixed.*")))
 
     def test_stopping_and_resuming_gives_the_uninterrupted_result(self):
         straight, split = self.root / "straight", self.root / "split"

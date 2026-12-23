@@ -33,6 +33,7 @@ import math
 from typing import Dict, List, Optional, Tuple
 
 import Structure_Parameters as sp
+from Design import ACI_Edition as aci
 from Design.CheckResult import LimitStateResult, MemberCheckResult
 from Design.Config import DesignConfig, RebarConfig, MaterialConfig
 
@@ -501,6 +502,7 @@ def check_shear(
     fy_ksi: float,
     lambda_: float = 1.0,
     h: Optional[float] = None,
+    *, phi_shear: float = PHI_SHEAR, zero_vc: bool = False,
 ) -> LimitStateResult:
     """
     ACI 318-19 §22.5 — one-way shear strength of a member with Av ≥ Av,min.
@@ -509,7 +511,8 @@ def check_shear(
           Nu/(6·Ag) ≤ 0.05 f'c                  §22.5.5.1.1
           Vc ≤ 5λ√f'c · bw · d                  §22.5.5.1.2
     Vs  = Av · fy · d / s ≤ 8√f'c · bw · d      §22.5.8.5.3, cross-section limit §22.5.1.2
-    φVn = 0.75 (Vc + Vs)
+    φVn = phi_shear (Vc + Vs). The 318-25 grouped pilot can specify the
+    lower member factor and suppress concrete credit where required.
 
     Nu   : axial force, kip, positive = compression. Tension (negative) reduces
            Vc per the same table; Vc is floored at zero. 0 for beams.
@@ -526,7 +529,7 @@ def check_shear(
     Vc       = max(0.0, (2.0 * lambda_ * math.sqrt(fc_psi) + nu_psi) * bw * d / 1000.0)
     Vc       = min(Vc, 5.0 * lambda_ * math.sqrt(fc_psi) * bw * d / 1000.0)
     Vs       = min(Av * fy_ksi * d / s, 8.0 * math.sqrt(fc_psi) * bw * d / 1000.0)
-    phi_Vn   = PHI_SHEAR * (Vc + Vs)
+    phi_Vn   = phi_shear * ((0.0 if zero_vc else Vc) + Vs)
 
     cap = max(phi_Vn, 1e-9)
     dcr = Vu / cap
@@ -645,9 +648,33 @@ def column_bar_cb_in(b_in, h_in, clear_cover_in, hoop_bar_size, bar_size, n_top,
             "governed_by": "edge distance" if edge <= 0.5 * spacing else "half the bar spacing"}
 
 
+def column_ktr_bound(bar_size, fy_ksi, top_bars, side_bars, hoop_bar, legs, spacing_in, *, projection):
+    """Rectangular closed cage, two face-plane pairs (318-25 Eq. 25.4.2.4b).
+
+    Use the maximum permitted gap outside lo even if nominal spacing is tighter.
+    The two perimeter legs count only at their verified horizontal projection.
+    A caller pricing a trial must verify the installed cage again before acceptance.
+    """
+    db = sp.rebar_diameter(bar_size)
+    if not (0 < projection <= 1 and math.isfinite(spacing_in) and spacing_in > 0 and fy_ksi in (60, 80)):
+        raise ValueError("Ktr requires known hoop geometry, spacing and Grade 60 or 80 longitudinal bars.")
+    gap = max(spacing_in, min(6., (5 if fy_ksi == 80 else 6) * db))
+    planes = {}
+    for key, n in (("across_b_face", top_bars), ("across_h_face", side_bars + 2)):
+        count = legs[key]
+        if not (isinstance(count, int) and 2 <= count <= n):
+            raise ValueError("Ktr requires supported crossing legs on both faces.")
+        area = sp.rebar_area(hoop_bar) * (count - 2 + 2 * projection)
+        planes[key] = {"bars_in_plane": n, "legs": count, "atr_in2": area, "ktr_in": 40 * area / (gap * n)}
+    return {"planes": planes, "gap_in": gap, "hoop_bar_size": hoop_bar, "projection": projection,
+            "ktr_in": min(p["ktr_in"] for p in planes.values()), "required_in": 1.2 * db}
+
+
 def column_bar_bond_18_7_4_3(bar_size, fc_ksi, fy_ksi, cb_in, clear_height_in, ktr_in=0.0, *,
                              normalweight=True, epoxy_coated=False, fresh_concrete_below_in=0.0):
-    """ACI 318-19 18.7.4.3: 1.25 ld <= lu / 2 for the column bars, ld by Eq. (25.4.2.4a).
+    """18.7.4.3: 1.25 ld <= lu / 2 for the column bars, ld by Eq. (25.4.2.4a).
+
+    The 318-25 pilot also checks verified Ktr >= 1.2 db as an independent alternative.
 
     Every factor is returned beside the result: lambda (25.4.2.5), psi_t (horizontal bars with more than 12 in
     of fresh concrete below; vertical column bars take 1.0), psi_e (coating), psi_s (bar size), psi_g (grade,
@@ -664,13 +691,16 @@ def column_bar_bond_18_7_4_3(bar_size, fc_ksi, fy_ksi, cb_in, clear_height_in, k
     psi_g = GRADE_FACTOR_PSI_G[fy]
     lam = 1.0 if normalweight else 0.75
     root = min(math.sqrt(fc_ksi * 1000.0), SQRT_FC_CAP_PSI)
-    raw_ratio = (cb_in + ktr_in) / db
+    # Keep the independent length route conservative, with no Ktr credit in (a).
+    if aci.is_2025() and (not math.isfinite(ktr_in) or ktr_in < 0):
+        raise ValueError("Ktr must be finite and nonnegative.")
+    raw_ratio = (cb_in + (0.0 if aci.is_2025() else ktr_in)) / db
     ratio = min(raw_ratio, CONFINEMENT_RATIO_CAP)
     ld = (3.0 / 40.0) * (fy * 1000.0 / (lam * root)) * (min(psi_t * psi_e, 1.7) * psi_s * psi_g / ratio) * db
     ld = max(ld, DEVELOPMENT_LENGTH_MIN_IN)
     factored = BOND_LENGTH_FACTOR * ld
     half = 0.5 * clear_height_in
-    return {"clause": BOND_RULE_CLAUSE, "bar_size": int(bar_size), "bar_diameter_in": db, "fy_ksi": fy, "fc_ksi": float(fc_ksi),
+    result = {"clause": BOND_RULE_CLAUSE, "bar_size": int(bar_size), "bar_diameter_in": db, "fy_ksi": fy, "fc_ksi": float(fc_ksi),
             "sqrt_fc_psi": root, "sqrt_fc_capped": math.sqrt(fc_ksi * 1000.0) > SQRT_FC_CAP_PSI,
             "lambda": lam, "psi_t": psi_t, "psi_e": psi_e, "psi_s": psi_s, "psi_g": psi_g,
             "cb_in": cb_in, "ktr_in": ktr_in, "confinement_ratio": ratio, "confinement_ratio_uncapped": raw_ratio,
@@ -679,6 +709,15 @@ def column_bar_bond_18_7_4_3(bar_size, fc_ksi, fy_ksi, cb_in, clear_height_in, k
             "factored_ld_in": factored, "length_factor": BOND_LENGTH_FACTOR,
             "clear_height_in": clear_height_in, "half_clear_height_in": half,
             "dcr": factored / half if half > 0.0 else float("inf"), "passes": factored <= half + 1e-9}
+    if aci.is_2025():
+        use_ktr = not result["passes"] and ktr_in > 0
+        result.update(clause="ACI 318-25 18.7.4.3(a) or (b), Eq. 25.4.2.4a-b",
+                      length_ktr_in=0., length_passes=result["passes"], length_dcr=result["dcr"],
+                      ktr_required_in=1.2 * db, ktr_passes=ktr_in >= 1.2 * db,
+                      method="ktr" if use_ktr else "length")
+        if use_ktr:
+            result.update(passes=result["ktr_passes"], dcr=1.2 * db / ktr_in)
+    return result
 
 
 # ---------------------------------------------------------------------------

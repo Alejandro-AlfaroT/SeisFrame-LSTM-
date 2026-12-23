@@ -140,7 +140,7 @@ def floor_index_of_node(node_tag):
     """Floor index (0 = base) of a frame node from its elevation."""
     import openseespy.opensees as ops
     z = ops.nodeCoord(int(node_tag))[2]
-    return int(round(z / sp.STORY_H)) if sp.STORY_H > 0 else 0
+    return sp.level_of_elevation(z)
 
 
 def end_location(member_type, floor_index):

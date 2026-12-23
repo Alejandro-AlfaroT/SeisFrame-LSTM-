@@ -26,17 +26,20 @@ import hashlib
 import json
 import math
 
+from Design import ACI_Edition as aci
+from Design.SMRF_Slab_Code import shear_size_factor
 from .SMRF_Common import SCOPE_EXCLUDED_ROWS, make_check, not_evaluated, scope_exclusion, summarize_checks
 
 
 METHOD_VERSION = "aci318_19_verified_slab_strip_strength_v5_structural_gates_corner_hooks"
+METHOD_2025 = "aci318_25_verified_slab_strip_strength_v2_phased_mat_selection"
 ELIGIBILITY_VERSION = "slab_strength_credit_eligibility_v2_scope_exclusions"
 _BARS = {4: (0.5, 0.20), 5: (0.625, 0.31), 6: (0.75, 0.44)}
 _DEFAULT_POLICY = {"bar_sizes": [4, 5, 6], "spacing_options_in": list(range(3, 13)),
                    "clear_cover_in": 0.75, "outer_axis": "x"}
 # The diaphragm rows' requirement (SMRF_Conventional_Floor.diaphragm_requirement, 2026-11-08): an optional policy
 # field, present only where a requirement applies, so a policy without it resolves exactly as before.
-_OPTIONAL_POLICY = {"diaphragm"}
+_OPTIONAL_POLICY = {"diaphragm", "placement_policy", aci.LAP_ROOM}
 _DIAPHRAGM_KEYS = {"version", "fpx_kip", "plan_in", "thickness_in", "slab_fc_ksi", "fy_ksi", "gravity_ratio",
                    "edge_flange_in"}
 _INPUT_KEYS = {"thickness_in", "fc_ksi", "fy_ksi", "max_aggregate_size_in",
@@ -95,6 +98,10 @@ def _policy(policy):
     if not isinstance(policy, dict) or set(policy) - set(_DEFAULT_POLICY) - _OPTIONAL_POLICY:
         raise ValueError("Unsupported slab reinforcement policy fields.")
     result = {**_DEFAULT_POLICY, **policy}
+    if "placement_policy" in result and (not aci.is_2025() or result["placement_policy"] != aci.LOCAL_PLACEMENT):
+        raise ValueError("Continuous supplemental placement requires the 318-25 grouped slab selector.")
+    if aci.LAP_ROOM in result and (result[aci.LAP_ROOM] != aci.STAGGERED_LAPS or "placement_policy" not in result):
+        raise ValueError("Room for the staggered beam laps requires continuous supplemental placement.")
     bars, spacings = result["bar_sizes"], result["spacing_options_in"]
     if (not isinstance(bars, list) or not bars
             or any(type(b) is not int or b not in _BARS for b in bars)
@@ -336,7 +343,7 @@ def one_way_shear_strength(fc_ksi, effective_depth_in, area_in2_per_ft):
         (fc_ksi, effective_depth_in, area_in2_per_ft), ("fc", "d", "As"))]
     if not 2.5 <= fc <= 10:
         raise ValueError("This shear routine supports fc 2.5-10 ksi.")
-    size_factor = min(1.0, math.sqrt(2.0 / (1.0 + d / 10.0)))
+    size_factor = shear_size_factor(d)
     rho = area / (12.0 * d)
     root_fc_psi = math.sqrt(fc * 1000.0)
     vc_psi = min(8.0 * size_factor * rho ** (1.0 / 3.0), 5.0) * root_fc_psi
@@ -380,7 +387,8 @@ def _layer_checks(layout, demand, inputs, location):
                        units="kip-in/ft", location=location),
             make_check("slab_strip_shear_tension_layer", "ACI 318-19 R22.5.5.1, longitudinal As location",
                        layout["effective_depth_in"], 2.0 / 3.0 * inputs["thickness_in"], ">=", "in", location),
-            make_check("slab_strip_one_way_shear", "ACI 318-19 Table 22.5.5.1(c), 22.5.5.1.1/.3",
+            make_check("slab_strip_one_way_shear", ("ACI 318-25" if aci.is_2025() else "ACI 318-19")
+                       + " Table 22.5.5.1(c), 22.5.5.1.1/.3",
                        demand["vu_kip_per_ft"], layout["one_way_shear"]["phi_vc_kip_per_ft"],
                        units="kip/ft", location=location)]
 
@@ -440,58 +448,8 @@ def development_length_in(bar, fc_ksi, fy_ksi):
     return max(12.0, ld)
 
 
-def _completion_checks(inputs, layout, demands, context):
-    """Checks beyond the strip section that a uniform continuous mat can settle.
-
-    Continuous uniform top and bottom mats through every support satisfy the
-    extension/continuity provisions of 8.7.4.1 by construction; what remains
-    to verify numerically is listed here. The two-way shear path and the
-    slab-column local steel (8.6.1.2) are each resolved as passing (assessed
-    not applicable to this beam-supported floor) or stay unknown with their
-    own reason code; fire resistance is a declared scope exclusion.
-    """
-    if context is None:
-        return [not_evaluated("slab_completion_context", "ACI 318-19 8.3, 8.7, 22.6, 24.3, 25.4",
-                              "Floor context (spans, beam width, alpha_f, thickness screen) was not supplied."),
-                *_open_checks()]
-    checks = []
-    fc, fy, h = inputs["fc_ksi"], inputs["fy_ksi"], inputs["thickness_in"]
-    bar = layout["bar_size"]
-    ld = development_length_in(bar, fc, fy)
-    shortest_clear = min(context["clear_span_x_in"], context["clear_span_y_in"])
-    checks.append(make_check("slab_bar_development", "ACI 318-19 25.4.2.4 with 8.7.4.1 continuity",
-                             ld, shortest_clear / 2.0, "<=", "in",
-                             details={"development_length_in": ld, "basis": "continuous uniform mats; at interior "
-                                      "supports the embedment beyond the critical section is at least half the "
-                                      "shortest clear span; the perimeter is slab_perimeter_bar_anchorage"}))
-    from Design.SMRF_Beam_Slab_Strength import perimeter_slab_bar_anchorage
-    for axis in ("x", "y"):
-        # The least favourable bar of the mat is the outermost one at a building corner (psi_o by Table 25.4.3.2 on
-        # the declared corner convention, 25.4.3.4 where the slab confines the hook on one side only).
-        anchorage = perimeter_slab_bar_anchorage(layout, axis, context["beam_width_in"], context["beam_clear_cover_in"],
-                                                 context["beam_hoop_diameter_in"], context["fc_beam_ksi"], fy,
-                                                 corner=context["perimeter_hook_corners"][axis])
-        details = {**{k: v for k, v in anchorage.items() if k not in ("axis",)},
-                   "requirement": "the mats parallel to this axis terminate at the building edge with a standard hook "
-                                  "into the perimeter beam, developed at its support face (8.7.4.1.1(b)); the least "
-                                  "favourable bar is the outermost one at a building corner"}
-        if anchorage["confinement_required_25_4_3_4"]:
-            # The hook fits or not, it needs ties enclosing it (25.4.3.4) that the slab mats do not have.
-            checks.append(make_check("slab_perimeter_bar_anchorage",
-                                     "ACI 318-19 25.4.3.4 / 8.7.4.1.1(b) at a discontinuous edge", 1, 0, "<=",
-                                     "enclosing ties (1 = required)", axis, details=details))
-            continue
-        checks.append(make_check("slab_perimeter_bar_anchorage", "ACI 318-19 25.4.3.1 / 8.7.4.1.1(b) at a discontinuous edge",
-                                 anchorage["ldh_required_in"], anchorage["embedment_available_in"], "<=", "in", axis,
-                                 details=details))
-    checks.append(make_check("slab_continuity_and_extensions", "ACI 318-19 8.7.4.1.3 / Fig. 8.7.4.1.3",
-                             1, 1, "==", details={"basis": "top and bottom mats continuous through all supports at "
-                                                  "uniform spacing; no cutoffs, so every minimum extension is exceeded"}))
-    s_max = min(15.0 * (40.0 / (2.0 / 3.0 * fy)) - 2.5 * layout["layers"]["x_top"]["clear_cover_outer_mat_in"],
-                12.0 * (40.0 / (2.0 / 3.0 * fy)))
-    for name, layer in sorted(layout["layers"].items()):
-        checks.append(make_check("slab_crack_control_spacing", "ACI 318-19 24.3.2 with fs = 2/3 fy",
-                                 layer["spacing_in"], s_max, "<=", "in", name))
+def _legacy_support_check(context):
+    """Legacy applicability decision, evaluated only for 318-19 strip designs."""
     # Shear path. ACI 318-19 8.4.3 is the slab's one-way shear (8.4.3.1: Vu at
     # the face of the support; the strip check above, at the beam faces).
     # 8.4.4 is two-way shear: 8.4.4.1.1 requires it "in the vicinity of
@@ -518,44 +476,116 @@ def _completion_checks(inputs, layout, demands, context):
                     "via 318-19 R8.2.1")
     path_ok = _beam_supported(context)
     if path_ok and context["two_way_shear_path_assessed"]:
-        checks.append(make_check("slab_two_way_shear_applicability", shear_clause,
-                                 1.0, context["alpha_f_l2_l1_min"], "<=", "alpha_f1 l2/l1",
-                                 details={"columns_at_beam_intersections": True,
-                                          "alpha_f_min": context["alpha_f_min"],
-                                          "alpha_f_l2_l1_min": context["alpha_f_l2_l1_min"],
-                                          "beam_share_of_panel_shear": "100% (Table 8.10.8.1 at alpha_f1 l2/l1 >= 1.0)",
-                                          "basis": "assessed: the slab bears on beams on every edge and every column is at "
-                                                   "a beam intersection, so its reactions are line reactions and no "
-                                                   "slab-column critical section (8.4.4.1.1 / 22.6.4) exists; with "
-                                                   "alpha_f1 l2/l1 >= 1.0 on every edge the beams take the whole panel "
-                                                   "shear (318-14 Table 8.10.8.1) and are designed for the plate's "
-                                                   "reactions plus their stem weight (8.10.8.3, 8.10.8.4 by analysis: "
-                                                   "the transfer ledger closes the floor load); the slab itself is "
-                                                   "checked for one-way shear at the beam faces (8.4.3.1, the strip "
-                                                   "check above)"}))
+        return make_check("slab_two_way_shear_applicability", shear_clause,
+                          1.0, context["alpha_f_l2_l1_min"], "<=", "alpha_f1 l2/l1",
+                          details={"columns_at_beam_intersections": True,
+                                   "alpha_f_min": context["alpha_f_min"],
+                                   "alpha_f_l2_l1_min": context["alpha_f_l2_l1_min"],
+                                   "beam_share_of_panel_shear": "100% (Table 8.10.8.1 at alpha_f1 l2/l1 >= 1.0)",
+                                   "basis": "assessed: the slab bears on beams on every edge and every column is at "
+                                            "a beam intersection, so its reactions are line reactions and no "
+                                            "slab-column critical section (8.4.4.1.1 / 22.6.4) exists; with "
+                                            "alpha_f1 l2/l1 >= 1.0 on every edge the beams take the whole panel "
+                                            "shear (318-14 Table 8.10.8.1) and are designed for the plate's "
+                                            "reactions plus their stem weight (8.10.8.3, 8.10.8.4 by analysis: "
+                                            "the transfer ledger closes the floor load); the slab itself is "
+                                            "checked for one-way shear at the beam faces (8.4.3.1, the strip "
+                                            "check above)"})
     elif path_ok:
         # A structural item, not a non-blocking review: unresolved, it is an unknown row (2026-11-01).
-        checks.append(_unresolved("slab_two_way_shear_applicability", shear_clause,
-                                  f"alpha_f >= 1.0 (min {context['alpha_f_min']:.2f}) and alpha_f1 l2/l1 >= 1.0 (min "
-                                  f"{context['alpha_f_l2_l1_min']:.2f}) on every edge, and every column is at a beam "
-                                  "intersection; whether the beam-supported shear path (318-14 8.10.8) replaces a "
-                                  "slab-column two-way shear check for a plate-analysed slab is an engineering "
-                                  "assessment to assert in Design.Config.SlabActionAssertions.two_way_shear_path_assessed; "
-                                  "until then the two-way shear item is unresolved.",
-                                  "two_way_shear_path_assessment_required"))
+        return _unresolved("slab_two_way_shear_applicability", shear_clause,
+                           f"alpha_f >= 1.0 (min {context['alpha_f_min']:.2f}) and alpha_f1 l2/l1 >= 1.0 (min "
+                           f"{context['alpha_f_l2_l1_min']:.2f}) on every edge, and every column is at a beam "
+                           "intersection; whether the beam-supported shear path (318-14 8.10.8) replaces a "
+                           "slab-column two-way shear check for a plate-analysed slab is an engineering "
+                           "assessment to assert in Design.Config.SlabActionAssertions.two_way_shear_path_assessed; "
+                           "until then the two-way shear item is unresolved.",
+                           "two_way_shear_path_assessment_required")
     else:
-        checks.append(_unresolved("slab_two_way_shear_applicability", "ACI 318-19 8.4.4.1.1 / 22.6",
-                                  f"alpha_f1 l2/l1 < 1.0 on some edge (min {context['alpha_f_l2_l1_min']:.2f}; alpha_f min "
-                                  f"{context['alpha_f_min']:.2f}) or a column bears on the slab directly: the beams do not "
-                                  "take the whole panel shear and slab-column two-way shear is not implemented.",
-                                  "slab_two_way_shear_not_implemented"))
+        return _unresolved("slab_two_way_shear_applicability", "ACI 318-19 8.4.4.1.1 / 22.6",
+                           f"alpha_f1 l2/l1 < 1.0 on some edge (min {context['alpha_f_l2_l1_min']:.2f}; alpha_f min "
+                           f"{context['alpha_f_min']:.2f}) or a column bears on the slab directly: the beams do not "
+                           "take the whole panel shear and slab-column two-way shear is not implemented.",
+                           "slab_two_way_shear_not_implemented")
+
+
+def _completion_checks(inputs, layout, demands, context):
+    """Checks beyond the strip section that a uniform continuous mat can settle.
+
+    Continuous uniform top and bottom mats through every support satisfy the
+    extension/continuity provisions of 8.7.4.1 by construction; what remains
+    to verify numerically is listed here. The two-way shear path and the
+    slab-column local steel (8.6.1.2) are each resolved as passing (assessed
+    not applicable to this beam-supported floor) or stay unknown with their
+    own reason code; fire resistance is a declared scope exclusion.
+    """
+    if context is None:
+        return [not_evaluated("slab_completion_context", "ACI 318-19 8.3, 8.7, 22.6, 24.3, 25.4",
+                              "Floor context (spans, beam width, alpha_f, thickness screen) was not supplied."),
+                *_open_checks()]
+    checks = []
+    fc, fy, h = inputs["fc_ksi"], inputs["fy_ksi"], inputs["thickness_in"]
+    bar = layout["bar_size"]
+    ld = development_length_in(bar, fc, fy)
+    shortest_clear = min(context["clear_span_x_in"], context["clear_span_y_in"])
+    local = layout.get("placement_policy") == aci.LOCAL_PLACEMENT
+    checks.append(make_check("slab_bar_development", ("ACI 318-25 Table 25.4.2.3 with 8.7.4.1 continuity"
+                                                     if aci.is_2025() else "ACI 318-19 25.4.2.4 with 8.7.4.1 continuity"),
+                             ld, shortest_clear / 2.0, "<=", "in",
+                             details={"development_length_in": ld, "basis": ("continuous base and supplemental bars; " if local
+                                                                              else "continuous uniform mats; ") + "at interior "
+                                      "supports the embedment beyond the critical section is at least half the "
+                                      "shortest clear span; the perimeter is slab_perimeter_bar_anchorage"}))
+    from Design.SMRF_Beam_Slab_Strength import perimeter_slab_bar_anchorage
+    for axis in ("x", "y"):
+        # The least favourable bar of the mat is the outermost one at a building corner (psi_o by Table 25.4.3.2 on
+        # the declared corner convention, 25.4.3.4 where the slab confines the hook on one side only).
+        anchorage = perimeter_slab_bar_anchorage(layout, axis, context["beam_width_in"], context["beam_clear_cover_in"],
+                                                 context["beam_hoop_diameter_in"], context["fc_beam_ksi"], fy,
+                                                 corner=context["perimeter_hook_corners"][axis])
+        details = {**{k: v for k, v in anchorage.items() if k not in ("axis",)},
+                   "requirement": "the mats parallel to this axis terminate at the building edge with a standard hook "
+                                  "into the perimeter beam, developed at its support face (8.7.4.1.1(b)); the least "
+                                  "favourable bar is the outermost one at a building corner"}
+        if anchorage["confinement_required_25_4_3_4"]:
+            # The hook fits or not, it needs ties enclosing it (25.4.3.4) that the slab mats do not have.
+            checks.append(make_check("slab_perimeter_bar_anchorage",
+                                     ("ACI 318-25 25.4.3.3" if aci.is_2025() else "ACI 318-19 25.4.3.4")
+                                     + " / 8.7.4.1.1(b) at a discontinuous edge", 1, 0, "<=",
+                                     "enclosing ties (1 = required)", axis, details=details))
+            continue
+        checks.append(make_check("slab_perimeter_bar_anchorage", ("ACI 318-25" if aci.is_2025() else "ACI 318-19")
+                                 + " 25.4.3.1 / 8.7.4.1.1(b) at a discontinuous edge",
+                                 anchorage["ldh_required_in"], anchorage["embedment_available_in"], "<=", "in", axis,
+                                 details=details))
+    checks.append(make_check("slab_continuity_and_extensions", "ACI 318-19 8.7.4.1.3 / Fig. 8.7.4.1.3",
+                             int(not local or bool(layout.get("installed_paths"))), 1, "==",
+                             details={"basis": "Full-length base and supplemental runs, without cutoffs." if local else
+                                                  "top and bottom mats continuous through all supports at "
+                                                  "uniform spacing; no cutoffs, so every minimum extension is exceeded"}))
+    s_max = min(15.0 * (40.0 / (2.0 / 3.0 * fy)) - 2.5 * layout["layers"]["x_top"]["clear_cover_outer_mat_in"],
+                12.0 * (40.0 / (2.0 / 3.0 * fy)))
+    for name, layer in sorted(layout["layers"].items()):
+        checks.append(make_check("slab_crack_control_spacing", "ACI 318-19 24.3.2 with fs = 2/3 fy",
+                                 layer["spacing_in"], s_max, "<=", "in", name))
+    # In 2025 both support checks move to the installed floor with its actual
+    # point reactions, signed couples and pattern loads. Never infer an exemption here.
+    if not aci.is_2025():
+        checks.append(_legacy_support_check(context))
     checks.append(make_check("slab_deflection_control", "ACI 318-19 8.3.2.1 via 8.3.1.2 minimum thickness",
                              int(context["thickness_screen_passed"]), 1, "==",
                              details={"basis": "thickness at or above the Table 8.3.1.2 minimum; deflections need not be calculated"}))
-    checks.append(make_check("slab_integrity_bottom_bars_through_column", "ACI 318-19 8.7.4.2",
-                             2.0 * layout["layers"]["x_bottom"]["spacing_in"], context["column_core_width_in"] + layout["layers"]["x_bottom"]["spacing_in"],
-                             "<=", "in", details={"basis": "continuous bottom mat; two bars fit within the column core",
-                                                  "placement_requirement": "centre the bottom mat on every column line"}))
+    if aci.is_2025():
+        pitches = {axis: layout["layers"][axis + "_bottom"]["spacing_in"] for axis in ("x", "y")}
+        checks.append(make_check("slab_integrity_bottom_bars_through_column", "ACI 318-25 8.7.4.2 spacing screen only",
+                                 max(pitches.values()), context["column_core_width_in"], "<=", "in",
+                                 details={"bottom_spacing_in": pitches, "installed_count_verified": False,
+                                          "required_floor_row": "slab.installed_integrity_bars"}))
+    else:
+        checks.append(make_check("slab_integrity_bottom_bars_through_column", "ACI 318-19 8.7.4.2",
+                                 2.0 * layout["layers"]["x_bottom"]["spacing_in"], context["column_core_width_in"] + layout["layers"]["x_bottom"]["spacing_in"],
+                                 "<=", "in", details={"basis": "continuous bottom mat; two bars fit within the column core",
+                                                      "placement_requirement": "centre the bottom mat on every column line"}))
     max_positive = _corner_moment_demand(demands, context)
     for name in ("x_top", "y_top", "x_bottom", "y_bottom"):
         checks.append(_corner_check(layout["layers"][name], max_positive, name))
@@ -576,8 +606,11 @@ def _hook_rejected_spacings(bar, inputs, policy, context):
     embedment = (context["beam_width_in"] - context["beam_clear_cover_in"] - context["beam_hoop_diameter_in"]
                  - db-max(1.,db))
     rejected = {}
+    # Uniform bar size: the bottom candidate must be usable as exterior integrity
+    # steel. The floor row separately identifies the bars that actually qualify.
+    stress = inputs["fy_ksi"] * (1.25 if aci.is_2025() else 1.0)
     for spacing in policy["spacing_options_in"]:
-        hooks = [perimeter_hook(bar, spacing, context["fc_beam_ksi"], inputs["fy_ksi"], embedment,
+        hooks = [perimeter_hook(bar, spacing, context["fc_beam_ksi"], stress, embedment,
                                 context["perimeter_hook_corners"][axis]) for axis in ("x", "y")]
         if not all(hook["developed"] for hook in hooks):
             rejected[spacing] = max(hook["ldh_in"] for hook in hooks)
@@ -619,6 +652,63 @@ def _selection_checks(layer, envelope, inputs, location, corner_demand):
     if corner_demand is not None:
         checks.append(_corner_check(layer, corner_demand, location))
     return checks
+
+
+def _size_for_integrity(layout, inputs, policy, hook_rejected, envelopes, corner_demand, met, trace):
+    """Retry deficient mats on the current cages. The final installed floor check remains mandatory.
+
+    Each trial tightens at least one pitch from the offered catalog. Phasing is independent
+    per layer for a fixed bar size and cover. Keep the original strip/diaphragm proposal if
+    all retries fail so provisional cages can still change before the next repricing.
+    """
+    from Model import Member_Groups as mg
+    from Design.SMRF_Slab_Integrity import trial_integrity
+    state = mg.active()
+    trials = []
+    if state is None:
+        if layout.get("placement_policy") == aci.LOCAL_PLACEMENT:
+            trials.append({"status": "not_evaluated", "reason": "No active grouped state for bar placement."})
+        return layout, met, trace, trials
+    original = layout, met, trace, trials
+    bar = layout["bar_size"]
+    while True:
+        trial = trial_integrity(state, layout, inputs)
+        trials.append(trial)
+        if trial["status"] == "pass":
+            if layout.get("placement_policy") == aci.LOCAL_PLACEMENT:
+                # Include installed coordinates in the decision identity. Two cages
+                # can require different paths for exactly the same nominal pitches.
+                layout = {**layout, "installed_paths": trial["installed_paths"]}
+            return layout, met, trace, trials
+        if not trial["retry_layers"]:
+            return original
+        layers = dict(layout["layers"])
+        for key in trial["retry_layers"]:
+            current = layers[key]
+            for spacing in policy["spacing_options_in"]:
+                if spacing >= current["spacing_in"] or spacing in hook_rejected:
+                    continue
+                layer = _layout(inputs, policy, bar, current["axis"], spacing)
+                if layer and all(c["status"] == "pass" for c in
+                                 _selection_checks(layer, envelopes[key], inputs, "trial", corner_demand)):
+                    layers[key] = {**current, **layer}
+                    break
+            else:
+                trial["no_tighter_option_for"] = key
+                return original
+        if trace is not None:
+            # Recompute both axes on changed mats. Preserve the actual steps taken
+            # in the initial diaphragm pass but never its stale capacities.
+            tightened, updated = _size_for_diaphragm(layers, bar, inputs, policy, hook_rejected, envelopes,
+                                                      corner_demand)
+            if met:
+                for axis in ("x", "y"):
+                    updated[axis]["steps"] = trace[axis]["steps"] + updated[axis]["steps"]
+            trace = updated
+            met = all(item["met"] for item in trace.values())
+            if met:
+                layers = tightened
+        layout = {**layout, "layers": layers}
 
 
 def explain_unsized_layers(record):
@@ -725,10 +815,10 @@ def _local_steel_check(context):
 
 
 def _open_checks(context=None):
-    return [_local_steel_check(context),
-            scope_exclusion("slab_fire_resistance", "ACI 318-19 4.11 / applicable building code",
-                            "Fire-resistance design is excluded from the declared research scope (user decision "
-                            "2026-11-01): not checked, not passed.", "fire_resistance")]
+    fire = scope_exclusion("slab_fire_resistance", "ACI 318-19 4.11 / applicable building code",
+                           "Fire-resistance design is excluded from the declared research scope (user decision "
+                           "2026-11-01): not checked, not passed.", "fire_resistance")
+    return [fire] if aci.is_2025() else [_local_steel_check(context), fire]
 
 
 def design_slab_reinforcement(slab_inputs, demand_evidence, policy=None, context=None):
@@ -766,18 +856,27 @@ def design_slab_reinforcement(slab_inputs, demand_evidence, policy=None, context
     is shared by all four layers; spacings may differ by axis/face but are
     uniform across the building. The corner requirement participates in mat
     selection while each saved demand_envelope remains the original strip
-    envelope. Failure exhausts the ladder without fallback.
+    envelope. Failure of every strip candidate leaves the layout empty.
+
+    Under 318-25 with an installed grouped state and floor context, retry
+    tighter catalog pitches on layers that cannot be phased or lack two
+    developed integrity bars. Replay requires the same grouped state. When
+    no tried grid works, keep the provisional strip layout for cage repricing,
+    mark the screen unsuccessful, and require a separate installed floor check.
 
     ``strip_screen_passed`` records the strip-only result; ``screen_passed``
-    additionally requires no failed completion checks. Explicitly unevaluated
+    additionally requires no failed completion checks and any grouped
+    integrity selection to have succeeded. Explicitly unevaluated
     scope checks remain open and never imply complete slab acceptance.
     """
-    record = {"method_version": METHOD_VERSION, "stage": "verified_strip_strength_only",
+    record = {"method_version": METHOD_2025 if aci.is_2025() else METHOD_VERSION, "stage": "verified_strip_strength_only",
               "accepted": False, "strip_screen_passed": False, "screen_passed": False,
               "layout": None, "trial_history": []}
     try:
         inputs, resolved_policy = _inputs(slab_inputs), _policy(policy)
         resolved_context = _context(context)
+        if "placement_policy" in resolved_policy and resolved_context is None:
+            raise ValueError("Local slab placement requires the installed floor context.")
         # Preserve immutable-by-copy, JSON-safe provenance in saved designs.
         # A caller changing its source dictionary must not silently change the
         # demand evidence underneath already-computed reinforcement capacities.
@@ -794,6 +893,7 @@ def design_slab_reinforcement(slab_inputs, demand_evidence, policy=None, context
                                 str(exc)), *_open_checks((record.get("inputs") or {}).get("context"))]
         return {**record, "checks": checks, "summary": summarize_checks(checks)}
     candidates = []
+    phased_candidates = []
     envelopes = _envelopes(demands)
     corner_demand = _corner_moment_demand(demands, resolved_context)
     for bar in resolved_policy["bar_sizes"]:
@@ -822,6 +922,8 @@ def design_slab_reinforcement(slab_inputs, demand_evidence, policy=None, context
                                                 "reason": (f"Hook development {ldh:.2f} in exceeds the {embedment:.2f} in "
                                                            "the perimeter beam offers (25.4.3.1) at every spacing offered."
                                                            if not ties else
+                                                           "The plan cannot establish corner hook confinement under 25.4.3.3."
+                                                           if aci.is_2025() else
                                                            "The corner hook needs ties enclosing it (25.4.3.4: side and "
                                                            "in-plane covers below 2.5 in), which the slab mats do not have.")})
                 continue
@@ -831,6 +933,9 @@ def design_slab_reinforcement(slab_inputs, demand_evidence, policy=None, context
                 envelope = envelopes[f"{axis}_{face}"]
                 for spacing in resolved_policy["spacing_options_in"]:
                     if spacing in hook_rejected:
+                        continue
+                    if (aci.is_2025() and face == "bottom" and resolved_context is not None
+                            and spacing > resolved_context["column_core_width_in"]):
                         continue
                     layer = _layout(inputs, resolved_policy, bar, axis, spacing)
                     if layer and all(c["status"] == "pass" for c in
@@ -851,24 +956,44 @@ def design_slab_reinforcement(slab_inputs, demand_evidence, policy=None, context
             met = all(item["met"] for item in trace.values())
             if met:
                 layers = tightened
+        integrity_trials = []
+        if success:
+            layout = {"bar_size": bar, "outer_axis": resolved_policy["outer_axis"],
+                      "mat_clear_gap_in": gap, "minimum_mat_clear_gap_in": minimum_gap,
+                      "uniform_all_panels_and_floors": True, "layers": layers}
+            if "placement_policy" in resolved_policy:
+                layout.update(placement_policy=resolved_policy["placement_policy"], uniform_all_panels_and_floors=False)
+            if aci.LAP_ROOM in resolved_policy:
+                layout[aci.LAP_ROOM] = resolved_policy[aci.LAP_ROOM]
+            if aci.is_2025() and resolved_context is not None:
+                layout, met, trace, integrity_trials = _size_for_integrity(
+                    layout, inputs, resolved_policy, hook_rejected, envelopes, corner_demand, met, trace)
+            score = sum(layer["area_in2_per_ft"] for layer in layout["layers"].values())
+            if "placement_policy" in layout:
+                # Rank successful layouts by actual cut volume, including the
+                # supplemental runs. Unplaced proposals are diagnostic only.
+                score = layout.get("installed_paths", {}).get("steel_volume_in3", score)
+            candidate = (score, bar, layout, met, trace)
+            candidates.append(candidate)
+            if integrity_trials and integrity_trials[-1]["status"] == "pass":
+                phased_candidates.append(candidate)
         record["trial_history"].append({"bar_size": bar, "passed": success,
                                         "layers_sized": sorted(layers),
                                         "spacings_rejected_by_hook_in": sorted(hook_rejected),
+                                        **({"integrity_trials": integrity_trials} if integrity_trials else {}),
                                         **({"diaphragm": trace} if trace is not None else {})})
-        if success:
-            score = sum(layer["area_in2_per_ft"] for layer in layers.values())
-            candidates.append((score, bar, {"bar_size": bar, "outer_axis": resolved_policy["outer_axis"],
-                                           "mat_clear_gap_in": gap, "minimum_mat_clear_gap_in": minimum_gap,
-                                           "uniform_all_panels_and_floors": True, "layers": layers},
-                               met, trace))
     if not candidates:
         checks = [make_check("slab_strip_reinforcement_ladder", "ACI 318-19 Chapters 8, 20, 21, 22, 25",
                              1, 0, details={"reason": "No allowed four-layer layout passes; increase slab thickness or revisit demands/policy."}),
                   *_open_checks(resolved_context)]
     else:
         # The least steel among the layouts that meet the diaphragm rows, else the strip-sized least steel (2026-11-08).
-        _, _, selected, met, trace = min(candidates, key=lambda item: (not item[3], item[0], item[1]))
+        _, _, selected, met, trace = min(phased_candidates or candidates, key=lambda item: (not item[3], item[0], item[1]))
         record["layout"] = selected
+        if any("integrity_trials" in trial for trial in record["trial_history"]):
+            record["integrity_selection"] = {"met": bool(phased_candidates), "bar_size": selected["bar_size"],
+                                             "reason": None if phased_candidates else
+                                             "No tried grid established integrity. Original proposal retained for repricing."}
         if resolved_policy.get("diaphragm") is not None:
             record["diaphragm_selection"] = {
                 "version": resolved_policy["diaphragm"]["version"], "met": met, "bar_size": selected["bar_size"],
@@ -888,6 +1013,7 @@ def design_slab_reinforcement(slab_inputs, demand_evidence, policy=None, context
         completion = _completion_checks(inputs, selected, demands, resolved_context)
         checks.extend(completion)
         record["screen_passed"] = (record["strip_screen_passed"]
+                                   and record.get("integrity_selection", {}).get("met", True)
                                    and not any(check["status"] == "fail" for check in completion))
     return {**record, "checks": checks, "summary": summarize_checks(checks)}
 
@@ -953,6 +1079,10 @@ def slab_strength_eligibility(record, current_context=None):
         return result
     checks = [c for c in (record.get("checks") or []) if isinstance(c, dict)]
     layout = record.get("layout")
+    if (aci.is_2025() != (record.get("method_version") == METHOD_2025)
+            or (aci.is_2025() and not all(aci.matches_row(c) for c in checks))):
+        result.update(reason_code="slab_edition_mismatch", reason="Recompute the slab under the active ACI edition.")
+        return result
 
     def label(check):
         return {"id": check.get("id"), "location": check.get("location", ""),
@@ -1002,7 +1132,10 @@ def slab_strength_eligibility(record, current_context=None):
     anchorage = {axis: _status_of([c for c in checks if c.get("id") == "slab_perimeter_bar_anchorage"
                                    and c.get("location") == axis]) for axis in ("x", "y")}
     result.update(interior_development=development, perimeter_anchorage=anchorage)
-    if development == "pass":
+    if layout.get("placement_policy") == aci.LOCAL_PLACEMENT and not (
+            layout.get("installed_paths") and record.get("integrity_selection", {}).get("met")):
+        result.update(reason_code="slab_paths_unverified", reason="No verified continuous slab inventory.")
+    elif development == "pass":
         result.update(credit="developed", reason_code="developed",
                       reason="slab_bar_development passes on this floor context: the mats are developed by continuity")
     elif development == "fail":

@@ -79,7 +79,7 @@ def _floor_arrays():
     g: the seismic weight the analysis actually uses."""
     levels = np.arange(1, sp.NUM_FLOOR + 1)
     weight = [float(sp.G) * sum(float(ops.nodeMass(tag, 1)) for tag in floor_nodes(int(k))) for k in levels]
-    return {"floor_level": levels, "floor_elevation_in": levels * float(sp.STORY_H),
+    return {"floor_level": levels, "floor_elevation_in": np.array([float(sp.floor_elevation_in(int(k))) for k in levels]),
             "floor_weight_kip": np.array(weight),
             "floor_master_node": np.array([floor_master_node(int(k)) for k in levels], dtype=np.int64)}
 
@@ -151,7 +151,8 @@ def design_from_domain(design_id, modal_results, *, record=None, source=None):
         "dropped_springs": {"count": int((~keep).sum()), "rule": "beam local z", "largest_rotation_rad": dropped_peak,
                             "material_tags": [int(t) for t in springs["spring_material_tag"][~keep]]},
         "geometry": {"NUM_BAY_X": int(sp.NUM_BAY_X), "NUM_BAY_Y": int(sp.NUM_BAY_Y), "NUM_FLOOR": int(sp.NUM_FLOOR),
-                     "STORY_H": float(sp.STORY_H), "BAY_X": float(sp.BAY_X), "BAY_Y": float(sp.BAY_Y)},
+                     "STORY_H": float(sp.STORY_H), "BAY_X": float(sp.BAY_X), "BAY_Y": float(sp.BAY_Y),
+                     **({"GROUND_STORY_H": float(sp.GROUND_STORY_H)} if sp.has_ground_story() else {})},
         "site": {"sds": float(sp.ASCE_SDS), "sd1": float(sp.ASCE_SD1), "r": float(sp.ASCE_R),
                  "risk_category": sp.ASCE_RISK_CATEGORY, "importance_factor": float(sp.ASCE_IE)},
         "analysis_profile": getattr(sp, "ANALYSIS_PROFILE_ID", None), "calibration": calibrations,

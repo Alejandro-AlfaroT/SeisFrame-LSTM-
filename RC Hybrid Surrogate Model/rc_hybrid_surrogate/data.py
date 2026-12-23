@@ -11,7 +11,7 @@ from typing import Iterable, Sequence
 import numpy as np
 import torch
 from torch.nn.utils.rnn import pad_sequence
-from torch.utils.data import Dataset
+from torch.utils.data import DataLoader, Dataset
 from torch_geometric.data import Batch, Data
 
 
@@ -101,6 +101,25 @@ def _group_targets(
     return {"train": train_groups, "validation": validation_groups, "test": test_groups}
 
 
+def _split_groups(
+    records: Sequence[SampleRecord],
+    train_fraction: float,
+    validation_fraction: float,
+) -> list[str]:
+    """Validate the fractions and give both split methods the same stable group order."""
+    if not 0.0 < train_fraction < 1.0:
+        raise ValueError("train_fraction must be between zero and one.")
+    if not 0.0 <= validation_fraction < 1.0:
+        raise ValueError("validation_fraction must be in [0, 1).")
+    if train_fraction + validation_fraction >= 1.0:
+        raise ValueError("train and validation fractions must sum to less than one.")
+
+    group_names = sorted({record.record_group for record in records})
+    if len(group_names) < 3:
+        raise ValueError("At least three distinct ground-motion groups are required.")
+    return group_names
+
+
 def grouped_split(
     records: Sequence[SampleRecord],
     train_fraction: float = 0.70,
@@ -109,19 +128,7 @@ def grouped_split(
     test_group_count: int | None = None,
 ) -> dict[str, list[SampleRecord]]:
     """Split by ground-motion pair so no earthquake pair leaks across splits."""
-    if not 0.0 < train_fraction < 1.0:
-        raise ValueError("train_fraction must be between zero and one.")
-    if not 0.0 <= validation_fraction < 1.0:
-        raise ValueError("validation_fraction must be in [0, 1).")
-    if train_fraction + validation_fraction >= 1.0:
-        raise ValueError("train and validation fractions must sum to less than one.")
-
-    groups: dict[str, list[SampleRecord]] = {}
-    for record in records:
-        groups.setdefault(record.record_group, []).append(record)
-    group_names = sorted(groups)
-    if len(group_names) < 3:
-        raise ValueError("At least three distinct ground-motion groups are required.")
+    group_names = _split_groups(records, train_fraction, validation_fraction)
     random.Random(seed).shuffle(group_names)
 
     targets = _group_targets(
@@ -161,19 +168,7 @@ def stratified_grouped_split(
     it is small) a subset that is systematically more or less severe than
     train purely by chance -- see ``load_group_intensity_scores``.
     """
-    if not 0.0 < train_fraction < 1.0:
-        raise ValueError("train_fraction must be between zero and one.")
-    if not 0.0 <= validation_fraction < 1.0:
-        raise ValueError("validation_fraction must be in [0, 1).")
-    if train_fraction + validation_fraction >= 1.0:
-        raise ValueError("train and validation fractions must sum to less than one.")
-
-    groups: dict[str, list[SampleRecord]] = {}
-    for record in records:
-        groups.setdefault(record.record_group, []).append(record)
-    group_names = sorted(groups)
-    if len(group_names) < 3:
-        raise ValueError("At least three distinct ground-motion groups are required.")
+    group_names = _split_groups(records, train_fraction, validation_fraction)
     missing = [name for name in group_names if name not in group_scores]
     if missing:
         raise ValueError(
@@ -410,6 +405,27 @@ def collate_hybrid(samples: Sequence[dict]) -> dict:
             [item["engineered_features"] for item in samples]
         )
     return result
+
+
+def make_loader(
+    records, stats, config, shuffle: bool, engineered_features=None, *, batch_size=None
+) -> DataLoader:
+    """Apply the run's time sampling and normalization for every data split."""
+    dataset = HybridDataset(
+        records,
+        normalization=stats,
+        engineered_features=engineered_features,
+        sequence_stride=int(config["sequence_stride"]),
+        maximum_steps=config.get("maximum_steps"),
+    )
+    return DataLoader(
+        dataset,
+        batch_size=batch_size or int(config["batch_size"]),
+        shuffle=shuffle,
+        num_workers=int(config.get("data_loader_workers", 0)),
+        collate_fn=collate_hybrid,
+        pin_memory=torch.cuda.is_available(),
+    )
 
 
 def move_batch(batch: dict, device: torch.device) -> dict:

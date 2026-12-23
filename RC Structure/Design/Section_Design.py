@@ -27,6 +27,8 @@ from __future__ import annotations
 
 import math
 
+from Design import ACI_Edition as aci
+
 
 # ACI 318-19 18.7.2.1: special moment frame columns, least dimension >= 12 in
 # and least/perpendicular dimension ratio >= 0.4. Square columns satisfy the
@@ -67,8 +69,8 @@ def column_sizes_in(layout=None):
     cap = column_size_cap_in(layout)
     return tuple(size for size in COLUMN_SIZES_IN if size <= cap + 1e-9)
 
-# ACI 318-19 18.6.2.1(b) uses min(0.3h, 10 in). The ladder's
-# max(0.3h, 10 in) is a stricter PRACTICAL sizing preference, not that rule.
+# The ladder already uses max(0.3h, 10 in), a project preference under
+# 318-19 and the frame minimum under 318-25 18.6.2.1(b).
 BEAM_DEPTHS_IN = (16.0, 18.0, 20.0, 22.0, 24.0, 26.0, 28.0, 30.0, 32.0, 36.0)
 
 # Concrete grades by element (user decision 2026-10-03): the range moves from 4-8 ksi to 5-10 ksi, with
@@ -258,6 +260,24 @@ def rung_summary(rung, member_type):
     }
 
 
+def beam_minimum_width_in(depth_in):
+    """18.6.2.1(b), including the 318-25 September 2026 correction."""
+    select = max if aci.is_2025() else min
+    return select(BEAM_MIN_WIDTH_RATIO * depth_in, BEAM_MIN_WIDTH_IN)
+
+
+def beam_geometry_clause(item, *, gravity=False):
+    """The grouped gravity ladder keeps its project limits independently of 18.6."""
+    if aci.is_2025() and gravity:
+        return {"a": "project gravity beam clear span", "b": "project gravity beam catalog width"}[item]
+    return f"ACI {'318-25' if aci.is_2025() else '318-19'} 18.6.2.1({item})"
+
+
+def centered_beam_projection_in(beam_width_in, column_width_in, column_depth_in):
+    """One-side projection and limit. c1 parallels the beam and c2 spans the joint face."""
+    return max(0.0, (beam_width_in - column_width_in) / 2.0), min(column_width_in, 0.75 * column_depth_in)
+
+
 def validate_rung(rung, member_type, span_in=None, story_height_in=None,
                   column_depth_in=None, effective_depth_in=None):
     """Raise if a rung violates the ACI dimensional limits it claims to honor."""
@@ -272,7 +292,7 @@ def validate_rung(rung, member_type, span_in=None, story_height_in=None,
         if min(b, h) / max(b, h) < 0.4:
             raise ValueError("Column dimension ratio < 0.4 (ACI 18.7.2.1).")
     else:
-        if b < min(BEAM_MIN_WIDTH_RATIO * h, BEAM_MIN_WIDTH_IN):
+        if b < beam_minimum_width_in(h):
             raise ValueError(f"Beam width {b} in violates ACI 18.6.2.1 for depth {h} in.")
         if b < BEAM_MIN_WIDTH_DEPTH_RATIO * h - 1e-9:
             raise ValueError(f"Beam width {b} in is less than {BEAM_MIN_WIDTH_DEPTH_RATIO:g} of the depth {h} in "
@@ -293,7 +313,7 @@ def validate_rung(rung, member_type, span_in=None, story_height_in=None,
                 raise ValueError("Effective depth must lie within the beam section.")
             clear_span = span_in - column_depth_in  # equal columns at both ends
             if clear_span < 4.0 * effective_depth_in:
-                raise ValueError("Beam clear span < 4d (ACI 318-19 18.6.2.1(a)).")
+                raise ValueError(f"Beam clear span < 4d ({beam_geometry_clause('a')}).")
     if fc <= 0.0:
         raise ValueError("Concrete strength must be positive.")
     return True

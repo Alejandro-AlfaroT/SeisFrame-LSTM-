@@ -25,7 +25,7 @@ def beam_context(entry,transition=None,column_hoops=None):
     key=(mg.active().identity(),entry["id"],json.dumps((transition or {}).get("paths"),sort_keys=True),
          tuple(sorted((column_hoops or {}).items())),sp.FY_KSI,sp.FYT_KSI,sp.REINFORCEMENT_SPECIFICATION,
          sp.COL_CLEAR_COVER_IN,sp.BEAM_CLEAR_COVER_IN,sp.AGGREGATE_MAX_SIZE_IN,sp.BAR_POSITION_GRID_IN,
-         sp.BAR_LAYOUT_HOOP_DB_IN,sp.BAY_X,sp.BAY_Y,sp.STORY_H,sp.ROOF_COLUMN_EXTENSION,sp.SLAB_THICKNESS_IN,
+         sp.BAR_LAYOUT_HOOP_DB_IN,sp.BAY_X,sp.BAY_Y,sp.STORY_H,sp.GROUND_STORY_H,sp.ROOF_COLUMN_EXTENSION,sp.SLAB_THICKNESS_IN,
          sp.BEAM_BAR_LAYER_ORDER,sp.BEAM_BAR_STACKING,
          json.dumps((sp.SLAB_REINFORCEMENT or {}).get("layout"),sort_keys=True))
     if key in _CONTEXT_CACHE:

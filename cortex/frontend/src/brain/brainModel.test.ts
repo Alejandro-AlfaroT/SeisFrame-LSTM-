@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { REGION_CODES, UNMAPPED, classifyCortex, generateBrain, placeClusters, regionCode } from "./brainModel";
+import { REGION_CODES, UNMAPPED, brainDistance, classifyCortex, generateBrain, placeClusters, regionCode } from "./brainModel";
 
 const small = () => generateBrain({ surface: 6000, hippocampus: 400, dust: 200, seed: 3 });
 
@@ -41,6 +41,23 @@ describe("generateBrain", () => {
     expect(left / hippo.length).toBeGreaterThan(0.4);
     expect(left / hippo.length).toBeLessThan(0.6);
     for (const i of hippo) expect(cloud.normals[i * 3] + cloud.normals[i * 3 + 1] + cloud.normals[i * 3 + 2]).toBe(0);
+    for (const i of hippo) expect(brainDistance(cloud.positions[i * 3], cloud.positions[i * 3 + 1], cloud.positions[i * 3 + 2])).toBeLessThan(0);
+  });
+
+  it("carves sulci into the cortex: part of the surface is dim, most gyral crowns stay bright", () => {
+    const cloud = small();
+    let cortex = 0;
+    let dim = 0;
+    let bright = 0;
+    for (let i = 0; i < cloud.count; i++) {
+      const r = cloud.region[i];
+      if (r === UNMAPPED || r === regionCode("hippocampus")) continue;
+      cortex++;
+      if (cloud.brightness[i] < 0.4) dim++;
+      if (cloud.brightness[i] > 0.8) bright++;
+    }
+    expect(dim / cortex).toBeGreaterThan(0.04);
+    expect(bright / cortex).toBeGreaterThan(0.5);
   });
 });
 

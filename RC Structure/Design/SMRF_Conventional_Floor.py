@@ -25,7 +25,11 @@ from __future__ import annotations
 import math
 
 import Structure_Parameters as sp
+from Design import ACI_Edition as aci
+from Design import SMRF_Slab_Integrity as integrity
+from Design import SMRF_Slab_Support as support
 from Design.SMRF_Common import make_check, not_evaluated
+from Design.SMRF_Slab_Code import shear_size_factor
 
 SLAB_EVIDENCE_COMPUTED = "computed_preconditions_v1"
 SLAB_EVIDENCE_ASSERTED = "engineering_assertions_v0"
@@ -263,6 +267,58 @@ def collector_axial_kip(line_force_kip, bays):
     return line_force_kip / (2.0 * max(1, int(bays)))
 
 
+def collector_2025_rows(axis, bays, levels, stories, members):
+    """Envelope demand/capacity on the same floor and member, with overstrength.
+
+    A stress above the trigger requires detailing through the confined length. A
+    stirrup area alone cannot establish hook, support, spacing or termination.
+    """
+    tension = compression = None
+    clause = "ACI 318-25 18.12.7.6, Table 18.12.7.6(a) with 2026-09-24 errata"
+    try:
+        lookup = {lv["level"]: lv for lv in levels}
+        if (not lookup or len(lookup) != len(levels) or set(lookup) != set(range(1, len(stories)+1))
+                or {m.story_or_floor for m in members} != set(lookup)):
+            raise ValueError("Incomplete collector levels or frame lines")
+        for member in members:
+            k = member.story_or_floor
+            level = lookup[k]
+            x = float(stories[k-1])
+            beam = member.design
+            area = beam.b_in * beam.h_in
+            steel = beam.longitudinal_area_in2
+            values = (float(level["fpx_kip"]), x, area, steel, beam.fc_ksi, sp.FYT_KSI, sp.FY_KSI)
+            if not all(math.isfinite(v) for v in values) or min(values[:2]) < 0 or min(values[2:]) <= 0:
+                raise ValueError("Invalid level demand or collector material/section")
+            force = collector_force_kip(level, x)
+            axial = collector_axial_kip(force / 2., bays)
+            info = {"level": k, "group": member.group_id, "fpx_kip": level["fpx_kip"],
+                    "story_force_kip": x, "collector_force_kip": force, "omega_0": OMEGA_0, "bays": bays}
+            strength = PHI_TENSION * min(60., sp.FY_KSI) * steel
+            if tension is None or axial / strength > tension[0]:
+                tension = (axial / strength, axial, strength, info)
+            stress, trigger = axial / area, 0.5 * beam.fc_ksi
+            if compression is None or stress / trigger > compression[0]:
+                compression = (stress / trigger, stress, trigger, info, beam.fc_ksi)
+    except (KeyError, IndexError, AttributeError, TypeError, ValueError) as exc:
+        return [not_evaluated("diaphragm.collector_" + name, "ACI 318-25 18.12.7", str(exc), axis)
+                for name in ("tension", "compression")]
+    _, axial, capacity, info = tension
+    row = make_check("diaphragm.collector_tension", "ASCE 7-22 12.10.2.1 / ACI 318-25 18.12.7.5",
+                     axial, capacity, "<=", "kip", axis, details=info)
+    _, stress, trigger, info, fc = compression
+    if stress <= trigger:
+        confinement = make_check("diaphragm.collector_compression", clause, stress, trigger, "<=", "ksi", axis,
+                                 details={**info, "confinement_required": False})
+    else:
+        confinement = not_evaluated("diaphragm.collector_compression", clause,
+                                    "Verify rectilinear collector hoops and continuation through the confined length", axis)
+        confinement["details"].update(info, stress_ksi=stress, threshold_ksi=trigger,
+                                       required_ash_over_s_bc=0.09*fc/sp.FYT_KSI,
+                                       discontinue_below_ksi=0.4*fc, confinement_required=True)
+    return [row, confinement]
+
+
 def attach_floor_actions(actions, state, transfers, elf, cfg):
     """Write ``floor_actions`` on every beam record of every combination and install the group torsion designs.
 
@@ -360,7 +416,13 @@ def torsion_rows(state, beams, designs):
         root = math.sqrt(state.designs[gid].fc_ksi * 1000.0)
         vu_stress = float(data.get("ve_kip", 0.0)) * 1000.0 / (design_b * d)
         tu_stress = design["tu_design_kip_in"] * 1000.0 * geometry["ph_in"] / (1.7 * geometry["aoh_in2"] ** 2)
-        limit = PHI_TORSION * (float(data.get("vc_kip", 0.0)) * 1000.0 / (design_b * d) + 8.0 * root)
+        # Keep the torsion threshold at Table 21.2.1(c). For the combined
+        # section screen use the smaller factor if member shear is reduced.
+        section_phi = PHI_TORSION
+        if aci.is_2025():
+            section_phi = min(PHI_TORSION, data.get("phi", .60))
+            details["section_phi"] = section_phi
+        limit = section_phi * (float(data.get("vc_kip", 0.0)) * 1000.0 / (design_b * d) + 8.0 * root)
         ratios["section_limit_22_7_7_1"] = math.hypot(vu_stress, tu_stress) / limit
         count = math.ceil(geometry["y1_in"] / 12.0) - 1
         ratios["side_bars_provided"] = 0.0 if (count <= 0 or design["side_bars"] is not None) else 2.0
@@ -381,7 +443,11 @@ def floor_row_inventory():
     rows = {("floor", name, "") for name in FLOOR_ROW_IDS}
     rows.update(("floor", name, axis) for name in DIRECTIONAL_ROW_IDS for axis in ("x", "y"))
     rows.update(("floor", "diaphragm.maximum_bar_spacing", f"{axis}_{face}") for axis in ("x", "y") for face in ("top", "bottom"))
-    rows.update(("floor", "slab.column_local_shear_stress", position) for position in COLUMN_POSITIONS)
+    if aci.is_2025():
+        rows.add(("floor", integrity.ROW_ID, ""))
+        rows.update(("floor", name, "") for name in support.CLAUSES)
+    else:
+        rows.update(("floor", "slab.column_local_shear_stress", position) for position in COLUMN_POSITIONS)
     return rows
 
 
@@ -392,7 +458,8 @@ def column_local_shear_rows(state, layout, thickness):
     above it the mats are compared with the required area."""
     from Model import Member_Groups as mg
     rows = []
-    clause = "ACI 318-19 8.6.1.2; 22.6.4; 22.5.5.1.3"
+    clause = ("ACI 318-25 8.6.1.2, 22.5.5.1.3, face stress screen only" if aci.is_2025()
+              else "ACI 318-19 8.6.1.2; 22.6.4; 22.5.5.1.3")
     d_slab = min(float(layer["effective_depth_in"]) for layer in layout["layers"].values())
     with mg.installed(state):
         columns = [m.design for m in mg.all_members("column")]
@@ -402,7 +469,7 @@ def column_local_shear_rows(state, layout, thickness):
     depth = min(b.h_in for b in beams) - sp.first_bar_offset_in(sp.BEAM_CLEAR_COVER_IN, HOOP_DIAMETER_BOUND_IN, 1.128)
     fc = float(((sp.SLAB_REINFORCEMENT or {}).get("inputs") or {}).get("slab", {}).get("fc_ksi", 5.0))
     root = min(100.0, math.sqrt(fc * 1000.0))
-    size_factor = min(1.0, math.sqrt(2.0 / (1.0 + d_slab / 10.0)))
+    size_factor = shear_size_factor(d_slab)
     limit = 0.75 * 2.0 * size_factor * root
     wu = (1.2 * sp.floor_dead_load_ksf() + 1.6 * sp.FLOOR_LIVE_LOAD_KSF) / 144.0
     area = sp.BAY_X * sp.BAY_Y
@@ -519,6 +586,8 @@ def floor_rows(state, slab, elf, cfg, transfers):
                            "<=", "span/depth", details={"plan_in": plan, "system": "cast-in-place slab, no horizontal irregularity by "
                                                                                     "the frame layout"}))
     rows.append(make_check("diaphragm.minimum_thickness", "ACI 318-19 18.12.6.1", 2.0, thickness, "<=", "in"))
+    if aci.is_2025():
+        rows.append(integrity.installed_integrity_row(state, layout))
     missing = None
     if layout is None:
         missing = "no slab layout is installed"
@@ -526,8 +595,9 @@ def floor_rows(state, slab, elf, cfg, transfers):
         missing = "no ELF forces are available"
     if missing:
         for family, name, location in sorted(floor_row_inventory()):
-            if name not in FLOOR_ROW_IDS:
-                rows.append(not_evaluated(name, "ACI 318-19 18.12; ASCE 7-22 12.10", missing, location))
+            if name not in FLOOR_ROW_IDS and name != integrity.ROW_ID:
+                clause = support.CLAUSES.get(name, "ACI 318-19 18.12; ASCE 7-22 12.10")
+                rows.append(not_evaluated(name, clause, missing, location))
         return rows
     table = diaphragm_force_table(elf, cfg.demands.risk_category)
     fpx = float(table["fpx_governing_kip"])
@@ -538,8 +608,12 @@ def floor_rows(state, slab, elf, cfg, transfers):
     gravity_ratio = ((1.2 + 0.2 * float(sp.ASCE_SDS)) * dead + 0.5 * live) / (1.2 * dead + 1.6 * live)
     with mg.installed(state):
         edge_flange = {}
+        collectors = {}
         for axis in ("x", "y"):
             members = [m for m in mg.all_members(f"beam_{axis}") if m.location_class == "edge"]
+            if aci.is_2025():
+                collectors[axis] = collector_2025_rows(axis, sp.NUM_BAY_X if axis == "x" else sp.NUM_BAY_Y,
+                                                       table["levels"], elf["story_forces_kip"], members)
             edge_flange[axis] = max(float(mp.effective_flange(m)["flange_width_in"]) for m in members)
             edge_flange[f"{axis}_steel"] = min(state.designs[m.group_id].longitudinal_area_in2 for m in members)
             edge_flange[f"{axis}_area"] = min(state.designs[m.group_id].b_in * state.designs[m.group_id].h_in for m in members)
@@ -588,6 +662,9 @@ def floor_rows(state, slab, elf, cfg, transfers):
                                         "mu": SHEAR_FRICTION_MU}))
         _mark_selection_stop(rows[-1], stop, selection)
         # The frame-line beams along ``axis`` collect a force along ``axis``.
+        if aci.is_2025():
+            rows.extend(collectors[axis])
+            continue
         bays = sp.NUM_BAY_X if axis == "x" else sp.NUM_BAY_Y
         level = max(table["levels"], key=lambda lv: lv["fpx_kip"])
         story = [float(v) for v in elf["story_forces_kip"]][level["level"] - 1]
@@ -603,5 +680,9 @@ def floor_rows(state, slab, elf, cfg, transfers):
                                axial / edge_flange[f"{axis}_area"], 0.5 * edge_flange[f"{axis}_fc"], "<=", "ksi", axis,
                                details={**details, "note": "above the limit the collector needs the 18.12.7.6 confinement; the "
                                                            "frame beam's own hoops are checked by 18.6.4"}))
-    rows.extend(column_local_shear_rows(state, layout, thickness))
+    if aci.is_2025():
+        rows.extend(support.support_rows(transfers, layout, thickness, slab_fc, fy,
+                                         floors=sp.NUM_FLOOR, sds=sp.ASCE_SDS))
+    else:
+        rows.extend(column_local_shear_rows(state, layout, thickness))
     return rows

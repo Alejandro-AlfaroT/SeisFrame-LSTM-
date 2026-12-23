@@ -1,6 +1,6 @@
 """Build a Latin hypercube design pilot: screening manifests for Design/Verify_Designs.
 
-Draws ``--count`` structures from the V2 population (Generate_Parameterized_Dataset.RANGES and SEISMIC_SITES)
+Draws ``--count`` structures from a named population (Data_Generation/Geometry_Populations: ranges and hazard sites)
 by Latin hypercube sampling on the discrete levels, and writes
 
   screening_plan.json            every case, one manifest
@@ -20,6 +20,10 @@ stratum: one of its strata is exchanged with a later row's for one parameter at 
 Latin, and the discrete level can change, which a redraw inside the same stratum cannot do once count exceeds
 the level count). Both counts are recorded. Nothing is launched by this tool.
 
+``--population`` names another population (Data_Generation/Geometry_Populations). A population with its own
+ground story height draws it as one more coordinate, on the heights allowed over the typical story just drawn, so every
+ratio of ground to typical story is equally likely and no draw is rejected for it.
+
 Usage:
   python tools/build_lhs_pilot.py --count 100 --seed 20261004 --shards 4 --name v2DesignPilot100 --out pilots/v2DesignPilot100
 """
@@ -38,7 +42,8 @@ SAMPLING_METHOD = "latin_hypercube_discrete_v2"
 
 
 def latin_hypercube(count, levels, seed, admissible=None):
-    """``count`` points; levels = {parameter: (values...)}. Returns [{"u": {...}, "index": {...}, "values": {...}}],
+    """``count`` points; levels = {parameter: (values...)}, or a function of the values drawn before it for a parameter
+    whose levels depend on another. Returns [{"u": {...}, "index": {...}, "values": {...}}],
     the redraws for repeated structures and the redraws for inadmissible ones (``admissible(values)`` False)."""
     rng = random.Random(seed)
     columns = {}
@@ -48,9 +53,12 @@ def latin_hypercube(count, levels, seed, admissible=None):
         columns[name] = [(stratum + rng.random()) / count for stratum in strata]
     def evaluate(row):
         u = {name: columns[name][row] for name in levels}
-        index = {name: min(int(u[name] * len(levels[name])), len(levels[name]) - 1) for name in levels}
+        index, values = {}, {}
+        for name, options in levels.items():
+            options = options(values) if callable(options) else options
+            index[name] = min(int(u[name] * len(options)), len(options) - 1)
+            values[name] = options[index[name]]
         key = tuple(index[name] for name in levels)
-        values = {name: levels[name][index[name]] for name in levels}
         return u, index, key, values, key in seen, admissible is not None and not admissible(values)
 
     points, seen, redraws, rejected = [], set(), 0, 0
@@ -103,13 +111,15 @@ def main():
     parser.add_argument("--profile", default="v2_nonlinear_flexure_screening_v1",
                         help="Analysis profile the designs are made under (Model/Analysis_Profile). A design made under one "
                              "profile is refused under another, so name the profile the response-history runs will use.")
+    from Geometry_Populations import DEFAULT_POPULATION, GROUND, POPULATION_IDS, population_named
+    parser.add_argument("--population", default=DEFAULT_POPULATION, choices=POPULATION_IDS,
+                        help="Population to draw from: geometry ranges and hazard sites (Data_Generation/Geometry_Populations).")
     args = parser.parse_args()
     if args.count < 1 or args.shards < 1 or args.shards > args.count:
         raise SystemExit("count and shards must be positive, with at most one shard per case")
 
     import Structure_Parameters as sp
-    from Generate_Parameterized_Dataset import (GEOMETRY_INCREMENT_FT, MAX_HEIGHT_TO_WIDTH_RATIO, POPULATION_BASIS,
-                                                RANGES, SEISMIC_SITES, feet_label, geometry_admissible)
+    from Generate_Parameterized_Dataset import GEOMETRY_INCREMENT_FT, feet_label
     from Design.Screening_Manifest import MANIFEST_SCHEMA, load_manifest
     from Model.Analysis_Profile import PROFILES
 
@@ -117,26 +127,34 @@ def main():
     if profile_id not in PROFILES:
         raise SystemExit(f"Unknown profile {profile_id!r}; known: {sorted(PROFILES)}")
     settings = PROFILES[profile_id]["settings"]
-    levels = {**{key: tuple(values) for key, values in RANGES.items()}, "seismic_site": tuple(SEISMIC_SITES)}
-    points, redraws, rejected = latin_hypercube(
-        args.count, levels, args.seed, admissible=lambda v: geometry_admissible({key: v[key] for key in RANGES}))
+    population = population_named(args.population)
+    RANGES, MAX_HEIGHT_TO_WIDTH_RATIO = population.ranges, population.max_height_to_width_ratio
+    levels = {**{key: tuple(values) for key, values in RANGES.items()}, "seismic_site": tuple(population.seismic_sites)}
+    if population.has_ground_story:
+        levels[GROUND] = lambda values: population.ground_story_levels(values["story_height_ft"])
+    points, redraws, rejected = latin_hypercube(args.count, levels, args.seed, admissible=population.admissible)
 
     cases = []
     for number, point in enumerate(points, start=1):
         v = point["values"]
         name = (f"lhs_bx{v['num_bay_x']}_by{v['num_bay_y']}_s{v['num_floor']}_sh{feet_label(v['story_height_ft'])}"
+                + (f"_gs{feet_label(v[GROUND])}" if GROUND in v else "") +
                 f"_bwx{feet_label(v['bay_x_width_ft'])}_bwy{feet_label(v['bay_y_width_ft'])}_{v['seismic_site']}")
         cases.append({"case_id": f"case_{number:04d}", "label": f"lhs_{number:03d}",
                       "num_bay_x": int(v["num_bay_x"]), "num_bay_y": int(v["num_bay_y"]), "num_floor": int(v["num_floor"]),
                       "bay_x_width_ft": v["bay_x_width_ft"], "bay_y_width_ft": v["bay_y_width_ft"],
-                      "story_height_ft": v["story_height_ft"], "seismic_site": v["seismic_site"],
+                      "story_height_ft": v["story_height_ft"], **({GROUND: v[GROUND]} if GROUND in v else {}),
+                      "seismic_site": v["seismic_site"],
                       "geometry_name": name.replace(".", "p"),
                       "purpose": f"Latin hypercube point {number} of {args.count}, seed {args.seed}."})
 
     basis = sp.seismic_design_basis()
-    sampling = {"method": SAMPLING_METHOD, "seed": args.seed, "count": args.count, "population_basis": POPULATION_BASIS,
-                "parameter_order": list(levels), "levels": {key: list(values) for key, values in levels.items()},
-                "level_counts": {key: len(values) for key, values in levels.items()},
+    sampling = {"method": SAMPLING_METHOD, "seed": args.seed, "count": args.count, "population_basis": population.basis,
+                "parameter_order": list(levels),
+                "levels": {key: population.ground_story_table() if callable(values) else list(values)
+                           for key, values in levels.items()},
+                "level_counts": {key: {typical: len(heights) for typical, heights in population.ground_story_table().items()}
+                                 if callable(values) else len(values) for key, values in levels.items()},
                 "discrete_mapping": "u in [0, 1) -> level floor(u * level_count); one point per stratum of width 1 / count",
                 "redraws_for_repeated_structures": redraws,
                 "redraws_for_inadmissible_structures": rejected,
@@ -153,7 +171,8 @@ def main():
                              "risk_category": basis["risk_category"], "importance_factor": basis["importance_factor"],
                              **{key: [min(values), max(values)] for key, values in RANGES.items()},
                              "max_height_to_width_ratio": MAX_HEIGHT_TO_WIDTH_RATIO,
-                             "site_class": basis.get("site_class"), "population_basis": POPULATION_BASIS},
+                             "site_class": basis.get("site_class"), "population_basis": population.basis,
+                             **population.manifest_block()},
             "nonlinear_profile": {"element_formulation": settings["ELEMENT_FORMULATION"], "member_material": settings["IMK_MATERIAL_TYPE"],
                                   "apply_to_beams": settings["IMK_APPLY_TO_BEAMS"], "apply_to_columns": settings["IMK_APPLY_TO_COLUMNS"],
                                   "joint_model": settings["JOINT_MODEL"],
@@ -206,7 +225,7 @@ Set-Location $rc
     print(json.dumps({"cases": len(cases), "shards": args.shards, "redraws": redraws, "rejected_by_aspect_cap": rejected,
                       "out": str(args.out),
                       "marginals": {key: {str(value): sum(1 for c in cases if c[key] == value) for value in values}
-                                    for key, values in levels.items() if len(values) <= 6}}, indent=1))
+                                    for key, values in levels.items() if not callable(values) and len(values) <= 6}}, indent=1))
 
 
 if __name__ == "__main__":

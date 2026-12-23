@@ -13,11 +13,13 @@ void main() {
   float hasNormal = step(0.001, length(normal));
   vec3 n = hasNormal > 0.5 ? normalize(normalMatrix * normal) : vec3(0.0, 0.0, 1.0);
   float light = mix(0.85, 0.5 + 0.5 * max(dot(n, normalize(vec3(0.35, 0.6, 0.75))), 0.0), hasNormal);
-  float rim = hasNormal * pow(1.0 - abs(n.z), 2.5) * 0.4;
+  float rim = hasNormal * pow(1.0 - abs(n.z), 2.5) * 0.3;
+  // Points blend additively without depth, so dim the far side: the near surface's sulci then read as grooves.
+  float facing = mix(1.0, mix(0.3, 1.6, smoothstep(-0.3, 0.35, n.z)), hasNormal);
   float sel = (uSelected >= 0.0 && abs(aRegion - uSelected) < 0.5) ? 1.0 : 0.0;
   float hov = (uHover >= 0.0 && abs(aRegion - uHover) < 0.5) ? 1.0 : 0.0;
   float dim = uSelected >= 0.0 ? mix(0.34, 1.25, sel) : 1.0;
-  float b = 1.2 * aBrightness * (light + rim) * dim * (1.0 + 0.35 * hov);
+  float b = 1.2 * aBrightness * (light + rim) * facing * dim * (1.0 + 0.35 * hov);
   float depthFade = clamp(1.3 - (-mv.z - 1.6) * 0.3, 0.3, 1.0);
   vec3 white = vec3(0.9, 0.93, 0.97);
   vec3 lime = vec3(0.74, 1.0, 0.2);

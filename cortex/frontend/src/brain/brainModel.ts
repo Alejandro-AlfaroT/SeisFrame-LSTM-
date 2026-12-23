@@ -1,11 +1,20 @@
 /**
  * Procedural brain-shaped point cloud.
  *
- * The surface is the zero level of a signed-distance field built from blended ellipsoids
- * (two hemispheres with frontal, parieto-occipital and temporal lobes, a longitudinal fissure,
- * a flattened base), a cerebellum and a brainstem. Particles are sampled on that surface;
- * noise-driven sulci, the lateral (Sylvian) fissure and the central sulcus are carved in by
- * displacing and thinning particles. The hippocampi are curved tubes of interior particles.
+ * The surface is the zero level of a signed-distance field. Each hemisphere is a parietal dome
+ * blended with a narrower frontal lobe and a tapering occipital lobe, cut flat underneath (orbital
+ * surface in front, tentorial surface behind), plus a tilted temporal lobe joined with a tight
+ * blend so that the lateral (Sylvian) fissure stays a notch. The hemispheres meet at a narrow
+ * longitudinal fissure. A two-lobed cerebellum with a vermis sits under the occipital lobes, a
+ * brainstem (midbrain, pons, medulla) descends in front of it, and olfactory bulbs lie under the
+ * frontal lobes.
+ *
+ * Particles are sampled on that surface. Sulci are carved by thinning, darkening and sinking
+ * particles along lines that follow the main gyral directions: the central sulcus between the pre-
+ * and postcentral sulci, frontal and parietal sulci running front to back, temporal sulci parallel
+ * to the Sylvian fissure, and meandering secondary sulci from warped noise, all interrupted by
+ * gyral bridges. The cerebellum gets fine concentric folia. The hippocampi are curved tubes of
+ * interior particles.
  *
  * Axes: x = left(-)/right(+), y = inferior(-)/superior(+), z = posterior(-)/anterior(+).
  * Regions are a navigation metaphor for memory categories, not anatomy claims.
@@ -58,17 +67,60 @@ const smin = (a: number, b: number, k: number) => {
 };
 const smax = (a: number, b: number, k: number) => -smin(-a, -b, k);
 
-/** Height of the cerebral underside: raised under the frontal lobe, lowest mid-way, rising toward the occipital pole. */
-const baseY = (z: number) => -0.46 + 0.25 * smoothstep(0.15, 0.7, z) + 0.12 * (1 - smoothstep(-0.95, -0.45, z));
+/** Ellipsoid whose long (z) axis is tilted about x; a positive tilt lowers its anterior end. */
+function sdEllipsoidTilted(x: number, y: number, z: number, cx: number, cy: number, cz: number, rx: number, ry: number, rz: number, tilt: number) {
+  const py = y - cy;
+  const pz = z - cz;
+  const c = Math.cos(tilt);
+  const s = Math.sin(tilt);
+  return sdEllipsoid(x, c * py + s * pz, -s * py + c * pz, cx, 0, 0, rx, ry, rz);
+}
 
-function hemisphere(x: number, y: number, z: number, s: number): number {
-  let d = sdEllipsoid(x, y, z, s * 0.36, 0.08, -0.06, 0.4, 0.56, 0.9); // parietal dome
-  d = smin(d, sdEllipsoid(x, y, z, s * 0.3, 0.04, 0.44, 0.35, 0.47, 0.5), 0.16); // frontal
-  d = smin(d, sdEllipsoid(x, y, z, s * 0.33, 0.02, -0.5, 0.37, 0.45, 0.5), 0.14); // occipital
-  d = smax(d, baseY(z) - y, 0.1);
-  d = smin(d, sdEllipsoid(x, y, z, s * 0.5, -0.3, 0.12, 0.22, 0.2, 0.43), 0.05); // temporal lobe
-  d = smax(d, 0.03 - s * x, 0.04); // medial wall: longitudinal fissure
-  return smax(d, -0.52 - y, 0.05);
+/** Underside of the frontal, parietal and occipital lobes: orbital surface in front, tentorium behind. */
+const baseY = (z: number) => -0.4 + 0.13 * smoothstep(0.12, 0.45, z) + 0.1 * (1 - smoothstep(-0.6, -0.32, z));
+
+/** Half-width of the longitudinal fissure. */
+const FISSURE = 0.014;
+
+// The temporal lobe: pole forward and down, long axis rising toward the back.
+const TEMPORAL = { cx: 0.5, cy: -0.27, cz: -0.03, rx: 0.27, ry: 0.2, rz: 0.53, tilt: 0.2 };
+
+/** Frontal, parietal and occipital lobes of one hemisphere (ax = |x|). */
+function upperLobes(ax: number, y: number, z: number): number {
+  let d = sdEllipsoid(ax, y, z, 0.34, 0.13, -0.18, 0.43, 0.55, 0.7); // parietal dome, widest behind the middle
+  d = smin(d, sdEllipsoid(ax, y, z, 0.28, 0.1, 0.4, 0.38, 0.47, 0.56), 0.18); // frontal lobe, rounded pole
+  d = smin(d, sdEllipsoid(ax, y, z, 0.27, 0.02, -0.62, 0.33, 0.4, 0.42), 0.16); // occipital lobe, tapering pole
+  return smax(d, baseY(z) - y, 0.08);
+}
+
+const temporalLobe = (ax: number, y: number, z: number) =>
+  sdEllipsoidTilted(ax, y, z, TEMPORAL.cx, TEMPORAL.cy, TEMPORAL.cz, TEMPORAL.rx, TEMPORAL.ry, TEMPORAL.rz, TEMPORAL.tilt);
+
+/** Blend radius between the temporal lobe and the lobes above: tight in front (the Sylvian notch), wide behind. */
+const temporalBlend = (z: number) => 0.05 + 0.17 * (1 - smoothstep(-0.45, -0.1, z));
+
+function hemisphere(ax: number, y: number, z: number): number {
+  let d = smin(upperLobes(ax, y, z), temporalLobe(ax, y, z), temporalBlend(z));
+  d = smax(d, FISSURE - ax, 0.02); // medial wall: longitudinal fissure
+  return smax(d, -0.58 - y, 0.05);
+}
+
+function cerebellum(x: number, y: number, z: number): number {
+  let d = smin(
+    sdEllipsoid(x, y, z, 0.22, -0.55, -0.57, 0.3, 0.22, 0.33),
+    sdEllipsoid(x, y, z, -0.22, -0.55, -0.57, 0.3, 0.22, 0.33),
+    0.14,
+  );
+  d = smin(d, sdEllipsoid(x, y, z, 0, -0.52, -0.6, 0.13, 0.19, 0.3), 0.06); // vermis
+  return smax(d, y + 0.31, 0.05); // upper surface flattened under the tentorium
+}
+
+function brainstem(x: number, y: number, z: number): number {
+  let d = sdCapsule(x, y, z, 0, -0.3, -0.1, 0, -0.72, -0.2, 0.12); // midbrain into pons
+  d = smin(d, sdEllipsoid(x, y, z, 0, -0.6, -0.1, 0.17, 0.14, 0.13), 0.08); // pons bulging forward
+  d = smin(d, sdCapsule(x, y, z, 0, -0.7, -0.2, 0, -1.0, -0.3, 0.085), 0.06); // medulla
+  const ax = Math.abs(x);
+  return Math.min(d, sdCapsule(ax, y, z, 0.07, -0.29, 0.8, 0.06, -0.3, 0.42, 0.022)); // olfactory bulbs and tracts
 }
 
 const CEREBRUM = 0;
@@ -76,19 +128,18 @@ const CEREBELLUM = 1;
 const STEM = 2;
 
 function field(x: number, y: number, z: number): [number, number] {
-  const cerebrum = Math.min(hemisphere(x, y, z, 1), hemisphere(x, y, z, -1));
-  const cerebellum = smin(
-    sdEllipsoid(x, y, z, 0.21, -0.5, -0.6, 0.27, 0.18, 0.25),
-    sdEllipsoid(x, y, z, -0.21, -0.5, -0.6, 0.27, 0.18, 0.25),
-    0.12,
-  );
-  const stem = sdCapsule(x, y, z, 0, -0.35, -0.3, 0, -0.98, -0.42, 0.1);
-  if (cerebrum <= cerebellum && cerebrum <= stem) return [cerebrum, CEREBRUM];
-  if (cerebellum <= stem) return [cerebellum, CEREBELLUM];
+  const cerebrum = hemisphere(Math.abs(x), y, z);
+  const cb = cerebellum(x, y, z);
+  const stem = brainstem(x, y, z);
+  if (cerebrum <= cb && cerebrum <= stem) return [cerebrum, CEREBRUM];
+  if (cb <= stem) return [cb, CEREBELLUM];
   return [stem, STEM];
 }
 
 const fieldValue = (x: number, y: number, z: number) => field(x, y, z)[0];
+
+/** Signed distance to the brain surface (negative inside). */
+export const brainDistance = fieldValue;
 
 function gradient(x: number, y: number, z: number, out: Float32Array): void {
   const e = 0.002;
@@ -103,20 +154,96 @@ function gradient(x: number, y: number, z: number, out: Float32Array): void {
 
 // ------------------------------------------------------------------ landmarks and regions
 
-/** Height of the lateral (Sylvian) fissure along the anterior-posterior axis. */
-export const sylvianY = (z: number) => -0.09 + (0.4 - z) * 0.2;
-/** Anterior-posterior position of the central sulcus at a given height. */
-export const centralZ = (y: number) => 0.1 - 0.22 * y;
+/** Approximate height of the lateral (Sylvian) fissure on the lateral surface along the anterior-posterior axis. */
+export const sylvianY = (z: number) => -0.13 - 0.22 * z;
+/** Anterior-posterior position of the central sulcus at a given height: from the vertex down and forward. */
+export const centralZ = (y: number) => 0.1 - 0.32 * y;
+
+/** True where the temporal lobe forms the surface (below the Sylvian fissure). */
+const onTemporalLobe = (ax: number, y: number, z: number) => temporalLobe(ax, y, z) < upperLobes(ax, y, z);
 
 /** Region code for a point on the cerebral surface (UNMAPPED for parietal and the rest). */
 export function classifyCortex(x: number, y: number, z: number): number {
   const ax = Math.abs(x);
-  const sy = sylvianY(z);
-  if (y < sy && z > -0.42 && z < 0.62 && ax > 0.22) return regionCode("temporal");
+  if (ax > 0.2 && onTemporalLobe(ax, y, z)) return regionCode("temporal");
   if (z < -0.55 + 0.1 * y) return regionCode("occipital");
-  if (z > 0.48 - 0.12 * y) return regionCode("prefrontal");
-  if (z > centralZ(y) && y >= sy - 0.02) return regionCode("frontal");
+  // Prefrontal includes the orbital surface under the frontal lobe.
+  if (z > 0.48 - 0.12 * y || (z > 0.25 && y < baseY(z) + 0.06)) return regionCode("prefrontal");
+  if (z > centralZ(y)) return regionCode("frontal");
   return UNMAPPED;
+}
+
+// ------------------------------------------------------------------ sulci
+
+/** Distance (0..0.5, in cycles) from v to the nearest integer. */
+const offLine = (v: number) => Math.abs(v - Math.round(v));
+/** 1 on a sulcus line (integer values of v), falling to 0 at `w` cycles from it. */
+const line = (v: number, w: number) => 1 - smoothstep(w * 0.35, w, offLine(v));
+
+type Noise3 = (x: number, y: number, z: number) => number;
+
+/**
+ * Groove depth (0 = gyral crown, 1 = bottom of a sulcus) at a point on the cerebral surface with
+ * outward normal (nx, ny, nz). Sulci are isolines of fields that follow the main gyral directions,
+ * warped so they meander and broken by gyral bridges.
+ */
+function cortexGroove(x: number, y: number, z: number, nx: number, ny: number, noise: Noise3): number {
+  const ax = Math.abs(x);
+  const side = x >= 0 ? 0 : 41.7; // each hemisphere folds a little differently
+  const qx = ax + noise(ax * 1.9 + side, y * 1.9, z * 1.9) * 0.055;
+  const qy = y + noise(ax * 1.9, y * 1.9 + 13.1 + side, z * 1.9) * 0.055;
+  const qz = z + noise(ax * 1.9, y * 1.9, z * 1.9 + 27.4 + side) * 0.055;
+  const bridge = smoothstep(-0.7, -0.45, noise(qx * 2.4 + 5.5 + side, qy * 2.4, qz * 2.4));
+
+  const dT = temporalLobe(ax, y, z);
+  const dU = upperLobes(ax, y, z);
+  const temporal = smoothstep(0.012, -0.012, dT - dU);
+  const upper = 1 - temporal;
+
+  // Central sulcus, flanked by the precentral (in front) and postcentral (behind) sulci.
+  const dc = qz - centralZ(qy);
+  const phiC = dc / 0.115;
+  const central = Math.abs(phiC) < 1.45 ? line(phiC, 0.27) * (Math.round(phiC) === 0 ? 1 : 0.85 * bridge) : 0;
+  // Frontal (superior, middle, inferior) and parietal (intraparietal) sulci run front to back:
+  // lines of constant angle around the hemisphere's long axis.
+  const theta = Math.atan2(qy + 0.1, qx - 0.04);
+  const phiF = (theta - 0.3) / 0.36;
+  const frontal = line(phiF, 0.18) * bridge;
+  const phiP = (theta - 0.95) / 0.45;
+  const parietal = line(phiP, 0.17) * (Math.round(phiP) === 0 ? 1 : 0.8) * bridge;
+  // Temporal sulci (superior, inferior, occipitotemporal) parallel to the temporal lobe's long axis.
+  const c = Math.cos(TEMPORAL.tilt);
+  const s = Math.sin(TEMPORAL.tilt);
+  const m = c * (qy - TEMPORAL.cy) + s * (qz - TEMPORAL.cz);
+  const psi = Math.atan2(m / TEMPORAL.ry, (qx - TEMPORAL.cx) / TEMPORAL.rx);
+  const phiT = (psi - 0.45) / 0.85;
+  const temporalLines = psi < 1.0 ? line(phiT, 0.17) * bridge : 0;
+  // Meandering secondary sulci from warped ridged noise.
+  const f = 5.0;
+  const n1 = noise(qx * f + side, qy * f, qz * f);
+  const n2 = noise(qx * f * 2.3 + 3.3, qy * f * 2.3, qz * f * 2.3 + side);
+  const ridges = 1 - smoothstep(0.02, 0.075, Math.abs(n1 + 0.2 * n2));
+  const bridge2 = smoothstep(-0.68, -0.4, noise(qx * 3.1 + 9.1, qy * 3.1 + side, qz * 3.1));
+
+  const wCentral = Math.exp(-((dc / 0.2) ** 2));
+  const wFrontal = smoothstep(0.12, 0.3, dc);
+  const wParietal = smoothstep(0.12, 0.3, -dc) * smoothstep(-0.8, -0.56, qz);
+  const wOccipital = 1 - smoothstep(-0.8, -0.56, qz);
+  const wSum = wCentral + wFrontal + wParietal + wOccipital + 1e-6;
+  const convexity = (wCentral * central + wFrontal * frontal + wParietal * parietal + wOccipital * ridges * bridge2) / wSum;
+
+  const medial = smoothstep(0.7, 0.92, -Math.sign(x || 1) * nx) * (1 - smoothstep(0.05, 0.12, ax));
+  const underside = smoothstep(-0.45, -0.8, ny);
+  const lateral = (1 - underside) * (1 - medial);
+
+  let groove = (convexity * upper + temporalLines * temporal) * lateral;
+  groove = Math.max(groove, ridges * bridge2 * (1 - 0.65 * wCentral * upper));
+  // The Sylvian fissure: the crease where the temporal lobe meets the lobes above it.
+  const crease = 1 - smoothstep(0, 0.035, Math.abs(dT - dU));
+  groove = Math.max(groove, crease * smoothstep(0.26, 0.4, ax) * smoothstep(-0.5, -0.3, z));
+  // Longitudinal fissure: the medial walls stay dim and sparse (they are hidden in a solid brain).
+  groove = Math.max(groove, medial * 0.85);
+  return Math.min(1, groove);
 }
 
 // ------------------------------------------------------------------ generation
@@ -128,7 +255,7 @@ export interface BrainOptions {
   seed?: number;
 }
 
-export function generateBrain({ surface = 42000, hippocampus = 2600, dust = 2200, seed = 7 }: BrainOptions = {}): BrainCloud {
+export function generateBrain({ surface = 80000, hippocampus = 2600, dust = 2200, seed = 7 }: BrainOptions = {}): BrainCloud {
   const random = mulberry32(seed);
   const noise = createNoise3D(mulberry32(seed * 31 + 5));
   const total = surface + hippocampus + dust;
@@ -155,9 +282,9 @@ export function generateBrain({ surface = 42000, hippocampus = 2600, dust = 2200
   let tries = 0;
   while (n < surface && tries < surface * 80) {
     tries++;
-    let x = -0.95 + random() * 1.9;
-    let y = -1.05 + random() * 1.8;
-    let z = -1.0 + random() * 2.0;
+    let x = -0.86 + random() * 1.72;
+    let y = -1.1 + random() * 1.85;
+    let z = -1.1 + random() * 2.15;
     const [d0] = field(x, y, z);
     if (Math.abs(d0) > SHELL) continue;
     // Two Newton steps onto the surface.
@@ -171,34 +298,27 @@ export function generateBrain({ surface = 42000, hippocampus = 2600, dust = 2200
     gradient(x, y, z, g);
     const [, component] = field(x, y, z);
     const [nx, ny, nz] = g;
-    let groove = 0;
-    let shade = 1;
     if (component === CEREBRUM) {
-      const w = 0.16;
-      const wx = noise(x * 1.7 + 11, y * 1.7, z * 1.7) * w;
-      const wy = noise(x * 1.7, y * 1.7 + 23, z * 1.7) * w;
-      const wz = noise(x * 1.7, y * 1.7, z * 1.7 + 37) * w;
-      const f = 6.2;
-      const n1 = noise((x + wx) * f, (y + wy) * f, (z + wz) * f);
-      const n2 = noise(x * f * 2.2 + 5, y * f * 2.2, z * f * 2.2);
-      groove = 1 - smoothstep(0.0, 0.17, Math.abs(n1 + 0.22 * n2));
-      const ax = Math.abs(x);
-      const sylvian = (1 - smoothstep(0, 0.035, Math.abs(y - sylvianY(z)))) * smoothstep(0.3, 0.42, ax) * smoothstep(-0.3, -0.15, z) * (1 - smoothstep(0.5, 0.6, z));
-      const cz = centralZ(y) + 0.03 * noise(y * 6, x * 6, 3.3);
-      const central = (1 - smoothstep(0, 0.022, Math.abs(z - cz))) * smoothstep(sylvianY(z), sylvianY(z) + 0.08, y) * 0.95;
-      const fissure = (1 - smoothstep(0, 0.05, Math.abs(x) - 0.03)) * smoothstep(0.2, 0.45, y) * 0.6;
-      groove = Math.max(groove, sylvian, central, fissure);
-      if (random() < groove * 0.68) continue;
-      x -= nx * 0.032 * groove;
-      y -= ny * 0.032 * groove;
-      z -= nz * 0.032 * groove;
-      shade = 0.36 + 0.64 * (1 - groove);
-      put(x, y, z, nx, ny, nz, shade, classifyCortex(x, y, z), 0.75 + random() * 0.55);
+      const groove = cortexGroove(x, y, z, nx, ny, noise);
+      if (random() < groove * 0.9) continue;
+      // Classify on the crown position so sinking into a sulcus never changes the region.
+      const code = classifyCortex(x, y, z);
+      x -= nx * 0.05 * groove;
+      y -= ny * 0.05 * groove;
+      z -= nz * 0.05 * groove;
+      const crown = 0.94 + 0.06 * noise(x * 14, y * 14, z * 14);
+      const shade = (0.12 + 0.88 * (1 - groove) ** 1.8) * crown;
+      put(x, y, z, nx, ny, nz, shade, code, 0.75 + random() * 0.55);
     } else if (component === CEREBELLUM) {
-      const folia = 0.5 + 0.5 * Math.sin(y * 95 + z * 18 + noise(x * 4, y * 4, z * 4) * 2.5);
-      if (random() < folia * 0.45) continue;
-      shade = 0.42 + 0.4 * (1 - folia);
-      put(x, y, z, nx, ny, nz, shade, UNMAPPED, 0.6 + random() * 0.4);
+      // Folia: fine leaves fanning out concentrically from the cerebellar peduncles in front.
+      const r = Math.hypot(y + 0.5, z + 0.12);
+      const folia = 0.5 + 0.5 * Math.sin(r * 140 + noise(x * 5, y * 5, z * 5) * 1.6);
+      const groove = smoothstep(0.55, 0.95, folia);
+      if (random() < groove * 0.62) continue;
+      x -= nx * 0.012 * groove;
+      y -= ny * 0.012 * groove;
+      z -= nz * 0.012 * groove;
+      put(x, y, z, nx, ny, nz, 0.3 + 0.55 * (1 - groove), UNMAPPED, 0.6 + random() * 0.4);
     } else {
       put(x, y, z, nx, ny, nz, 0.42 + random() * 0.15, UNMAPPED, 0.6 + random() * 0.4);
     }

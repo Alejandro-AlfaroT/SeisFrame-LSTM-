@@ -1,4 +1,8 @@
-"""Members not designated as part of the seismic-force-resisting system: ACI 318-19 18.14 (2026-10-16).
+"""Gravity members under 18.14. ACI 318-19 remains the default edition.
+
+The opt-in 318-25 comparison omits 18.7.4.3 on designated gravity columns in both
+branches. The 18.14.3.3(c) exception does not extend to an SFRS column with one
+gravity joint direction. The historical 318-19 basis follows.
 
 Under the perimeter-frame basis (user decision 2026-10-16) the special moment frames are the four perimeter
 frames and every interior beam and column is a gravity member: designed for the gravity combinations of 5.3
@@ -34,11 +38,31 @@ from __future__ import annotations
 
 import math
 
+from Design import ACI_Edition as aci
 from Design.SMRF_Common import make_check, not_evaluated
 
 BRANCH_WITHIN_STRENGTH = "18.14.3.2"
 BRANCH_YIELDING = "18.14.3.3"
 BRANCHES = (BRANCH_WITHIN_STRENGTH, BRANCH_YIELDING)
+JOINT_RULE_25 = {
+    BRANCH_WITHIN_STRENGTH: "ACI 318-25 18.14.3.2(d): Chapter 15 (15.4-15.5 strength, 15.7 detailing)",
+    BRANCH_YIELDING: "ACI 318-25 18.14.3.3(d): 18.4.4.1 joint detailing, Chapter 15 gravity-direction shear",
+}
+BOND_BASIS_25 = {
+    BRANCH_WITHIN_STRENGTH: "ACI 318-25 18.14.3.2(b) invokes 18.7.4.1 and 18.7.6, excluding 18.7.4.3",
+    BRANCH_YIELDING: "ACI 318-25 18.14.3.3(c) expressly permits omission of 18.7.4.3",
+}
+
+
+def gravity_bond_exempt(state, gid):
+    """Only a designated gravity column. An SFRS column can have a gravity joint direction."""
+    if not aci.is_2025():
+        return False
+    from Model import Member_Groups as mg
+    return (mg.is_system_policy(state.policy_id) and state.designs[gid].is_column
+            and state.system_of(gid) == mg.SYSTEM_GRAVITY)
+
+
 HOOP_SPACING_ABSOLUTE_MAX_IN = 6.0            # 18.14.3.2(a) and (b): the lesser of 6 db and 6 in
 HOOP_SPACING_BAR_DIAMETERS = 6.0
 BEAM_AXIAL_HOOP_FRACTION = 0.10               # 18.14.3.2(a): Pu > Ag f'c / 10 asks for hoops
@@ -156,6 +180,11 @@ def beam_requirements(branch, d_in, smallest_bar_db_in, pu_kip=0.0, ag_in2=None,
     if axial_hoops:
         transverse = {"kind": "hoops per 18.7.5.2", "spacing_max_in": hoop_spacing_limit_in(smallest_bar_db_in),
                       "basis": "18.14.3.2(a): Pu above Ag f'c / 10"}
+        if aci.is_2025():
+            high_shear = (vs_required_kip is not None and vs_four_root_fc_kip is not None
+                          and _number(vs_required_kip, "vs_required_kip") > _number(vs_four_root_fc_kip, "vs_four_root_fc_kip"))
+            transverse["spacing_max_in"] = min(transverse["spacing_max_in"], d / (4. if high_shear else 2.))
+            transverse["basis"] += " with Table 9.7.6.2.2"
     elif (vs_required_kip is not None and vs_four_root_fc_kip is not None
           and _number(vs_required_kip, "vs_required_kip") > _number(vs_four_root_fc_kip, "vs_four_root_fc_kip")):
         transverse = {"kind": "closed stirrups per 25.7.1 throughout the length",
@@ -171,7 +200,8 @@ def beam_requirements(branch, d_in, smallest_bar_db_in, pu_kip=0.0, ag_in2=None,
                        "18.2.5 to 18.2.8 materials and splices (18.14.3.3(a))"]
     return {"branch": branch, "transverse": transverse, "axial_hoops": axial_hoops,
             "axial_threshold_kip": axial_threshold, "capacity_shear_required": branch == BRANCH_YIELDING,
-            "provisions": provisions, "joints": (JOINT_RULE if reconciled else JOINT_RULE_EARLIER)[branch]}
+            "provisions": provisions, "joints": (JOINT_RULE_25 if aci.is_2025() else
+                                                JOINT_RULE if reconciled else JOINT_RULE_EARLIER)[branch]}
 
 
 def column_requirements(branch, smallest_bar_db_in, pu_kip, po_kip, ash_ratio_table_18_7_5_4=None, fy_ksi=None,
@@ -187,7 +217,7 @@ def column_requirements(branch, smallest_bar_db_in, pu_kip, po_kip, ash_ratio_ta
     pu = abs(_number(pu_kip, "pu_kip"))
     po = _number(po_kip, "po_kip", positive=True)
     high_axial = pu > HIGH_AXIAL_FRACTION_OF_PO * po
-    grade_80 = reconciled and fy_ksi is not None and _number(fy_ksi, "fy_ksi", positive=True) >= 80.0 - 1e-9
+    grade_80 = (reconciled or aci.is_2025()) and fy_ksi is not None and _number(fy_ksi, "fy_ksi", positive=True) >= 80.0 - 1e-9
     diameters = GRADE_80_HOOP_BAR_DIAMETERS if (branch == BRANCH_YIELDING and grade_80) else HOOP_SPACING_BAR_DIAMETERS
     spacing = hoop_spacing_limit_in(smallest_bar_db_in, diameters)
     if branch == BRANCH_YIELDING:
@@ -204,6 +234,16 @@ def column_requirements(branch, smallest_bar_db_in, pu_kip, po_kip, ash_ratio_ta
         ash_required = ash_fraction * _number(ash_ratio_table_18_7_5_4, "ash_ratio_table_18_7_5_4", minimum=0.0)
     provisions = ["18.7.4.1 longitudinal ratio 1 to 6 percent", "18.7.6 design shear from the probable moments",
                   "hoops per 25.7.4 over the full length (18.14.3.2(b))", confinement]
+    if aci.is_2025():
+        if branch == BRANCH_YIELDING:
+            provisions += ["18.7.4 except 18.7.4.3, 18.7.5 and 18.7.6 (18.14.3.3(c))",
+                           "18.2.5 to 18.2.8 materials and splices (18.14.3.3(a))"]
+        return {"branch": branch, "high_axial": high_axial, "axial_ratio_to_po": pu / po,
+                "hoop_spacing_full_length_max_in": spacing, "hoop_spacing_bar_diameters": diameters,
+                "confinement_zone": "l0 from each joint face (18.7.5.1)",
+                "ash_fraction_of_table_18_7_5_4": ash_fraction, "ash_ratio_required": ash_required,
+                "bond_18_7_4_3_required": False, "bond_18_7_4_3_basis": BOND_BASIS_25[branch],
+                "bond_check": BOND_CHECK_ID, "provisions": provisions, "joints": JOINT_RULE_25[branch]}
     if not reconciled:
         # The earlier rules' requirements, exactly as records saved under the earlier design basis hold them.
         if branch == BRANCH_YIELDING:
@@ -248,7 +288,10 @@ def evaluate_gravity_beam(location, induced, strengths, section, detailing, reco
     spacing = detailing.get("stirrup_spacing_in")
     checks.append(make_check("gravity.beam_transverse_spacing", "ACI 318-19 18.14.3.2(a)", spacing, need["transverse"]["spacing_max_in"],
                              "<=", "in", location, details={"kind": need["transverse"]["kind"], "basis": need["transverse"]["basis"]}))
-    if need["axial_hoops"]:
+    if need["axial_hoops"] and aci.is_2025() and detailing.get("hoops_18_7_5_2_verified") is not True:
+        checks.append(not_evaluated("gravity.beam_hoops_for_axial_force", "ACI 318-25 18.14.3.2(a) with 18.7.5.2",
+                                    "A closed stirrup selection does not establish the required hoop configuration.", location))
+    elif need["axial_hoops"]:
         checks.append(make_check("gravity.beam_hoops_for_axial_force", "ACI 318-19 18.14.3.2(a) with 18.7.5.2",
                                  int(bool(detailing.get("hoops"))), 1, "==", location=location,
                                  details={"pu_kip": section.get("pu_kip"), "threshold_kip": need["axial_threshold_kip"]}))

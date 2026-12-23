@@ -434,7 +434,7 @@ def search(seed, cfg, policy=None, log_path=None, evaluator=None, verbose=True):
             "outcomes": {key: sum(a["classification"] == key for a in all_candidates) for key in CLASSIFICATIONS},
             "representative": saved(representative) if representative else None,
             "pareto_candidates": [saved(a) for a in archive],
-            "contract_version": contract.CONTRACT_VERSION,
+            "contract_version": contract.contract_version(),
             "scope": "Fixed layout and longitudinal grade; current cage selector and engineering checks. A feasible candidate "
                      "passed the scoped code check of Design.Code_Check_Contract (computed checks complete and passing, "
                      "review dependencies listed, not asserted); that is not a design qualification. No guarantee of "

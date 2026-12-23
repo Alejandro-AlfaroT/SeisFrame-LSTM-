@@ -35,8 +35,8 @@ import numpy as np
 
 from . import paths
 
-GRAPH_FIELDS = ("node_x", "edge_index", "edge_attr", "spring_joint", "spring_far", "spring_class", "spring_gravity_ratio",
-                "floor_node", "floor_elevation", "global_x", "spring_backbone", "spring_present")
+GRAPH_FIELDS = ("node_x", "edge_index", "edge_attr", "spring_joint", "spring_far", "spring_class", "spring_story",
+                "spring_gravity_ratio", "floor_node", "floor_elevation", "global_x", "spring_backbone", "spring_present")
 TOLERANCE_STANDARDISED = 1e-4
 TOLERANCE_PREDICTION = 1e-5
 NOISE_LEVEL = 1e-6

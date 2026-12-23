@@ -59,13 +59,23 @@ LEGACY_REPLAY = "legacy_direct_interval_nominal_energy_66f964c1"
 # calibration and changes four rules for the vertical bending of BEAMS only; columns and a beam's lateral axis keep
 # the frozen rules. See BEAM_CANDIDATE_RECORD.
 BEAM_CANDIDATE = "seisframe_imk_v3_beam_candidate_20261126"
-CALIBRATIONS = (FROZEN_V2, LEGACY_REPLAY, BEAM_CANDIDATE)
+# The frozen rules on the member stiffness decided for the next dataset on 2026-12-07: columns by their gravity axial
+# ratio, beams on their web. Only the stiffness of the hinge member model differs. See RESPONSE_STIFFNESS_RECORD.
+RESPONSE_STIFFNESS = "seisframe_imk_v2_response_stiffness_20261207"
+# The same with rigid joint zones in the columns (decided 2026-12-22): every length of a column is then its clear height
+# between the beams. See COLUMN_ZONES_RECORD and Model/Column_Joint_Zones.
+RESPONSE_STIFFNESS_COLUMN_ZONES = "seisframe_imk_v2_response_stiffness_column_zones_20261222"
+# The calibrations on the member stiffness of 2026-12-07.
+RESPONSE_CALIBRATIONS = (RESPONSE_STIFFNESS, RESPONSE_STIFFNESS_COLUMN_ZONES)
+CALIBRATIONS = (FROZEN_V2, LEGACY_REPLAY, BEAM_CANDIDATE, *RESPONSE_CALIBRATIONS)
 # The calibrations that convert member intervals on the nominal half-member reference.
-HALF_MEMBER_CALIBRATIONS = (FROZEN_V2, BEAM_CANDIDATE)
+HALF_MEMBER_CALIBRATIONS = (FROZEN_V2, BEAM_CANDIDATE, *RESPONSE_CALIBRATIONS)
 
 FROZEN_STATUS = "frozen_v2_modelling_choice_not_experimentally_validated"
 LEGACY_STATUS = "historical_replay_of_the_pre_freeze_rule"
 BEAM_CANDIDATE_STATUS = "beam_component_tested_candidate_not_approved_for_generation"
+RESPONSE_STIFFNESS_STATUS = "member_stiffness_decided_20261207_no_column_test_replayed"
+COLUMN_ZONES_STATUS = "member_stiffness_decided_20261207_column_zones_decided_20261222_no_column_test_replayed"
 
 # The frozen constants. They are part of the calibration identity: a build that configures other values is refused,
 # never mixed (configuration_problems).
@@ -155,6 +165,66 @@ BEAM_CANDIDATE_RECORD = {
 }
 
 
+# ---- the member stiffness of the response model (decision of 2026-12-07) ----------------------------------------------
+# Columns, both bending axes: the line of ACI 318-25 Table A.8.4 on the gravity axial ratio P / (Ag f'c), compression
+# positive. Beams, vertical bending: a fraction of the rectangular web.
+RESPONSE_COLUMN_FRACTIONS = (0.30, 0.70)
+RESPONSE_COLUMN_AXIAL_RATIOS = (0.10, 0.50)
+RESPONSE_BEAM_WEB_FRACTION = 0.30
+RESPONSE_STIFFNESS_RECORD = {
+    "calibration_id": RESPONSE_STIFFNESS,
+    "decided_on": "2026-12-07",
+    "decided_by": "principal researcher",
+    "rules": {
+        "column_stiffness": ("effective Iy and Iz = 0.30 Ig at a gravity axial ratio P / (Ag f'c) of 0.1 or less (and in "
+                             "tension), 0.70 Ig at 0.5 or more, linear between (ACI 318-25 Table A.8.4); P is the "
+                             "tributary gravity axial load the column's hinge is calibrated for"),
+        "beam_vertical_stiffness": "effective Iy = 0.30 Ig of the rectangular web (no flange), frame and gravity beams alike",
+        "unchanged": ("every other rule of the frozen calibration: yield moments, Eq. 3.10, 3.16 and 3.20, the half-member "
+                      "conversion (n = 20, interior factor 1.05), Mc/My, Mr/My, the retained du. Torsion and a beam's "
+                      "lateral bending keep the configured factors"),
+        "follows_from_the_stiffness": ("the yield rotation My/K0 of the half-member, and with it the S and C energies "
+                                       "lambda_H My_canonical^2 / K0 and the native dp and dpc"),
+    },
+    "applies_to": "the hinge member model only; the design's elastic model keeps 0.35 and 0.70 Ig",
+    "evidence": ("beams: three slab beams of Ma, Bertero and Popov (1976), 0.26 to 0.31 Ig of the web up to yield "
+                 "(replays of 2026-11-26); columns: the code table, no column test has been replayed"),
+    "effect_study": "35 buildings rebuilt and 9 histories rerun on 2026-12-07 (research/response_stiffness_effect_20261207)",
+    "experimental_validation": False,
+    "production_generation_authorized": False,
+    "statement": ("A modelling choice for the next dataset. Intensity levels and scale factors calibrated on the earlier "
+                  "stiffness do not carry over: the periods are longer."),
+}
+COLUMN_ZONES_RECORD = {
+    "calibration_id": RESPONSE_STIFFNESS_COLUMN_ZONES,
+    "decided_on": "2026-12-22",
+    "decided_by": "principal researcher",
+    "extends": RESPONSE_STIFFNESS,
+    "rules": {
+        **RESPONSE_STIFFNESS_RECORD["rules"],
+        "column_joint_zones": ("a column is rigid from the joint center to the face of the deepest beam at each joint, with no "
+                               "zone at the base; its hinges sit at the beam faces and L of the half-member is the clear "
+                               "height. Beams reach the joint center (PEER/ATC-72-1, 3.4.3, special moment frames with a "
+                               "column-to-beam strength ratio of at least 1.2)"),
+    },
+    "applies_to": RESPONSE_STIFFNESS_RECORD["applies_to"] + ", without joint zones",
+    "evidence": RESPONSE_STIFFNESS_RECORD["evidence"],
+    "effect_study": "vibration periods of 35 buildings on 2026-12-22 (research/joint_zones_20261222); no history has been run",
+    "experimental_validation": False,
+    "production_generation_authorized": False,
+    "statement": ("A modelling choice for the next dataset. The shear flexibility of the joint is not modelled. The zones are "
+                  "also used at gravity and roof joints, where the strength ratio can be below 1.2."),
+}
+
+
+def response_column_fraction(axial_ratio):
+    """Effective I over Ig of a column at gravity axial ratio P / (Ag f'c), compression positive (ACI 318-25 Table A.8.4)."""
+    if not math.isfinite(axial_ratio):
+        raise ValueError(f"The column stiffness needs a finite axial ratio; got {axial_ratio!r}")
+    (low, high), (start, stop) = RESPONSE_COLUMN_FRACTIONS, RESPONSE_COLUMN_AXIAL_RATIOS
+    return low + (high - low) * min(1.0, max(0.0, (axial_ratio - start) / (stop - start)))
+
+
 def active_calibration():
     import Structure_Parameters as sp
     return getattr(sp, "IMK_MEMBER_SPRING_CALIBRATION", FROZEN_V2)
@@ -176,8 +246,18 @@ def is_beam_candidate(calibration=None):
     return _known(calibration) == BEAM_CANDIDATE
 
 
+def is_response_stiffness(calibration=None):
+    """True for the frozen rules on the member stiffness decided on 2026-12-07, with or without column joint zones."""
+    return _known(calibration) in RESPONSE_CALIBRATIONS
+
+
+def uses_column_joint_zones(calibration=None):
+    """True for the calibration whose columns have rigid joint zones (2026-12-22)."""
+    return _known(calibration) == RESPONSE_STIFFNESS_COLUMN_ZONES
+
+
 def uses_half_member(calibration=None):
-    """True for the calibrations that convert member intervals on the half-member reference (frozen V2, beam candidate)."""
+    """True for the calibrations that convert member intervals on the half-member reference (all but the legacy replay)."""
     return _known(calibration) in HALF_MEMBER_CALIBRATIONS
 
 
@@ -243,6 +323,9 @@ def configuration_problems(calibration=None):
                 for key, want in required.items() if getattr(sp, key, None) != want]
     if getattr(sp, "IMK_MEMBER_ENERGY_CALIBRATIONS", None):
         problems.append(f"IMK_MEMBER_ENERGY_CALIBRATIONS supplies explicit member energies; {calibration} derives its own")
+    if calibration == RESPONSE_STIFFNESS_COLUMN_ZONES and getattr(sp, "JOINT_MODEL", None) != "rigid_centerline":
+        # A joint spring between rigid zones is another model, which has not been set up.
+        problems.append(f"JOINT_MODEL is {getattr(sp, 'JOINT_MODEL', None)!r}; {calibration} requires 'rigid_centerline'")
     return problems
 
 
@@ -253,7 +336,7 @@ def require_configuration(calibration=None):
                          f"{calibration or active_calibration()}: " + "; ".join(problems))
 
 
-def scope_record():
+def scope_record(calibration=None):
     """Whether the build is inside the scope the frozen calibration was approved for. Recorded, never enforced."""
     import Structure_Parameters as sp
     from Model import Deformation_Ownership as ownership
@@ -261,6 +344,10 @@ def scope_record():
                for key, want in APPROVED_SCOPE.items() if getattr(sp, key, None) != want]
     if ownership.slip_interfaces():
         outside.append("face slip interfaces are registered (approved study: none; a_sl = 1 at every end)")
+    if is_response_stiffness(calibration):
+        outside.append(f"member stiffness follows {RESPONSE_STIFFNESS}, not the configured 0.35 and 0.70 Ig of the approved study")
+    if uses_column_joint_zones(calibration):
+        outside.append("columns have rigid joint zones (approved study: centerline members)")
     return {"approved_scope": dict(APPROVED_SCOPE, slip_interfaces="none"), "within_approved_scope": not outside,
             "outside_scope": outside}
 
@@ -563,7 +650,10 @@ def define_frozen_member_imk(material_type, mat_tag, kh, positive, negative, *, 
     if beam_rules is not None and calibration != BEAM_CANDIDATE:
         raise ValueError(f"{_context_label(context)}: beam rules belong to {BEAM_CANDIDATE}, not to {calibration}")
     candidate = calibration == BEAM_CANDIDATE
-    status = BEAM_CANDIDATE_STATUS if candidate else FROZEN_STATUS
+    response = calibration in RESPONSE_CALIBRATIONS
+    zones = calibration == RESPONSE_STIFFNESS_COLUMN_ZONES
+    status = (BEAM_CANDIDATE_STATUS if candidate else COLUMN_ZONES_STATUS if zones else
+              RESPONSE_STIFFNESS_STATUS if response else FROZEN_STATUS)
     if getattr(mm, "_research_half_member_installed", False):
         raise RuntimeError("A process-local research half-member adapter is installed; it would map the frozen native "
                            "parameters a second time. Build in a clean process.")
@@ -595,14 +685,19 @@ def define_frozen_member_imk(material_type, mat_tag, kh, positive, negative, *, 
                                  c_s=c_s, c_c=c_c, c_k=c_k, c_a=c_a, d_pos=d_pos, d_neg=d_neg)
     mapping_record = {
         "calibration_id": calibration, "status": status,
-        "approval": BEAM_CANDIDATE_RECORD if candidate else APPROVAL,
-        "numerically_equivalent_to": None if candidate else RESEARCH_EQUIVALENT,
+        "approval": (BEAM_CANDIDATE_RECORD if candidate else COLUMN_ZONES_RECORD if zones else
+                     RESPONSE_STIFFNESS_RECORD if response else APPROVAL),
+        "numerically_equivalent_to": None if candidate or response else RESEARCH_EQUIVALENT,
         "reference": reference.record(length_in, k0_from_section),
         "branches": {"physical_positive": record_pos, "physical_negative": record_neg},
         "energy": energy_record,
         "du_policy": DU_POLICY,
-        "retained_assumptions": RETAINED_ASSUMPTIONS,
-        "scope": scope_record(),
+        "retained_assumptions": ({**RETAINED_ASSUMPTIONS, "effective_stiffness":
+                                  "replaced: columns by gravity axial ratio, beams on the web (RESPONSE_STIFFNESS_RECORD)",
+                                  **({"reference_length": "nominal half-member: Ls = L/2, L the clear height of a column between "
+                                                          "its joint zones and the centerline length of a beam"} if zones else {})}
+                                 if response else RETAINED_ASSUMPTIONS),
+        "scope": scope_record(calibration),
     }
     if candidate:
         mapping_record["beam_rules"] = (beam_rules or {}).get("record") or {
@@ -616,6 +711,8 @@ def define_frozen_member_imk(material_type, mat_tag, kh, positive, negative, *, 
                "equations": energy_record["equations"],
                "limits": (("beam candidate of 2026-11-26: component tested on five half-scale beams; a lower bound on "
                            "the energy magnitude, not a calibration of it") if candidate else
+                          ("the frozen V2 rules on the member stiffness decided on 2026-12-07; not an experimental "
+                           "calibration of the energy magnitude") if response else
                           ("frozen V2 modelling choice (2026-10-29), numerically equivalent to the approved research "
                            "profile; not an experimental calibration of the energy magnitude"))}
     installed = mm._install_physical_energies(

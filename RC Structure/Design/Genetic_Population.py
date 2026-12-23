@@ -47,7 +47,7 @@ archive are unchanged; survival is not acceptance.
 from __future__ import annotations
 
 from Design import Code_Check_Contract as contract
-from Design.Genetic_Diagnostics import RULES, STRENGTH_SOURCE, digest, finite
+from Design.Genetic_Diagnostics import RULES, STRENGTH_SOURCE, digest, finite, rule_of  # noqa: F401 -- RULES stays importable here
 
 SELECTION_POLICY = "seisframe_ga_selection_v2"
 SELECTION_POLICY_V3 = "seisframe_ga_selection_v3"
@@ -655,14 +655,14 @@ def unroutable_failures(records, run):
             check = f"{source.get('family')}|{source.get('check_id')}"
             # The adapter's whole-row strength item (no component) exists only when the row did not authenticate.
             strength_row = (source.get("family"), source.get("check_id")) == STRENGTH_SOURCE and not source.get("component")
-            if reason not in RULES and not strength_row:
+            if rule_of(reason) is None and not strength_row:
                 kind = "no_operator"
                 if source.get("component"):
                     check += f"#{source['component']}"
             elif strength_row or d.get("evidence_valid") is not True:
                 kind = "invalid_evidence"            # a whole-row strength item is unauthenticated, however marked
             else:
-                missing = [k for k in RULES[reason][1] if (d.get("dependencies") or {}).get(k) is not True]
+                missing = [k for k in rule_of(reason)[1] if (d.get("dependencies") or {}).get(k) is not True]
                 if not missing:
                     continue
                 kind, problems = "dependencies_incomplete", [f"dependency not shown: {k}" for k in missing]

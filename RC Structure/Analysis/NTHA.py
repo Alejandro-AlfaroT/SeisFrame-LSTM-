@@ -57,6 +57,7 @@ import numpy as np
 import openseespy.opensees as ops
 
 import Structure_Parameters as sp
+from Model import Column_Joint_Zones as column_zones
 from Model.Build_Model import apply_analysis_constraints, floor_master_node, node_tag
 from Loads.Ground_Motion import (
     GroundMotionRecord,
@@ -251,8 +252,8 @@ def _current_story_drifts():
     for k in range(1, sp.NUM_FLOOR + 1):
         m = floor_master_node(k)
         ux, uy = ops.nodeDisp(m, 1), ops.nodeDisp(m, 2)
-        dx.append(abs(ux - prev_ux) / sp.STORY_H)
-        dy.append(abs(uy - prev_uy) / sp.STORY_H)
+        dx.append(abs(ux - prev_ux) / sp.story_height_in(k))
+        dy.append(abs(uy - prev_uy) / sp.story_height_in(k))
         prev_ux, prev_uy = ux, uy
     return dx, dy
 
@@ -347,14 +348,15 @@ def _assemble_joint_forces(ele_tags, node_map, node_positions):
 
     Element end forces are summed in the GLOBAL frame. Local forces cannot be
     added across members that point in different directions, so the local
-    values recorded for element-level targets are not usable here.
+    values recorded for element-level targets are not usable here. A column
+    with joint zones acts on its joints through them (Model/Column_Joint_Zones).
 
     Returns a flat list of 6 * len(node_positions) values, ordered by the
     node_positions mapping.
     """
     totals = [0.0] * (6 * len(node_positions))
     for tag in ele_tags:
-        forces = ops.eleForce(tag)
+        forces = column_zones.forces_at_joints(tag, ops.eleForce(tag), ops.eleForce)
         if not forces or len(forces) < 12:
             continue
         for end, node in enumerate(node_map.get(tag, ())):

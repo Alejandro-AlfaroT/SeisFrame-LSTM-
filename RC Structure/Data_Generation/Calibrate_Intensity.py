@@ -234,6 +234,8 @@ def collect_pilot_observations(dataset_roots):
                     "peak_drift_ratio": float(drift),
                     "num_floor": int(global_parameters.get("num_floor") or 0),
                     "story_h_in": float(global_parameters.get("story_h_in") or 0.0),
+                    **({} if global_parameters.get("ground_story_h_in") is None else
+                       {"ground_story_h_in": float(global_parameters["ground_story_h_in"])}),
                     "model": model,
                 }
             )
@@ -418,6 +420,8 @@ def fit_period_ratio(observations):
         if item["num_floor"] <= 0 or item["story_h_in"] <= 0.0:
             continue
         height_ft = item["num_floor"] * item["story_h_in"] / 12.0
+        if "ground_story_h_in" in item:
+            height_ft += (item["ground_story_h_in"] - item["story_h_in"]) / 12.0
         ta = 0.016 * height_ft**0.9
         if ta > 0:
             ratios.append(item["period_sec"] / ta)

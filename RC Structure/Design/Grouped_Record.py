@@ -37,6 +37,7 @@ from pathlib import Path
 import openseespy.opensees as ops
 
 import Structure_Parameters as sp
+from Design import ACI_Edition as aci
 from Design import Concrete_Grades as cg
 from Design import Design_Driver as driver
 from Design import Group_Capacity as capacity_design
@@ -46,6 +47,7 @@ from Design import Grouped_Design as gd
 from Design import Grouped_Search as gs
 from Design import SMRF_Floor_Sections as floor_sections
 from Design import SMRF_Transitions as transition_rules
+from Design.Section_Design import beam_geometry_clause
 from Design.SMRF_Common import awaiting_review, make_check, not_evaluated, summarize_checks
 from Model import Member_Bar_Layers as bar_layers
 from Model import Member_Groups as mg
@@ -100,6 +102,18 @@ LIMITATIONS = (
     "transverse fabrication paths and roof extensions without duplicate ownership. They exclude waste and "
     "unmodeled construction allowances; product volume is not an asserted purchase price.",
 )
+
+
+def _limitations():
+    notes = list(LIMITATIONS)
+    if aci.is_2025():
+        notes[2] = ("Gravity members follow the 18.14 branch with Chapter 15 gravity joint strengths. "
+                    "Member shear uses the lower strength factor. High axial compression requires separate "
+                    "hoop evidence. Mechanical splice classes need product and location evidence.")
+        notes.append("The conventional slab support check considers the plate gravity transfers only. "
+                     "Lateral slab moment transfer, mesh convergence of local stresses and developed local "
+                     "steel above the 8.6.1.2 trigger need separate evidence.")
+    return notes + cg.limitation_notes()
 
 
 class GroupedDesignNotFound(RuntimeError):
@@ -287,7 +301,7 @@ def grouped_request_identity(cfg=None, seed=None, policy=None, grouping_policy_i
                          "system_reinforcement_selection": selection.SYSTEM_RULES_ID, "lever_order": gs.LEVER_ORDER_ID,
                          "column_transitions": transition_rules.RULES_ID, "bar_layers": bar_layers.RULE_ID,
                          "joint_inventory_lanes": bar_layers.JOINT_INVENTORY_RULE_ID,
-                         "capacity_design": capacity_design.METHOD_VERSION, "qualification": QUALIFICATION_VERSION,
+                         "capacity_design": capacity_design.method_version(), "qualification": QUALIFICATION_VERSION,
                          "concrete_grades": cg.identity_block()}}
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return {"sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest(), **json.loads(canonical)}
@@ -310,6 +324,8 @@ def _materials(cfg, state):
             "slab_fy_ksi": sp.SLAB_FY_KSI, "slab_reinforcement_specification": sp.SLAB_REINFORCEMENT_SPECIFICATION,
             "longitudinal_grade_rule": {"story_height_ft_for_grade_80": sp.LONGITUDINAL_GRADE_STORY_HEIGHT_FT,
                                         "story_height_in": sp.STORY_H,
+                                        **({"ground_story": f"{sp.GROUND_STORY_H:g} in; the rule reads the typical story "
+                                                            "(open item of 2026-12-01)"} if sp.has_ground_story() else {}),
                                         "initial_grade_ksi": sp.longitudinal_grade_for_story(sp.STORY_H),
                                         "selected_grade_ksi": sp.FY_KSI,
                                         "basis": "ASTM A706 Grade 80 initially at story heights >=16 ft, Grade 60 below; "
@@ -446,7 +462,7 @@ def build_record(search, cfg, seed, identity=None, verbose=True):
         "design_mode": "grouped",
         "detail_basis": sp.DETAIL_BASIS,
         "elf": evidence["elf"],
-        "geometry": driver._slab_geometry(),
+        "geometry": driver._frame_geometry(),
         "materials": _materials(cfg, state),
         "member_groups": state.to_record(),
         "bar_layers": {"groups": {gid: rows for gid, rows in arrangement.items() if gid != "_basis"},
@@ -503,7 +519,7 @@ def build_record(search, cfg, seed, identity=None, verbose=True):
                    "candidates": search["log"], "tradeoffs": search["tradeoffs"],
                    "interpretation": search["interpretation"]},
         "legacy_uniform_summary": _legacy_summary(state),
-        "limitations": list(LIMITATIONS) + cg.limitation_notes(),
+        "limitations": _limitations(),
     }
     if identity is not None:
         record["request_identity"] = identity
@@ -615,6 +631,52 @@ def _check_record_grades(record, state):
                              + "; ".join(found[:4]))
 
 
+def _matching_concrete_basis(record):
+    """Check the saved request, method and evidence before installing any members."""
+    from Design import Code_Check_Contract as contract
+    from Design.SMRF_Conventional_Detail import BASIS
+    from Design.SMRF_Capacity_Design import GRAVITY_JOINT_CHAPTER_15_TABLE
+    request = record.get("request_identity") or {}
+    policy = request.get("policy") if isinstance(request, dict) else None
+    block = record.get("code_check_rows")
+    block = block if isinstance(block, dict) else {}
+    policy = policy if isinstance(policy, dict) else {}
+    rows = block.get("rows")
+    if not aci.is_2025():
+        return (policy.get("design_basis") is None and block.get("design_basis") is None
+                and not (isinstance(rows, list) and any(isinstance(r, dict) and r.get("basis_id") for r in rows)))
+    floor = policy.get("floor_analysis")
+    if not isinstance(floor, dict) or not isinstance(floor.get("transfer_to_frame"), bool):
+        return False
+    placement = floor.get("slab_placement")
+    slab = record.get("slab_reinforcement") or {}
+    if not isinstance(slab, dict):
+        return False
+    selector = (slab.get("inputs") or {}).get("policy") or {}
+    layout = slab.get("layout")
+    if (placement not in (None, aci.LOCAL_PLACEMENT)
+            or placement != selector.get("placement_policy")
+            or (layout and placement != layout.get("placement_policy"))
+            or (placement and not floor["transfer_to_frame"])):
+        return False
+    room = (policy.get("capacity") or {}).get("beam_lap_method") if placement else None
+    if any(block.get(aci.LAP_ROOM) != room for block in (selector, layout) if block is not None):
+        return False                                    # the slab made room for other beam laps than the request names
+    group = (((record.get("member_groups") or {}).get("policy") or {}).get("id")) or mg.POLICY_ID
+    if mg.is_system_policy(group) and (policy.get("capacity") or {}).get(
+            "gravity_joint_strength_basis") != GRAVITY_JOINT_CHAPTER_15_TABLE:
+        return False
+    return (record.get("detail_basis") == floor.get("detail_basis") == BASIS
+            and (request.get("rules") or {}).get("capacity_design") == capacity_design.method_version()
+            and (record.get("capacity_design") or {}).get("method_version") == capacity_design.method_version()
+            and floor.get("common_action_procedure") is None and floor.get("slab_procedure") is None
+            and policy.get("design_basis") == block.get("design_basis") == aci.basis()
+            and block.get("contract_version") == contract.contract_version()
+            and block.get("scope") == contract.scope_for_common_actions(floor["transfer_to_frame"])["id"]
+            and isinstance(rows, list) and bool(rows)
+            and all(aci.matches_row(r) for r in rows))
+
+
 def apply_grouped_design(record):
     """Install a saved grouped design: the member groups, the slab, the by-floor transfer and the slab layout.
 
@@ -624,9 +686,11 @@ def apply_grouped_design(record):
     """
     if not isinstance(record, dict) or record.get("schema_version") != SCHEMA or record.get("design_mode") != "grouped":
         raise ValueError(f"Not a grouped design record (schema {None if not isinstance(record, dict) else record.get('schema_version')!r}).")
+    if not _matching_concrete_basis(record):
+        raise ValueError("Grouped design uses a different or incomplete ACI edition, revision or detailing basis")
     if any(key in record for key in ("sections", "reinforcement")):
         raise ValueError("A grouped record carries no uniform sections or reinforcement block; this one does and is refused.")
-    if any(record.get("geometry", {}).get(key) != value for key, value in driver._slab_geometry().items()):
+    if driver.geometry_disagrees(record.get("geometry", {})):
         raise ValueError("The grouped record's geometry disagrees with the current model.")
     material = record.get("materials") or {}
     selected_grade = _validated_record_grade(record)
@@ -821,7 +885,7 @@ def _cfg_view(record):
 
 
 def group_detailing_checks(record, state, capacity):
-    """ACI 318-19 18.6 / 18.7 dimensional and bar rules, one group at a time, and the pairs each beam actually meets.
+    """18.6 / 18.7 dimensional and bar rules, one group at a time, and the pairs each beam actually meets.
 
     Design.SMRF_Detailing.evaluate_detailing prices one beam against one column. Here each beam group and
     each column group is priced on its own section, cage, hoops and declared end zones; the two rules
@@ -883,6 +947,8 @@ def group_detailing_checks(record, state, capacity):
             name = check["id"]
             if gravity_beam and name in SFRS_ONLY_BEAM_IDS:
                 continue
+            if gravity_beam and aci.is_2025() and name == "beam.minimum_width":
+                check = {**check, "clause": beam_geometry_clause("b", gravity=True)}
             if name == "detailing.material_scope":
                 if not scope_done:
                     checks.append(check)
@@ -907,21 +973,16 @@ def group_detailing_checks(record, state, capacity):
             worst_span, worst_projection = None, None
             for tag in group["member_tags"]:
                 beam = state.member(tag)
-                axis = mp.beam_axis(beam)
                 clear = mp.beam_clear_span_in(beam)
                 if worst_span is None or clear < worst_span[0]:
                     worst_span = (clear, tag)
-                k, i, j = beam.story_or_floor, beam.grid_i, beam.grid_j
-                for gi, gj in (((i, j), (i + 1, j)) if axis == "x" else ((i, j), (i, j + 1))):
-                    along_x, along_y = mp.joint_core_dimensions(k, gi, gj)
-                    depth, width = (along_x, along_y) if axis == "x" else (along_y, along_x)
-                    projection, limit = max(0.0, (design.b_in - width) / 2.0), min(width, 0.75 * depth)
+                for projection, limit in gs.beam_end_projections(beam):
                     if worst_projection is None or projection - limit > worst_projection[0] - worst_projection[1]:
                         worst_projection = (projection, limit, tag)
-            checks.append(make_check("beam.clear_span", "ACI 318-19 18.6.2.1(a)", worst_span[0], 4.0 * d, ">=", "in", gid,
+            checks.append(make_check("beam.clear_span", beam_geometry_clause("a"), worst_span[0], 4.0 * d, ">=", "in", gid,
                                      details={"member_tag": worst_span[1],
                                               "basis": "the shortest clear span of the group between the faces of its own end joints"}))
-            checks.append(make_check("beam.column_projection", "ACI 318-19 18.6.2.1(c)", worst_projection[0],
+            checks.append(make_check("beam.column_projection", beam_geometry_clause("c"), worst_projection[0],
                                      worst_projection[1], "<=", "in", gid, details={"member_tag": worst_projection[2]}))
     return checks
 
@@ -1011,27 +1072,35 @@ def _capacity_completion_checks(capacity, state):
     couplers = capacity.get("transition_splices") or {}
     illegal = sorted([gid for gid, splice in splices.items() if not (splice.get("placement") or {}).get("legal_placement")]
                      + [key for key, splice in couplers.items() if not (splice.get("placement") or {}).get("legal_placement")])
-    checks.append(make_check("detailing.anchorage_splices_and_cover",
-                             "ACI 318-19 18.6.3.3 / 18.7.4.4 / 18.8.5 / 18.2.7 / 20.5 / 25.4--25.5",
-                             int(bool(anchorage) and all(c["status"] == "pass" for c in anchorage) and bool(splices)
-                                 and not illegal), 1, "==",
-                             details={"anchorage_items": len(anchorage), "splices": splices,
-                                      "groups_without_legal_splice_placement": illegal,
-                                      "scope": "hooked anchorage, through-bar depth, splice type and its permitted interval and "
-                                               "proposed location per group (detailing.splice_location) and cover; actual "
-                                               "device and transverse geometry are separate required physical-detail rows"}))
-    from Design.SMRF_Coupler_Catalog import lookup_coupler
+    from Design.SMRF_Coupler_Catalog import lookup_coupler, qualification_evidence
     products={}
     for gid,splice in splices.items():
         for context in splice.get("member_contexts",[]):
             if context.get("owner")!="ordinary_member_splice" or str(context.get("splice_type")).startswith("class_B"):
                 continue
             design=state.designs[gid]
-            products[f"{gid}/member:{context['member_tag']}"]=((context.get("physical_detail") or {}).get("product") or
-                lookup_coupler(design.bar_size,design.bar_size,sp.FY_KSI,sp.REINFORCEMENT_SPECIFICATION))
+            product = ((context.get("physical_detail") or {}).get("product") or
+                       lookup_coupler(design.bar_size,design.bar_size,sp.FY_KSI,sp.REINFORCEMENT_SPECIFICATION))
+            products[f"{gid}/member:{context['member_tag']}"] = qualification_evidence(product)
     for key,splice in couplers.items():
         for name,context in splice.get("contexts",{}).items():
-            products[f"transition/{key}/{name}"]=(context.get("physical_detail") or {}).get("product",{"status":"not_evaluated"})
+            product = (context.get("physical_detail") or {}).get("product") or {"status":"not_evaluated"}
+            products[f"transition/{key}/{name}"] = qualification_evidence(product)
+        if aci.is_2025() and not splice.get("contexts"):
+            products[f"transition/{key}"] = {"status":"not_evaluated", "reason":"Missing transition device evidence."}
+    clause = ("ACI 318-25" if aci.is_2025() else "ACI 318-19") + " 18.6.3.3 / 18.7.4.4 / 18.8.5 / 18.2.7 / 20.5 / 25.4--25.5"
+    location_ok = bool(anchorage) and all(c["status"] == "pass" for c in anchorage) and bool(splices) and not illegal
+    if aci.is_2025() and location_ok and any(p.get("status") == "not_evaluated" for p in products.values()):
+        location_check = not_evaluated("detailing.anchorage_splices_and_cover", clause,
+                                       "The proposed device interval alone cannot establish placement without a splice class.")
+    else:
+        location_check = make_check("detailing.anchorage_splices_and_cover", clause, int(location_ok), 1, "==")
+    location_check["details"].update(
+        anchorage_items=len(anchorage), splices=splices, groups_without_legal_splice_placement=illegal,
+        scope="hooked anchorage, through-bar depth, splice type and its permitted interval and "
+              "proposed location per group (detailing.splice_location) and cover; actual "
+              "device and transverse geometry are separate required physical-detail rows")
+    checks.append(location_check)
     for name,kind in capacity.get("joint_types",{}).items():
         if kind.get("column_above_group") is None:
             roof=kind.get("physical_roof_anchorage") or {}
@@ -1039,13 +1108,17 @@ def _capacity_completion_checks(capacity, state):
                 products[f"roof/{name}"]=roof.get("product",{"status":"not_evaluated"})
     if products:
         states=[p.get("status") for p in products.values()]
+        clause = "ACI 318-25 25.5.7;18.2.7" if aci.is_2025() else "ACI 318-19 25.5.7;18.2.7;IAPMO ER-0129"
         if "fail" in states:
-            check=make_check("detailing.mechanical_splice_product_qualification","ACI 318-19 25.5.7;18.2.7;IAPMO ER-0129",0,1,"==")
+            check=make_check("detailing.mechanical_splice_product_qualification",clause,0,1,"==")
         elif all(s=="pass" for s in states):
-            check=make_check("detailing.mechanical_splice_product_qualification","ACI 318-19 25.5.7;18.2.7;IAPMO ER-0129",1,1,"==")
+            check=make_check("detailing.mechanical_splice_product_qualification",clause,1,1,"==")
         else:
-            check=not_evaluated("detailing.mechanical_splice_product_qualification","ACI 318-19 25.5.7;18.2.7",
-                                "At least one exact bar-size/grade/specification combination has no pinned published product.")
+            reason = ("At least one product lacks evidence for the selected use. A Type 2 report alone does not "
+                      "establish a 318-25 splice class." if aci.is_2025() else
+                      "At least one exact bar-size/grade/specification combination has no pinned published product.")
+            check=not_evaluated("detailing.mechanical_splice_product_qualification",
+                                clause if aci.is_2025() else "ACI 318-19 25.5.7;18.2.7", reason)
         check["details"].update(products=products,scope="Published product applicability only; actual fit, placement and local hoops are independently required. No shop fabrication or inspection approval is asserted.")
         checks.append(check)
     open_items = [c for c in capacity.get("checks", []) if c.get("status") == "not_evaluated"]
@@ -1161,16 +1234,27 @@ def grouped_scope(record):
     saved_rows = record.get("code_check_rows") or []
     if isinstance(saved_rows, dict):
         saved_rows = saved_rows.get("rows", [])
+    if not isinstance(saved_rows, list):
+        saved_rows = []
     present = {(row.get("family"), row.get("id"), row.get("location", ""))
                for row in saved_rows if isinstance(row, dict)}
     if required_inventory() <= present:
         scope["diaphragm"] = ("Required computed common-action, diaphragm/collector/chord and method-proof checks; "
                               "their presence does not establish that they pass. Saved raw evidence is replayed.")
-    from Design.Code_Check_Contract import CONTRACT_VERSION
+    from Design.Code_Check_Contract import contract_version
+    from Design import ACI_Edition as aci
+    if aci.is_2025():
+        scope["basis"] = [aci.basis()["concrete"], aci.basis()["loads"]]
+        scope["system"] = system.replace("ACI 318-19", "ACI 318-25")
+        scope["design_basis"] = aci.basis()
+        scope["excluded"]["fire_resistance"] = "Fire resistance is outside the seismic research scope"
+        if any(family == "floor" for family, _, _ in present):
+            scope["diaphragm"] = ("Rigid frame idealization with conventional diaphragm, collector and "
+                                   "gravity support checks. Acceptance requires matching recalculated rows.")
     saved_contract = (record.get("code_check_rows") or {}).get("contract_version") if isinstance(record.get("code_check_rows"), dict) else None
     return {**scope,
             "saved_limitations_status": ("current_contract_scope; each result still requires replay"
-                                          if saved_contract == CONTRACT_VERSION else
+                                          if saved_contract == contract_version() else
                                           "legacy_saved_text; retained without upgrade, current replay governs qualification"),
             "geometry": "regular rectangular grid; sections and reinforcement by story band and plan location",
             "grouping_policy": policy_id}
@@ -1280,6 +1364,10 @@ def qualify_grouped_design(record):
     from Design.SMRF_Qualification import _apply_verification_assertions
     base = {"schema_version": QUALIFICATION_VERSION, "implementation_stage": "partial_not_release_ready",
             "scope": grouped_scope(record)}
+    if not _matching_concrete_basis(record):
+        checks = [not_evaluated("grouped.concrete_basis", "Concrete code basis and errata",
+                                "Record, checker and verification rows must use the same ACI edition and revision")]
+        return {**base, "checks": checks, **summarize_checks(checks)}
     # The beam minimum steel margin the record was designed with (2026-11-11; absent in earlier records = 0.0) must be
     # the one in force: the minimum-steel rows are recomputed, and another margin would qualify another rule.
     recorded_margin = float((((record.get("request_identity") or {}).get("policy") or {}).get("rebar") or {})
@@ -1367,9 +1455,14 @@ def _qualification_checks(record, state):
         if recomputed is not None and not found and identity["capacity_usable"]:
             capacity = recomputed
         try:
-            strengths = group_checks.strength_checks(actions, cfg, state)
-            found = differences({"worst": (record.get("member_strength") or {}).get("worst")},
-                                _canonical({"worst": strengths["worst"]}))
+            strengths = group_checks.strength_checks(actions, cfg, state, capacity=capacity)
+            saved_strength = record.get("member_strength") or {}
+            if aci.is_2025():
+                # A changed phi in a non-governing group can leave both extrema unchanged.
+                found = differences(saved_strength, _canonical(strengths))
+            else:
+                found = differences({"worst": saved_strength.get("worst")},
+                                    _canonical({"worst": strengths["worst"]}))
             checks.append(make_check("qualification.member_strength_recomputed", "Evidence integrity", int(not found), 1, "==",
                                      details={"differences": found}))
             for gid, result in sorted(strengths["groups"].items()):
@@ -1507,7 +1600,7 @@ def _qualification_checks(record, state):
         from Design.SMRF_Demands import reconstruct_drift_checks
         try:
             # The limit basis comes from the digest-covered declaration (demand_basis.drift) and the seismic block.
-            rebuilt = reconstruct_drift_checks(drift, geometry["num_floor"], geometry["story_h_in"],
+            rebuilt = reconstruct_drift_checks(drift, geometry["num_floor"], sp.recorded_story_heights_in(geometry),
                                                geometry.get("num_bay_x"), geometry.get("num_bay_y"),
                                                declared=(record.get("demand_basis") or {}).get("drift") or {},
                                                risk_category=(record.get("seismic") or {}).get("risk_category"),

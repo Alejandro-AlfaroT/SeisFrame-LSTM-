@@ -46,6 +46,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 
+from Design import ACI_Edition as aci
 from Design.SMRF_Common import make_check, not_evaluated
 
 
@@ -250,10 +251,21 @@ BEAM_SHEAR_SHORTFALLS = (BEAM_SHEAR_SECTION_INADEQUATE, BEAM_SHEAR_NO_HOOP)
 BEAM_SHEAR_PHI = 0.75                    # shear, Table 21.2.1(b); the producer's SMRF_Capacity_Design.PHI_SHEAR
 
 
+def member_shear_phi():
+    """Fallback without a member check. The grouped 318-25 selectors verify
+    21.2.4.1 on the proposed and installed cages. Joints use JOINT_SHEAR_PHI.
+    """
+    if aci.is_2025():
+        from Design import SMRF_Conventional_Detail as conventional
+        if conventional.active():
+            return .60
+    return BEAM_SHEAR_PHI
+
+
 def _shear_shortfall(data):
     """The assessed shortfall a beam shear record carries (``shear_capacity_outcome``), or None without one.
 
-    A shortfall states its status (BEAM_SHEAR_SHORTFALLS), phi (BEAM_SHEAR_PHI), vc_kip, vs_provided_kip,
+    A shortfall states its status (BEAM_SHEAR_SHORTFALLS), phi (member_shear_phi), vc_kip, vs_provided_kip,
     vs_limit_kip and phi_vn_kip = phi (Vc + min(Vs provided, Vs limit)), the strength with Vs capped at the
     22.5.1.2 limit, and the requirements flag is then not True. An outcome in any other form raises ValueError
     (unevaluated).
@@ -266,10 +278,15 @@ def _shear_shortfall(data):
     if data.get("shear_capacity_requirements_checked") is True:
         raise ValueError("The shear evidence states satisfied requirements and a shortfall.")
     phi = _number(outcome.get("phi"), "shortfall phi", positive=True)
-    if not math.isclose(phi, BEAM_SHEAR_PHI, rel_tol=1e-12, abs_tol=1e-12):
-        raise ValueError("The shortfall phi is not the shear strength reduction factor.")
     vc, vs, limit, strength = (_number(outcome.get(key), f"shortfall {key}", minimum=0)
                                for key in ("vc_kip", "vs_provided_kip", "vs_limit_kip", "phi_vn_kip"))
+    fallback = member_shear_phi()
+    if fallback == .60 and phi == .75:
+        demand = _number(outcome.get("max_vmn_kip"), "21.2.4.1 group nominal shear", positive=True)
+        if demand > min(vs, limit):
+            raise ValueError("The beam shear shortfall does not substantiate 0.75 under 21.2.4.1.")
+    elif not math.isclose(phi, fallback, rel_tol=1e-12, abs_tol=1e-12):
+        raise ValueError("The shortfall phi is not the shear strength reduction factor.")
     if not math.isclose(strength, phi * (vc + min(vs, limit)), rel_tol=1e-12, abs_tol=1e-9):
         raise ValueError("The shortfall strength is not phi (Vc + min(Vs provided, Vs limit)).")
     return dict(outcome)
@@ -461,7 +478,8 @@ def joint_shear_check(data, *, location=""):
                 or data.get("evidence_complete", True) is not True
                 or data.get("unevaluated_evidence")):
             missing = data.get("unevaluated_evidence")
-            raise ValueError("Verified 2019 joint-area, continuity, confinement and transverse-steel capacity is required."
+            edition = "2025" if aci.is_2025() else "2019"
+            raise ValueError(f"Verified {edition} joint-area, continuity, confinement and transverse-steel capacity is required."
                              + (f" Unevaluated: {', '.join(str(m) for m in missing)}." if isinstance(missing, list) and missing else ""))
         nominal = _number(data.get("nominal_vn_kip"), "nominal_vn_kip", minimum=0)
     except ValueError as exc:

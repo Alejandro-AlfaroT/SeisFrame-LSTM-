@@ -66,6 +66,7 @@ from Model.Build_Model import apply_analysis_constraints, build_model, floor_mas
 from Analysis.Gravity import run_gravity_analysis
 from Loads.Gravity_Loads import apply_gravity_loads
 from Loads.Seismic_ELF import elf_story_forces
+from Model import Column_Joint_Zones as column_zones
 from Model import IMK_Spring_Mapping as spring_mapping
 from Model.IMK_Hinges import hinge_element_tag, hinge_registry, imk_hinge_stiffness, installed_spring_points
 
@@ -429,10 +430,17 @@ def model_audit(inventory, hinges):
                                               "column": spring_mapping.legacy_cutoff_padding("column", calibration),
                                               "meaning": "additive padding of the retained native du (provisional numerical cutoff)"}},
         "hinge_field_definitions": HINGE_FIELD_DEFINITIONS,
-        "stiffness_modifiers": {"beam": sp.section_stiffness_modifier("beam"), "column": sp.section_stiffness_modifier("column")},
+        "stiffness_modifiers": ({"beam": sp.section_stiffness_modifier("beam"), "column": sp.section_stiffness_modifier("column")}
+                                if not spring_mapping.is_response_stiffness(calibration) else
+                                # By member (2026-12-07): the web fraction of the beams and the range over the columns.
+                                {"beam": spring_mapping.RESPONSE_BEAM_WEB_FRACTION, "beam_section": "rectangular web",
+                                 "column": [pick(entry["stiffness_modifier"] for entry in columns) for pick in (min, max)]
+                                           if columns else None}),
         "transformations": {"column": "PDelta, vecxz (1, 0, 0)", "beam_x": "Linear, vecxz (0, 0, 1)", "beam_y": "Linear, vecxz (0, 0, 1)"},
         # Stated from the configured joint model and the joint registry of this build, not assumed.
-        "joints": (("centerline nodes; zero-length IMK springs at the member ends; no rigid end zones, no panel-zone element, "
+        "joints": (("columns rigid over half the deepest beam at each joint, their IMK springs at the beam faces; beams to the "
+                    "joint centers; no joint shear deformation or strength") if spring_mapping.uses_column_joint_zones(calibration) else
+                   ("centerline nodes; zero-length IMK springs at the member ends; no rigid end zones, no panel-zone element, "
                     "no joint shear deformation or strength") if not _joint_springs_installed() else
                    ("centerline nodes with a scissors joint spring (IMKPinching, panel shear only, provisional) at every elevated "
                     "joint; zero-length IMK springs at the member ends; no rigid end zones")),
@@ -491,10 +499,12 @@ def _base_nodes():
 
 
 def _global_forces(inventory):
-    """Global end forces [Fx, Fy, Fz, Mx, My, Mz] at i then j, acting on the element (P-Delta included)."""
+    """Global end forces [Fx, Fy, Fz, Mx, My, Mz] at i then j, acting on the element (P-Delta included); of a column with
+    joint zones at the joints, where the balances are taken."""
     forces = {}
     for member in inventory["columns"] + inventory["beams"]:
         f = list(ops.eleResponse(member["tag"], "force"))
+        f = column_zones.forces_at_joints(member["tag"], f, lambda tag: ops.eleResponse(tag, "force"))
         if len(f) != 12 or not all(math.isfinite(v) for v in f):
             raise RuntimeError(f"member {member['tag']}: global force vector is not 12 finite values")
         forces[member["tag"]] = f
@@ -542,10 +552,13 @@ def _edge_displacements(direction):
     return edges
 
 
-def _member_forces(inventory):
+def _member_forces(inventory, at_joints=False):
+    """Local end forces of every member element; ``at_joints`` takes those of a column with joint zones at its joints."""
     forces = {}
     for member in inventory["columns"] + inventory["beams"]:
         f = list(ops.eleResponse(member["tag"], "localForce"))
+        if at_joints:
+            f = column_zones.forces_at_joints(member["tag"], f, lambda tag: ops.eleResponse(tag, "localForce"))
         if len(f) != 12 or not all(math.isfinite(v) for v in f):
             raise RuntimeError(f"member {member['tag']}: local force vector is not 12 finite values")
         forces[member["tag"]] = f
@@ -579,14 +592,26 @@ def _column_rows(inventory, forces, global_forces, direction, gravity_forces=Non
             x_top_face = length - sp.H_BEAM / 2.0
         moment = COLUMN_MOMENT_ALONG[direction]
         m_i, m_j = COLUMN_END_MOMENT_INDEX[direction]
+        zones = column_zones.zones_of(c["tag"])
+        if zones is not None:
+            # The element runs from face to face: its ends are the faces, and the joint centers are where fg is taken.
+            length = zones["joint_to_joint_length_in"] - sum(zones["length_in"].values())
+            x_bottom_face, x_top_face = 0.0, length
+
+        def at_center(local, joint_global, end):
+            if zones is None:
+                return local[(m_i, m_j)[end]]
+            (_index, factor), = GLOBAL_MOMENT_TERMS[direction]["column"]
+            return joint_global[6 * end + (4 if direction == "x" else 3)] / factor
+
         row = {"tag": c["tag"], "story": c["story"], "grid_i": c["grid_i"], "grid_j": c["grid_j"],
                "local_force": f, "global_force": fg, "axial_i_kip": f[0], "axial_j_kip": -f[6],
                "story_shear_kip": -fg[dof], "story_shear_local_kip": COLUMN_STORY_SHEAR[direction](f),
                "p_delta_shear_difference_kip": -fg[dof] - COLUMN_STORY_SHEAR[direction](f),
-               "moment_center_i_kip_in": f[m_i], "moment_center_j_kip_in": f[m_j],
+               "moment_center_i_kip_in": at_center(f, fg, 0), "moment_center_j_kip_in": at_center(f, fg, 1),
                "internal_moment_at_i_kip_in": moment(f, 0.0), "internal_moment_at_j_kip_in": moment(f, length),
                "moment_face_bottom_kip_in": moment(f, x_bottom_face), "moment_face_top_kip_in": moment(f, x_top_face),
-               "face_offsets_in": [x_bottom_face, length - x_top_face],
+               "face_offsets_in": [x_bottom_face, length - x_top_face] if zones is None else list(zones["length_in"].values()),
                "linearity_residual_kip_in": moment(f, length) - f[m_j],
                "shear_end_residual_kip": f[COLUMN_SHEAR_INDEX[direction][0]] + f[COLUMN_SHEAR_INDEX[direction][1]]}
         if gravity_forces is not None:
@@ -594,7 +619,7 @@ def _column_rows(inventory, forces, global_forces, direction, gravity_forces=Non
             d = [a - b for a, b in zip(f, g)]
             dg = [a - b for a, b in zip(fg, gg)]
             row["increment"] = {"story_shear_kip": -dg[dof], "story_shear_local_kip": COLUMN_STORY_SHEAR[direction](d),
-                                "moment_center_i_kip_in": d[m_i], "moment_center_j_kip_in": d[m_j],
+                                "moment_center_i_kip_in": at_center(d, dg, 0), "moment_center_j_kip_in": at_center(d, dg, 1),
                                 "moment_face_bottom_kip_in": moment(d, x_bottom_face), "moment_face_top_kip_in": moment(d, x_top_face),
                                 "axial_i_kip": d[0], "axial_j_kip": -d[6]}
         rows.append(row)
@@ -870,6 +895,7 @@ def run_diagnostic(settings, output_dir, build=True, verbose=False):
     # Gravity state (step 0).
     gravity_forces = _member_forces(inventory)
     gravity_global = _global_forces(inventory)
+    gravity_at_joints = _member_forces(inventory, at_joints=True) if column_zones.active() else gravity_forces
     reactions, totals, nodal = _reactions(inventory, gravity_global)
     expected_total, expected_basis = expected_gravity_total_kip(settings)
     gravity_vertical_residual = (totals[2] - expected_total) if expected_total is not None else None
@@ -887,7 +913,8 @@ def run_diagnostic(settings, output_dir, build=True, verbose=False):
     weights, pattern_basis = pattern_weights(settings)
     apply_pattern(settings, weights)
     _analysis_setup(settings, control_node, dof)
-    target = settings.target_roof_drift_ratio * sp.NUM_FLOOR * sp.STORY_H
+    target = (settings.target_roof_drift_ratio * sp.NUM_FLOOR * sp.STORY_H
+              + settings.target_roof_drift_ratio * sp.ground_story_extra_in())
     events = {}
     steps_path = output_dir / "steps.jsonl"
     scalars = []
@@ -924,7 +951,8 @@ def run_diagnostic(settings, output_dir, build=True, verbose=False):
             for k in range(1, sp.NUM_FLOOR + 1):
                 expected = sum(applied[k - 1:])
                 story_residual = max(story_residual, abs(line_shears[str(k)]["total_kip"] - expected))
-            balances, joint_worst, mapping_worst = _joint_balances(inventory, global_forces, gravity_global, forces, gravity_forces,
+            at_joints = _member_forces(inventory, at_joints=True) if column_zones.active() else forces
+            balances, joint_worst, mapping_worst = _joint_balances(inventory, global_forces, gravity_global, at_joints, gravity_at_joints,
                                                                    direction, settings.joint_balance_tolerance)
             linearity = max(abs(r["linearity_residual_kip_in"]) for r in column_rows)
             shear_end = max(abs(r["shear_end_residual_kip"]) for r in column_rows)
@@ -949,7 +977,7 @@ def run_diagnostic(settings, output_dir, build=True, verbose=False):
             checks["spring_element_moment_max_difference_kip_in"] = max(checks["spring_element_moment_max_difference_kip_in"], spring_diff)
             checks["p_delta_story_shear_max_difference_kip"] = max(checks["p_delta_story_shear_max_difference_kip"], p_delta)
             scalar = {"step": step, "algorithm": algorithm_used, "load_factor": lam, "base_shear_kip": base_shear,
-                      "control_displacement_in": control, "roof_drift_ratio": control / (sp.NUM_FLOOR * sp.STORY_H),
+                      "control_displacement_in": control, "roof_drift_ratio": control / sp.building_height_in(),
                       "base_shear_residual_kip": base_residual, "story_shear_residual_kip": story_residual,
                       "joint_balance_relative_residual": joint_worst, "column_linearity_residual_kip_in": linearity,
                       "yielded_hinges": sum(1 for r in hinge_rows for s in r["state"].values() if s["yielded"]),

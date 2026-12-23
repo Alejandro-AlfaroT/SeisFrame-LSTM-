@@ -12,6 +12,7 @@ load intensity (kip/in²) multiplied by its tributary width:
 import openseespy.opensees as ops
 
 import Structure_Parameters as sp
+from Model import Column_Joint_Zones as column_zones
 from Model import Member_Groups as mg
 from Model.Build_Model import node_tag
 
@@ -299,7 +300,11 @@ def _apply_element_self_weight(load_factor=1.0):
     IMK hinge zero-length elements (tags >= IMK_HINGE_ELEMENT_TAG_BASE) are
     skipped; they have zero length so their self-weight is zero and they do
     not support distributed element loads.
+
+    A column with joint zones (Model/Column_Joint_Zones) carries its weight on
+    the clear height and on its zones, so the total is that of the full story.
     """
+    zones = column_zones.installed_elements()
     n_col    = sp.NUM_FLOOR * (sp.NUM_BAY_X + 1) * (sp.NUM_BAY_Y + 1)
     n_beam_x = sp.NUM_FLOOR * sp.NUM_BAY_X       * (sp.NUM_BAY_Y + 1)
     n_beam_y = sp.NUM_FLOOR * (sp.NUM_BAY_X + 1) * sp.NUM_BAY_Y
@@ -311,7 +316,8 @@ def _apply_element_self_weight(load_factor=1.0):
             member = mg.resolve(tag)
             w = load_factor * mp.member_self_weight_kip_per_in(member)
             if member.is_column:
-                ops.eleLoad("-ele", tag, "-type", "-beamUniform", 0.0, 0.0, -w)
+                for part in (tag, *zones.get(tag, ())):
+                    ops.eleLoad("-ele", part, "-type", "-beamUniform", 0.0, 0.0, -w)
                 couple = [load_factor*v for v in mp.column_weight_eccentricity_kipin(member)]
                 if any(couple):
                     ops.load(member.node_j, 0., 0., 0., *couple)
@@ -329,7 +335,8 @@ def _apply_element_self_weight(load_factor=1.0):
 
     # Columns — self-weight along local -x (axial, downward for vertical column)
     for tag in range(1, n_col + 1):
-        ops.eleLoad("-ele", tag, "-type", "-beamUniform", 0.0, 0.0, -w_col)
+        for part in (tag, *zones.get(tag, ())):
+            ops.eleLoad("-ele", part, "-type", "-beamUniform", 0.0, 0.0, -w_col)
 
     # Beams — self-weight along local -z (transverse, downward for horizontal beam)
     for tag in range(n_col + 1, n_col + n_beam_x + 1):

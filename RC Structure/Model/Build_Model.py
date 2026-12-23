@@ -13,6 +13,7 @@ Analysis/Constraints.py; no numbering or ordering changed.
 import openseespy.opensees as ops
 
 import Structure_Parameters as sp
+from Model import Column_Joint_Zones as column_zones
 from Model import Member_Groups as mg
 from Model.IMK_Hinges import create_imk_member, reset_hinge_registry
 from Model.Joint_Springs import install_joint_springs, joint_beam_node, reset_joint_registry
@@ -53,7 +54,7 @@ def floor_nodes(k):
 
 def create_nodes():
     for k in range(sp.NUM_FLOOR + 1):
-        z = k * sp.STORY_H
+        z = sp.floor_elevation_in(k)
         for j in range(sp.NUM_BAY_Y + 1):
             y = j * sp.BAY_Y
             for i in range(sp.NUM_BAY_X + 1):
@@ -63,7 +64,7 @@ def create_nodes():
     x_center = sp.NUM_BAY_X * sp.BAY_X / 2.0
     y_center = sp.NUM_BAY_Y * sp.BAY_Y / 2.0
     for k in range(1, sp.NUM_FLOOR + 1):
-        ops.node(diaphragm_master_tag(k), x_center, y_center, k * sp.STORY_H)
+        ops.node(diaphragm_master_tag(k), x_center, y_center, sp.floor_elevation_in(k))
 
 
 def fix_base_nodes():
@@ -94,6 +95,10 @@ def _create_frame_member(ele_tag, n_i, n_j, member_type, transf_tag, integ_tag):
     joint_i, joint_j = n_i, n_j
     if member_type in {"beam_x", "beam_y"}:
         n_i, n_j = joint_beam_node(n_i), joint_beam_node(n_j)
+
+    if use_imk and member_type == "column" and column_zones.active():
+        column_zones.create_column(ele_tag, n_i, n_j, transf_tag)
+        return
 
     if use_imk:
         create_imk_member(ele_tag, n_i, n_j, member_type, transf_tag, joint_nodes=(joint_i, joint_j))

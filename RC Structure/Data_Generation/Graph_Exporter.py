@@ -642,7 +642,8 @@ def installed_deterioration_policy():
         # native positive branch, which differs at a reversed asymmetric beam end): name the modes only and
         # leave the value to energy_rule.
         policy["suppressed_mode_names"] = list(policy.pop("suppressed_modes"))
-        policy["member_spring_calibration"] = spring_mapping.FROZEN_V2
+        policy["member_spring_calibration"] = (spring_mapping.active_calibration() if spring_mapping.is_response_stiffness()
+                                               else spring_mapping.FROZEN_V2)
         policy["energy_rule"] = {
             "scope": ("per installed spring (member end and bending axis): lambda of the spring's axis, K0 and "
                       "My_canonical of the spring"),
@@ -760,6 +761,7 @@ def _collect_global_parameters(u):
         "bay_x_in": sp.BAY_X,
         "bay_y_in": sp.BAY_Y,
         "story_h_in": sp.STORY_H,
+        **sp.ground_story_record(),
         "fc_col_ksi": u["fc_col_ksi"],
         "fc_beam_ksi": u["fc_beam_ksi"],
         "fy_ksi": sp.FY_KSI,

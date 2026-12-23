@@ -226,10 +226,11 @@ def _validate(profile, base_dir, allow_test_fixture):
     _text(scope["case_id"], "scope.case_id")
     _sha(scope["case_sha256"], "scope.case_sha256")
     _text(scope["profile"], "scope.profile")
-    _keys(scope["geometry"], GEOMETRY_KEYS, "scope.geometry")
+    # A building with a taller ground story declares its height; one story height declares nothing more.
+    _keys(scope["geometry"], GEOMETRY_KEYS | (set(scope["geometry"]) & {"ground_story_h_in"}), "scope.geometry")
     for key in ("num_bay_x", "num_bay_y", "num_floor"):
         _integer(scope["geometry"][key], f"scope.geometry.{key}")
-    for key in ("bay_x_in", "bay_y_in", "story_h_in"):
+    for key in ("bay_x_in", "bay_y_in", "story_h_in", *(set(scope["geometry"]) & {"ground_story_h_in"})):
         _number(scope["geometry"][key], f"scope.geometry.{key}")
     _keys(scope["materials"], MATERIAL_KEYS, "scope.materials")
     _keys(scope["loads"], LOAD_KEYS, "scope.loads")
@@ -482,6 +483,9 @@ class Profile:
                "slab_policy": {"minimum_thickness_in": cfg.slab.minimum_thickness_in,
                                "maximum_thickness_in": cfg.slab.maximum_thickness_in,
                                "thickness_increment_in": cfg.slab.thickness_increment_in}}
+        ground, declared_ground = sp.ground_story_record().get("ground_story_h_in"), scope["geometry"].get("ground_story_h_in")
+        if ground != declared_ground:
+            problems.append(f"scope.geometry.ground_story_h_in: declared {declared_ground!r}, run {ground!r}")
         for block, values in run.items():
             for key, value in values.items():
                 declared = scope[block][key]

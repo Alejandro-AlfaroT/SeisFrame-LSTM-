@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import math
 
+from Design import ACI_Edition as aci
+
 from Design import SMRF_Transition_Physical as ph
 from Design.SMRF_Transitions import bar_coordinates,_BAR
 
@@ -133,16 +135,24 @@ def headed_development(design,coordinates,fy_ksi):
     db=_BAR[int(design.bar_size)][0]
     clear=min(min(design.b_in/2-abs(p["x_in"]),design.h_in/2-abs(p["y_in"]))-db/2 for p in coordinates)
     center=min(math.hypot(a["x_in"]-b["x_in"],a["y_in"]-b["y_in"]) for i,a in enumerate(coordinates) for b in coordinates[i+1:])
-    psi_p=1. if center>=6*db-ph.TOL else 1.6  # no unverified parallel-tie credit
-    psi_o=1. if clear>=2.5-ph.TOL else 1.25
+    if aci.is_2025():
+        # Table 25.4.4.3, no unverified parallel-tie area or core credit.
+        psi_p=max(1.,min(1.6,2.-center/(8.*db)))
+        psi_o=1. if clear>=6*db else 1.25
+    else:
+        psi_p=1. if center>=6*db-ph.TOL else 1.6
+        psi_o=1. if clear>=2.5-ph.TOL else 1.25
     psi_c=min(1.,design.fc_ksi*1000/15000+.6)
     root=min(math.sqrt(design.fc_ksi*1000),100.)
-    tension=max(1.25*fy_ksi*1000*psi_p*psi_o*psi_c/(75*root)*db**1.5,8*db,6.)
+    denominator=90 if aci.is_2025() else 75
+    tension=max(1.25*fy_ksi*1000*psi_p*psi_o*psi_c/(denominator*root)*db**1.5,8*db,6.)
     compression=max(.02*fy_ksi*1000/root*db,.0003*fy_ksi*1000*db,8.)
     return {"tension_ldt_in":tension,"compression_ldc_in":compression,"psi_e":1.,"psi_p":psi_p,"psi_o":psi_o,
             "psi_c":psi_c,"bar_clear_cover_in":clear,"bar_center_spacing_in":center,
             "bar_cover_passes":clear>=2*db-ph.TOL,"bar_spacing_passes":center>=3*db-ph.TOL,
-            "basis":"18.8.5.2 at1.25fy;25.4.4.1--.3;compression25.4.9 with no head/confinement reduction credit"}
+            "basis":("ACI 318-25 18.8.5.2 at 1.25fy, 25.4.4.1-.3, no parallel tie or core credit, compression 25.4.9"
+                     if aci.is_2025() else
+                     "18.8.5.2 at1.25fy;25.4.4.1--.3;compression25.4.9 with no head/confinement reduction credit")}
 
 
 def verify_roof_anchorage(design,*,joint_depth_in,fy_ksi,clear_cover_in,spacing_in,specification,
@@ -150,6 +160,8 @@ def verify_roof_anchorage(design,*,joint_depth_in,fy_ksi,clear_cover_in,spacing_
     product=head_product(design.bar_size,fy_ksi,specification)
     out={"method":"roof_column_D6_physical_v1","status":product["status"],"product":product,"checks":[],
          "heads":[],"tie_sets":[],"additional_transverse_steel_volume_in3":0.,"net_head_steel_volume_in3":0.}
+    if aci.is_2025():
+        out["method"]="roof_column_D6_physical_aci31825_v1"
     if product["status"]!="pass":
         return out
     def check(rule,passes,detail):

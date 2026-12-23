@@ -108,6 +108,8 @@ def install_record(record, case_label, profile_id=None):
     geometry, seismic = record["geometry"], record["seismic"]
     overrides = {"NUM_BAY_X": int(geometry["num_bay_x"]), "NUM_BAY_Y": int(geometry["num_bay_y"]), "NUM_FLOOR": int(geometry["num_floor"]),
                  "STORY_H": float(geometry["story_h_in"]), "BAY_X": float(geometry["bay_x_in"]), "BAY_Y": float(geometry["bay_y_in"])}
+    if geometry.get("ground_story_h_in") is not None:
+        overrides["GROUND_STORY_H"] = float(geometry["ground_story_h_in"])
     go.apply_geometry_overrides(overrides, variant_name=case_label, emit=False)
     sp.apply_seismic_site(seismic["site_label"])
     site_check = {k: {"record": seismic[k], "installed": getattr(sp, attr), "match": math.isclose(float(seismic[k]), float(getattr(sp, attr)), rel_tol=1e-12)}
